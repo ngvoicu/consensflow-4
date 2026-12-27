@@ -396,6 +396,8 @@ pub struct ThreadStart<'a> {
     pub args_of: &'a dyn Fn(&Member) -> Vec<String>,
     /// The source's active specs, as [`Switching::active_specs`], for a fork's Chief.
     pub active_specs: Option<&'a str>,
+    /// The rules it begins with; none for the Default rules. A fork has its source's: none may be given.
+    pub rules: Option<&'a cf_proto::GlobalRules>,
 }
 
 /// What a team member runs on: its harness, the model its launch passes, the effort and the

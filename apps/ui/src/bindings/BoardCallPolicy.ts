@@ -53,6 +53,7 @@ export const DURABLE_BOARD_MUTATIONS: ReadonlySet<Call> = new Set<Call>([
   "taskDelete",
   "tasksDeleteFinished",
   "globalRulesSet",
+  "threadRulesSet",
   "defaultTeamSet",
   "teamApplyDefault",
   "defaultCounselSet",

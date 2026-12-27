@@ -1,15 +1,17 @@
-//! What the person sets for every project on this host: the global rules, the Default Team and the
+//! What the person sets for every project on this host: the Default rules, the Default Team and the
 //! Default Counsel, with the harnesses and the models they choose from.
 
 use super::*;
 use crate::board::team::default_specs;
 
-/// The global rules as the window and `cf4 rules` are given them, with the cap on each block,
-/// the board's own built-in prompts, and any read-only Architect / Advisor rules backup.
-fn global_rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRulesView {
+/// The Default rules, or a thread's, as the window and `cf4 rules` are given them, with what names
+/// them, the cap on each block, the board's own built-in prompts, and any read-only Architect / Advisor
+/// rules backup.
+pub(super) fn rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRulesView {
     let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
     let built_in = Some(cf_engine::text::built_in_role_prompts());
     cf_proto::GlobalRulesView {
+        revision: state.revision(),
         rules: state.rules,
         block_max_bytes,
         built_in,
@@ -18,7 +20,7 @@ fn global_rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRule
 }
 
 impl BoardRuntime {
-    /// `Harnesses`, `Models`, and the calls on the global rules, the Default Team and the Default
+    /// `Harnesses`, `Models`, and the calls on the Default rules, the Default Team and the Default
     /// Counsel.
     pub(super) fn settings_call(
         &self,
@@ -60,19 +62,17 @@ impl BoardRuntime {
             // any member), for every project on this host.
             BoardCall::GlobalRulesGet => {
                 let state = self.board.global_rules_state(caller)?;
-                Ok(BoardReply::GlobalRules { settings: global_rules_view(state), notified: Vec::new() })
+                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
             }
             BoardCall::GlobalRulesSet { all, roles, consensus_coordinator } => {
-                // Only compared with what is saved, which the board saves for the person alone.
-                let before = self.board.ledger().global_rules_state().unwrap_or_default();
-                let after = self.board.global_rules_set_state(
+                // Only what a new thread begins with: no brief there is holds them, and nobody is told.
+                let state = self.board.global_rules_set_state(
                     caller,
                     all.as_deref(),
                     &roles,
                     consensus_coordinator.as_deref(),
                 )?;
-                let notified = self.notify_global_rules_changed(&before.rules, &after.rules, &mut changes.briefs)?;
-                Ok(BoardReply::GlobalRules { settings: global_rules_view(after), notified })
+                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
             }
             BoardCall::DefaultTeamGet => {
                 let team = self.board.default_team(caller)?;

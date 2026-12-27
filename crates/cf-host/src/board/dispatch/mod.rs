@@ -150,7 +150,7 @@ pub(super) struct Changes {
     /// `MemberStop` or `ProjectClose` to be re-probed off-turn (`BLKR-1`, `BCC-01`).
     unconfirmed_recheck: Option<lifecycle::UnconfirmedRecheck>,
     briefs: BriefChanges,
-    /// The role brief this call answers was built without the global rules, which could not be
+    /// The role brief this call answers was built without its thread's rules, which could not be
     /// read ([`LivePane::rules_owed`]).
     rules_owed: bool,
     inbox: Option<InboxRead>,
@@ -495,7 +495,9 @@ impl BoardRuntime {
             | BoardCall::ProjectResume
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
-            | BoardCall::ProjectRemove => self.project_call(on, call, changes),
+            | BoardCall::ProjectRemove
+            | BoardCall::ThreadRulesGet
+            | BoardCall::ThreadRulesSet { .. } => self.project_call(on, call, changes),
             BoardCall::TeamApplyDefault { .. }
             | BoardCall::MembersAdd { .. }
             | BoardCall::MemberAdd { .. }

@@ -192,7 +192,7 @@ impl Brought {
     }
 }
 
-/// What a change of role briefs (the specs, the global rules) does to the running standing seats
+/// What a change of role briefs (its thread's rules) does to the running standing seats
 /// it reached, planned as the change is made and done only once it is committed
 /// ([`BoardRuntime::briefs_changed`]): a change rolled back leaves their terminals as they were.
 #[derive(Default)]
@@ -295,7 +295,7 @@ struct LivePane {
     /// its role (`role_in_harness`) brings into each session it begins here, current only while
     /// it is `brief_revision` still ([`BoardRuntime::on_session_switched`]).
     launch_revision: u64,
-    /// Its brief was built while the person's global rules could not be read, and so without
+    /// Its brief was built while its thread's rules could not be read, and so without
     /// them: looked at again with each read until they can be, and given anew then where they
     /// change it.
     rules_owed: bool,
@@ -654,7 +654,7 @@ impl LivePane {
     /// The session it is in from now, or just compacted, holds nothing it was told. It is told the
     /// team as it stands before its next turn, or with its next read (`BCC-05`). The role its harness
     /// brings into it is the one this terminal was launched with: where that is not the brief as it is
-    /// now (the global rules changed since), it is given the brief with its first read.
+    /// now (its thread's rules changed since), it is given the brief with its first read.
     fn begin_untold(&mut self) {
         self.team_told = None;
         self.team_offered = None;
@@ -3177,8 +3177,8 @@ impl BoardRuntime {
     }
 
     /// Builds a member's full standing role brief for its terminal's `channel`, with the
-    /// person's global rules for `role` last (`## User's global rules`). With no rules for `role`,
-    /// the brief is byte for byte what it was before there were global rules.
+    /// rules of `member`'s own thread for `role` last (`## User's rules`). With no rules for `role`, it is
+    /// the role's brief alone, byte for byte.
     ///
     /// The caller says the channel (from the running terminal's `supports_mcp`, or the launch's):
     /// this never locks `self.slots()`, which several callers hold already.
@@ -3187,7 +3187,7 @@ impl BoardRuntime {
         self.role_brief_read(member, role, channel).0
     }
 
-    /// [`Self::role_brief_for`], and whether the global rules could be read for it.
+    /// [`Self::role_brief_for`], and whether its thread's rules could be read for it.
     #[cfg(test)]
     fn role_brief_read(&self, member: &Member, role: MemberRole, channel: text::Channel) -> (String, bool) {
         self.role_brief_read_with(
@@ -3209,21 +3209,21 @@ impl BoardRuntime {
             opts.blind_task,
         );
         // A row that cannot be read leaves the rules out: a member is never kept from starting.
-        let (rules, rules_read) = match self.board.ledger().global_rules() {
+        let (rules, rules_read) = match self.board.ledger().project_rules(member.project_id) {
             Ok(rules) => (rules, true),
             Err(why) => {
-                warn_err("global_rules", Err::<(), _>(why));
+                warn_err("thread_rules", Err::<(), _>(why));
                 (cf_proto::GlobalRules::default(), false)
             }
         };
         let (all, own) = role.rules(&rules);
-        (text::with_global_rules(base, role, all, own), rules_read)
+        (text::with_user_rules(base, role, all, own), rules_read)
     }
 
     /// The role brief given to `member`'s terminal `key`, with its read or as it asks for it, in that
     /// terminal's channel (one not up reads as its harness would), and the brief's revision. Where
     /// its session may hold an older one, the brief is said first to replace it, which the revision
-    /// leaves out; never where the global rules could not be read, or rules that still stand would
+    /// leaves out; never where its thread's rules could not be read, or rules that still stand would
     /// be taken for removed. Last, whether the rules could be read. Never with `slots()` held.
     fn brief_given(&self, member: &Member, key: PaneKey) -> (String, u64, bool) {
         let supports_mcp = self
@@ -3254,25 +3254,6 @@ impl BoardRuntime {
                 .is_some_and(|live| live.may_hold_an_older_brief(revision));
         let given = if replaces { format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER) } else { brief };
         (given, revision, rules_read)
-    }
-
-    /// Tells the standing members of every project whose role brief the person's global rules
-    /// changed: a seat counts when the two blocks its brief holds (`all` and its own) differ between
-    /// `before` and `after`. Gives `<project-slug>/@<member>` for each seat a note was written
-    /// to. A task's terminal is left as it runs; the next one started is briefed with the rules.
-    pub(super) fn notify_global_rules_changed(
-        &self,
-        before: &cf_proto::GlobalRules,
-        after: &cf_proto::GlobalRules,
-        changes: &mut BriefChanges,
-    ) -> Result<Vec<String>, BoardError> {
-        let changed = |role: text::BriefRole| role.rules(before) != role.rules(after);
-        let mut notified = Vec::new();
-        for project in &self.board.ledger().projects()? {
-            let told = self.notify_brief_changed(project, changed, text::global_rules_changed_body(), changes)?;
-            notified.extend(told.into_iter().map(|name| format!("{}/@{name}", project.slug)));
-        }
-        Ok(notified)
     }
 
     /// Tells each running standing seat of `project` that `seat_filter` takes (by whose brief it has)

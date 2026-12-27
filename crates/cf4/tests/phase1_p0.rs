@@ -91,6 +91,7 @@ fn start(dir: String, name: &str) -> BoardCall {
             is_consensus_coordinator: false,
             in_consensus: false,
         }],
+        rules: None,
     }
 }
 

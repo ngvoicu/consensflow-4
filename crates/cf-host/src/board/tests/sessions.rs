@@ -40,6 +40,7 @@ async fn a2_04_a_switch_onto_the_same_runs_is_a_new_session_that_preserves_histo
         dir: tmp.path().to_string_lossy().into_owned(),
         name: Some("p".into()),
         members: vec![spec("chief", MemberRole::Chief, "mock")],
+        rules: None,
     };
     rt.handle(None, None, None, None, start).unwrap();
     let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
@@ -993,6 +994,7 @@ async fn designer_model_validation_and_prefetch_match_other_task_takers() {
         dir: tmp.path().to_string_lossy().into_owned(),
         name: None,
         members: vec![spec("chief", MemberRole::Chief, "mock"), designer],
+        rules: None,
     };
     let err = rt.handle(None, None, None, None, start).unwrap_err();
     assert!(err.to_string().contains("lists no model unknown"), "{err}");
@@ -2477,6 +2479,7 @@ pub(super) mod standing_resume {
                     is_consensus_coordinator: false,
                     in_consensus: false,
                 }],
+                rules: None,
             };
             rt.handle(None, None, None, None, call).unwrap();
             let project = ledger.project_by_slug("replacement").unwrap().unwrap();

@@ -6,6 +6,7 @@ import type { BrowserTarget } from "./BrowserTarget";
 import type { ConsensusCallKind } from "./ConsensusCallKind";
 import type { DefaultCounsel } from "./DefaultCounsel";
 import type { DesktopOp } from "./DesktopOp";
+import type { GlobalRules } from "./GlobalRules";
 import type { MemberRole } from "./MemberRole";
 import type { MemberSessionSpec } from "./MemberSessionSpec";
 import type { MemberSpec } from "./MemberSpec";
@@ -31,7 +32,17 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, 
+/**
+ * The rules its thread begins with, in place before any terminal starts; left out, a copy of
+ * the Default rules ([`BoardCall::GlobalRulesGet`]).
+ */
+rules?: GlobalRules, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, 
+/**
+ * The rules it begins with, as [`BoardCall::ProjectStart`]'s. A fork has those of the thread it
+ * is made from: given any, it is refused.
+ */
+rules?: GlobalRules, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
@@ -168,7 +179,7 @@ roles?: Array<RoleRules>,
 /**
  * The Consensus Coordinator's block: left out, it stays as it is; empty, it is cleared.
  */
-consensus_coordinator?: string, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "defaultCounselGet" } | { "call": "defaultCounselSet", config: DefaultCounsel, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+consensus_coordinator?: string, } | { "call": "threadRulesGet" } | { "call": "threadRulesSet", expected_revision: string | null, all: string, roles: Array<RoleRules>, consensus_coordinator: string, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "defaultCounselGet" } | { "call": "defaultCounselSet", config: DefaultCounsel, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
 /**
  * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
  * the draft as first written. Approval of any other revision is refused, and nothing is

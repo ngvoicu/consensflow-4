@@ -229,6 +229,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
                 dir: dir.to_string_lossy().into_owned(),
                 name: Some("Fresh start".to_owned()),
                 members,
+                rules: None,
             },
         )
     };
@@ -593,6 +594,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
             members: vec![spec("counsel1", cf_proto::MemberRole::Counsel, &counsel_steps)],
+            rules: None,
         },
     );
     assert!(
@@ -610,6 +612,7 @@ fn a_project_starts_its_mandatory_chief_and_counsel() {
                 spec("counsel1", cf_proto::MemberRole::Counsel, &counsel_steps),
                 spec("w1", cf_proto::MemberRole::Worker, &worker_steps),
             ],
+            rules: None,
         },
     );
     let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };
@@ -758,7 +761,7 @@ fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
         &["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "advisor"][..],
         &["task", "new", "X", "--brief", "x", "--to", "ar1", "--role", "advisor"],
         &["team", "add", "ad2", "--role", "advisor", "--harness", "scripted"],
-        &["rules", "set", "advisor", "Stay read-only."],
+        &["rules", "--default", "set", "advisor", "Stay read-only."],
     ] {
         let refused = scene.cf4_fails(line);
         assert!(
@@ -776,8 +779,8 @@ fn video_designers_require_video_generation_and_read_their_own_rules() {
     let scene = Scene::new(Door::TypedLine);
     let refused = scene.cf4_fails(&["team", "add", "v1", "--role", "video", "--harness", "codex"]);
     assert!(refused.contains("generates videos itself, and codex does not: choose scripted"), "{refused}");
-    scene.cf4(&["rules", "set", "designer", "Use PNG."]);
-    scene.cf4(&["rules", "set", "video", "Use MP4."]);
+    scene.cf4(&["--project", "demo", "rules", "set", "designer", "Use PNG."]);
+    scene.cf4(&["--project", "demo", "rules", "set", "video", "Use MP4."]);
     let step = format!("cf4 inbox && cf4 role > '{}' && cf4 task finish 'Read the brief.'", scene.o("v1-role.txt"));
     scene.member_tiered("v1", "video", "complex", &[&step]);
     scene.cf4_as_chief(&["task", "new", "Clip", "--brief", "Read your brief.", "--role", "video", "--tier", "complex"]);

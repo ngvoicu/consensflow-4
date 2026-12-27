@@ -586,6 +586,7 @@ async fn five_counsels_at_most_start_or_are_hired_and_a_sixth_is_refused() {
             dir: dir.to_string_lossy().into_owned(),
             name: Some(slug.clone()),
             members,
+            rules: None,
         };
         let started = rt.handle(None, None, None, Some(&format!("op-start-{counsels}")), call);
         let project = ledger.project_by_slug(&slug).unwrap();

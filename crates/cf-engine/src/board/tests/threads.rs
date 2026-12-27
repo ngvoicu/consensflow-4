@@ -21,7 +21,8 @@ fn passes_for(board: &Board, source: &Project, name: &str) -> Vec<String> {
 }
 
 fn asked<'a>(name: &'a str, fork: bool, passes: &'a [String]) -> ThreadStart<'a> {
-    ThreadStart { name, description: None, fork, passes, args_of: &|member| member.args.clone(), active_specs: None }
+    let args_of = &|member: &Member| member.args.clone();
+    ThreadStart { name, description: None, fork, passes, args_of, active_specs: None, rules: None }
 }
 
 /// A project with a Chief, the Coordinator `lead`, the Counsels `c1` and `c2`, and the worker `w1`.
@@ -270,6 +271,40 @@ fn a_thread_starts_beside_an_open_or_closed_project_and_not_beside_an_archived_o
     }
     let restored = board.project_restore(&YOU, &archived).unwrap();
     thread_of(&board, &restored, "From restored", false).unwrap();
+}
+
+/// A thread begins with the rules it is given, else with the Default ones; a fork with its source's as
+/// they are, which stay its own when that thread changes them or is removed.
+#[test]
+fn a_thread_begins_with_given_or_default_rules_and_a_fork_with_its_sources() {
+    let (board, project) = staffed();
+    let rules = |all: &str| cf_proto::GlobalRules { all: all.to_owned(), ..Default::default() };
+    let rules_of = |thread: &Project| board.thread_rules(&YOU, thread).unwrap();
+    board.global_rules_set(&YOU, Some("By default."), &[]).unwrap();
+    let (_, of_source) = board.thread_rules_set(&YOU, &project, None, &rules("The source's.")).unwrap();
+
+    let plain = thread_of(&board, &project, "Plain", false).unwrap().0;
+    assert_eq!(rules_of(&plain).rules, rules("By default."));
+    for (name, given) in [("Given", rules("Given.")), ("None", rules(""))] {
+        let passes = passes_for(&board, &project, name);
+        let start = ThreadStart { rules: Some(&given), ..asked(name, false, &passes) };
+        assert_eq!(rules_of(&board.project_thread_start(&YOU, &project, &start).unwrap().0).rules, given);
+    }
+
+    let passes = passes_for(&board, &project, "Fork");
+    let given = rules("Given.");
+    let start = ThreadStart { rules: Some(&given), ..asked("Fork", true, &passes) };
+    let threads = board.ledger().projects().unwrap().len();
+    assert!(refusal(board.project_thread_start(&YOU, &project, &start)).contains("a fork has the rules of the thread"));
+    assert_eq!(board.ledger().projects().unwrap().len(), threads);
+
+    let fork = thread_of(&board, &project, "Fork", true).unwrap().0;
+    assert_eq!(rules_of(&fork), of_source);
+    let expected = of_source.revision();
+    board.thread_rules_set(&YOU, &project, expected.as_deref(), &rules("Changed since.")).unwrap();
+    board.project_remove(&YOU, &project).unwrap();
+    let fork = board.ledger().project(fork.id).unwrap().unwrap();
+    assert_eq!((rules_of(&fork), fork.forked_from), (of_source, None));
 }
 
 #[test]

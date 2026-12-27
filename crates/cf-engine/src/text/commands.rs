@@ -100,7 +100,7 @@ pub fn from_the_person(channel: Channel) -> &'static str {
 }
 
 /// How a member re-reads its role brief, in its own `channel`: said on read under the board's note
-/// that the user's global rules changed ([`super::global_rules_changed_body`]), never stored.
+/// that its thread's rules changed ([`super::rules_changed_body`]), never stored.
 pub fn reread_role_brief(channel: Channel) -> &'static str {
     match channel {
         Channel::Cli => "Re-read your role brief with: cf4 role.",
@@ -128,7 +128,7 @@ pub fn read_role_brief_first(channel: Channel) -> &'static str {
 /// The first line of a role brief given to a session that may still hold an older one: its
 /// harness's, from the launch, or its conversation's, taken up.
 pub const BRIEF_REPLACES_EARLIER: &str = "This role brief replaces the role text and rules this terminal started \
-    with. Any section no longer here, such as removed global rules, no longer applies.";
+    with. Any section no longer here, such as removed rules, no longer applies.";
 
 /// What a session-start hook gives, in the member's own `channel`, in place of a live role brief
 /// too long for its harness to take from a hook (`GR-06`): where to read it, before anything else.

@@ -1,6 +1,7 @@
 //! The projects of this host and their threads: looked up, begun, named, closed, archived and
 //! removed.
 
+use super::settings::rules_view;
 use super::*;
 use crate::board::team::fresh_pass;
 
@@ -18,11 +19,11 @@ impl BoardRuntime {
                 let project = self.board.project_lookup(caller, &self.project_folder(&dir)?)?;
                 Ok(BoardReply::Project { project: self.project_shown(&project, caller) })
             }
-            BoardCall::ProjectStart { dir, name, members, sessions: _ } => {
-                self.project_start(running, &dir, name.as_deref(), members)
+            BoardCall::ProjectStart { dir, name, members, sessions: _, rules } => {
+                self.project_start(running, &dir, name.as_deref(), members, rules.as_ref())
             }
-            BoardCall::ProjectThreadStart { name, description, fork } => {
-                self.thread_start(running, &name, description.as_deref(), fork, changes)
+            BoardCall::ProjectThreadStart { name, description, fork, rules } => {
+                self.thread_start(running, &name, description.as_deref(), fork, rules.as_ref(), changes)
             }
             // A team member is shown its own board alone: not the host's others, those in
             // its very folder included.
@@ -50,6 +51,7 @@ impl BoardRuntime {
         dir: &str,
         name: Option<&str>,
         members: Vec<cf_proto::board::MemberSpec>,
+        rules: Option<&cf_proto::GlobalRules>,
     ) -> Result<BoardReply, BoardError> {
         let caller = &running.caller;
         let Prepared { prefetched, imports, .. } = &running.prepared;
@@ -65,6 +67,7 @@ impl BoardRuntime {
             &hires.passes,
             &hires.model_names,
             &imports.seats,
+            rules,
         )?;
         let _ = self.register_project_incarnation(&project);
         self.touched_in_the_list(&project);
@@ -80,6 +83,7 @@ impl BoardRuntime {
         name: &str,
         description: Option<&str>,
         fork: bool,
+        rules: Option<&cf_proto::GlobalRules>,
         changes: &mut Changes,
     ) -> Result<BoardReply, BoardError> {
         let caller = &running.caller;
@@ -99,6 +103,7 @@ impl BoardRuntime {
             passes: &passes,
             args_of: &args_of,
             active_specs: running.prepared.specs_of_source.as_deref(),
+            rules,
         };
         let (thread, team) = self.board.project_thread_start(caller, &source, &asked)?;
         let shown = self.project_shown(&thread, caller);
@@ -132,7 +137,8 @@ impl BoardRuntime {
     }
 
     /// `ProjectRename`, `ProjectDescribe`, `ProjectAutoQuotaRecovery`, `ProjectClose`,
-    /// `ProjectResume`, `ProjectArchive`, `ProjectRestore` and `ProjectRemove`.
+    /// `ProjectResume`, `ProjectArchive`, `ProjectRestore`, `ProjectRemove`, `ThreadRulesGet` and
+    /// `ThreadRulesSet`.
     pub(super) fn project_call(
         self: &Arc<Self>,
         on: &OnProject<'_>,
@@ -172,8 +178,35 @@ impl BoardRuntime {
             BoardCall::ProjectRestore => Ok(BoardReply::ProjectRestored {
                 project: self.project_shown(&board.project_restore(caller, project)?, caller),
             }),
+            BoardCall::ThreadRulesGet => {
+                let state = board.thread_rules(caller, project)?;
+                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
+            }
+            BoardCall::ThreadRulesSet { expected_revision, all, roles, consensus_coordinator } => {
+                let rules = cf_proto::GlobalRules { all, roles, consensus_coordinator };
+                self.thread_rules_save(on, expected_revision.as_deref(), &rules, changes)
+            }
             _ => Err(misrouted("project")),
         }
+    }
+
+    /// Saves the rules of one thread, and tells the standing members of its own team whose role brief
+    /// they changed: a seat counts when the two blocks its brief holds (`all` and its own) are not what
+    /// they were. The reply names each a note was written to, `<project-slug>/@<member>`. A task's
+    /// terminal is left as it runs; the next one started is briefed with the rules.
+    fn thread_rules_save(
+        &self,
+        on: &OnProject<'_>,
+        expected: Option<&str>,
+        rules: &cf_proto::GlobalRules,
+        changes: &mut Changes,
+    ) -> Result<BoardReply, BoardError> {
+        let &OnProject { caller, project, .. } = on;
+        let (was, now) = self.board.thread_rules_set(caller, project, expected, rules)?;
+        let changed = |role: text::BriefRole| role.rules(&was.rules) != role.rules(&now.rules);
+        let told = self.notify_brief_changed(project, changed, text::rules_changed_body(), &mut changes.briefs)?;
+        let notified = told.into_iter().map(|name| format!("{}/@{name}", project.slug)).collect();
+        Ok(BoardReply::GlobalRules { settings: rules_view(now), notified })
     }
 
     fn project_remove(&self, on: &OnProject<'_>, changes: &mut Changes) -> Result<BoardReply, BoardError> {

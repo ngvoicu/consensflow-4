@@ -319,7 +319,7 @@ pub fn session_id_of(event: &[u8]) -> Option<String> {
 /// `root_conversation_id`), for an event that is no JSON, or for an empty role.
 ///
 /// A role whose answer would pass [`ANSWER_MOST`] (a live brief grown since the launch checked
-/// it, with the user's global rules) is answered with `instead`, a short pointer to where the
+/// it, with the user's rules) is answered with `instead`, a short pointer to where the
 /// agent reads its role: never an answer its harness refuses (`GR-06`).
 pub fn answer_to(event: &[u8], role: &str, instead: &str) -> Option<String> {
     if role.trim().is_empty() {

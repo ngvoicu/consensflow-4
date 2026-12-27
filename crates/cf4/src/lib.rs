@@ -39,7 +39,7 @@ mod tool_args;
 mod usage;
 
 use args::{Command, Invocation, SessionRoleMode, TextSource};
-use rules_cmd::RulesBlock;
+use rules_cmd::RulesOf;
 
 /// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
 const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;
@@ -83,6 +83,11 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             Ok(trimmed.clone())
         }
     };
+    // The one block it sets, normalized and checked here as inline text is, so that only that goes to
+    // the host.
+    if let Command::RulesSet { of, block, text: rules } = &mut invocation.command {
+        *rules = block.checked_text(*of, &text)?;
+    }
     if let Command::Call(call) = &mut invocation.command {
         match call {
             BoardCall::TaskNew { brief, .. } => *brief = trimmed,
@@ -100,13 +105,6 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
             BoardCall::MessageApprove { body, .. } => *body = Some(require_non_empty("the approved text")?),
             BoardCall::MessageDecline { reason, .. } => *reason = (!trimmed.trim().is_empty()).then_some(trimmed),
             BoardCall::MessageRevise { body, .. } => *body = require_non_empty("the revised text")?,
-            // `cf4 rules set <all|role> -` (or `--file`): the one block it sets, normalized and
-            // checked here as inline text is, so that only that goes to the host.
-            BoardCall::GlobalRulesSet { .. } => {
-                if let Some(block) = RulesBlock::set_by(call) {
-                    *call = block.set(block.checked_text(&text)?);
-                }
-            }
             BoardCall::ConsensusAsk { question, .. } => *question = Some(require_non_empty("the question")?),
             BoardCall::ConsensusAmend { body, .. } => *body = require_non_empty("the amendment")?,
             BoardCall::ConsensusClose { synthesis, .. } => *synthesis = Some(require_non_empty("the synthesis")?),
@@ -658,6 +656,7 @@ fn run_project_add(
             is_consensus_coordinator: false,
             in_consensus: false,
         }],
+        rules: None,
     };
     if new_project {
         let Some(harness) = harness else {
@@ -751,6 +750,20 @@ fn not_done(reply: &BoardReply) -> bool {
         BoardReply::BrowserDiagnostic { result } => !result.ok,
         BoardReply::DesktopRun { result } => !result.ok,
         _ => false,
+    }
+}
+
+/// Writes what a command has to say, or why it failed, and gives the code `cf4` ends with.
+fn written(said: Result<String, String>, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    match said {
+        Ok(text) => {
+            let _ = write!(out, "{text}");
+            0
+        }
+        Err(why) => {
+            let _ = write!(err, "{why}");
+            1
+        }
     }
 }
 
@@ -1657,31 +1670,34 @@ fn carry_out(
             }
         }
         // Every block, or the one named: the host gives them all; one is shown here.
-        Command::RulesShow { block } => {
-            let call = BoardCall::GlobalRulesGet;
-            match ask(call.clone(), None) {
-                Ok(reply) if not_done(&reply) => {
-                    let _ = write!(err, "{}", show(&call, &reply));
-                    1
+        Command::RulesShow { of, block } => {
+            let call = of.read();
+            let said = ask(call.clone(), None).map(|reply| match (&reply, block) {
+                (BoardReply::GlobalRules { settings, .. }, Some(block)) if invocation.json => {
+                    render::rules_block_json(settings, block)
                 }
-                // One block: that alone, as text or as JSON.
-                Ok(BoardReply::GlobalRules { settings, .. }) if block.is_some() => {
-                    let shown = match block {
-                        Some(block) if invocation.json => render::global_rules_block_json(&settings, block),
-                        _ => render::global_rules(&settings, block),
-                    };
-                    let _ = write!(out, "{shown}");
-                    0
-                }
-                Ok(reply) => {
-                    let _ = write!(out, "{}", show(&call, &reply));
-                    0
-                }
-                Err(why) => {
-                    let _ = write!(err, "{}", failed(&why));
-                    1
-                }
-            }
+                (BoardReply::GlobalRules { settings, .. }, _) if !invocation.json => render::rules(settings, of, block),
+                _ => show(&call, &reply),
+            });
+            written(said.map_err(|why| failed(&why)), out, err)
+        }
+        Command::RulesSet { of, block, ref text } => {
+            let call = match of {
+                RulesOf::Default => Ok(block.set_default(text.clone())),
+                RulesOf::Thread => ask(of.read(), None).and_then(|now| match now {
+                    BoardReply::GlobalRules { settings, .. } => Ok(block.set_in_thread(settings, text.clone())),
+                    _ => Err(CallError::transport(TransportKind::Protocol, "the host's answer could not be read")),
+                }),
+            };
+            let said = call.and_then(|call| {
+                ask(call.clone(), None).map(|reply| match &reply {
+                    BoardReply::GlobalRules { settings, notified } if !invocation.json => {
+                        render::rules_set(settings, of, block, notified)
+                    }
+                    _ => show(&call, &reply),
+                })
+            });
+            written(said.map_err(|why| failed(&why)), out, err)
         }
         Command::MessagesFull => {
             let call = BoardCall::LogPage {

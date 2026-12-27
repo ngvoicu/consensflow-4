@@ -6,7 +6,7 @@ use cf_proto::{BoardCall, BoardTaskFilter};
 
 pub use crate::command_line::TextSource;
 use crate::command_line::{looks_like_a_task, no_more, one, unknown_command, Line, Shape};
-use crate::rules_cmd::RulesBlock;
+use crate::rules_cmd::{RulesBlock, RulesOf};
 pub use crate::usage::USAGE;
 use crate::{
     browser_cmd, consensus_cmd, desktop_cmd, memory_cmd, messages_cmd, projects_cmd, routines_cmd, rules_cmd,
@@ -84,9 +84,16 @@ pub enum Command {
         chief_name: Option<String>,
         chief_args: Vec<String>,
     },
-    /// `cf4 rules [show [<all|role>]]`: the host's global rules, every block or one.
+    /// `cf4 rules (--project <slug>|--default) [show [<all|role>]]`: every block, or one.
     RulesShow {
+        of: RulesOf,
         block: Option<RulesBlock>,
+    },
+    /// `cf4 rules (--project <slug>|--default) set|clear <all|role>`: one block's text, none to clear it.
+    RulesSet {
+        of: RulesOf,
+        block: RulesBlock,
+        text: String,
     },
     HostStop,
     /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
@@ -327,7 +334,7 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
         ["memory", ..] => memory_cmd::parse(&mut line, &verb)?,
         ["consensus", ..] => consensus_cmd::parse(&mut line, &verb)?,
         ["routine", ..] => routines_cmd::parse(&mut line, &verb)?,
-        ["rules", ..] => rules_cmd::parse(&mut line, &verb)?,
+        ["rules", ..] => rules_cmd::parse(&mut line, &verb, project.is_some())?,
         ["spec", ..] => {
             let (command, shown) = specs_cmd::parse(&mut line, &verb, member)?;
             spec_body = shown;

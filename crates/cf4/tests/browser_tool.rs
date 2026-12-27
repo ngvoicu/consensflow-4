@@ -568,6 +568,7 @@ impl BrowserHost {
             dir: self.project_dir.to_string_lossy().into_owned(),
             name: Some(name.to_owned()),
             members: specs,
+            rules: None,
         };
         let reply = self.ask(None, start).await;
         let BoardReply::ProjectStarted { project, .. } = reply else { panic!("{reply:?}") };

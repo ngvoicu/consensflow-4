@@ -273,6 +273,7 @@ pub async fn start_project(client: &HostClient, dir: &Path, name: &str, members:
         dir: dir.to_string_lossy().into_owned(),
         name: Some(name.to_owned()),
         members: members.collect(),
+        rules: None,
     };
     let started = board_call(client, None, None, call).await;
     let HostResponse::Board { reply, .. } = started else { panic!("{started:?}") };

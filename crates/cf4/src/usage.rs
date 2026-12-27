@@ -261,14 +261,18 @@ You only, from a terminal of your own
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
   cf4 specs tree                      list files inside this project's specs folder
-  cf4 rules [show [<all|role>]]       your global rules for every project on this host: one block
-                                      for all roles, one for each role and one for the Consensus
-                                      Coordinator (consensus-coordinator), each at most 2500 bytes;
-                                      each team member reads its two with its role brief
-  cf4 rules set <all|role> (\"<text>\"|-|--file <path>)
-                                      set one block; a running Chief or Counsel is told to
-                                      read its brief again. Keep secrets and tokens out of it
-  cf4 rules clear <all|role>          take one block away
+  cf4 rules (--project <slug>|--default) [show [<all|role>]]
+                                      your rules for one project or thread, or the Default ones a
+                                      new one begins with a copy of: one block for all roles, one
+                                      for each role and one for the Consensus Coordinator
+                                      (consensus-coordinator), each at most 2500 bytes; each team
+                                      member reads its two with its role brief
+  cf4 rules (--project <slug>|--default) set <all|role> (\"<text>\"|-|--file <path>)
+                                      set one block. In a thread, its running Chief or Counsel is
+                                      told to read its brief again; the Default rules change no
+                                      thread there is. Keep secrets and tokens out of it
+  cf4 rules (--project <slug>|--default) clear <all|role>
+                                      take one block away
   cf4 task delete <T-n>               delete one finished or cancelled task from the board
   cf4 task delete-finished            delete all finished or cancelled tasks from the board
   cf4 message approve <m-n> [--reviewed <revision>] [\"<edited text>\"|-|--file <path>]

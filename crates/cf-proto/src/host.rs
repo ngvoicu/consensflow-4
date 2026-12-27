@@ -137,7 +137,9 @@ use crate::quota::QuotaStatusView;
 // host says only what one of 32 may lack (`"member-mcp"`, off a local connection) and what is asked of
 // an older one (`"update-readiness"`). Removed the settings of the retired bundled Specmint:
 // `BoardCall::SpecsGet` / `SpecsSet` / `ProjectSpecsSet`, `BoardReply::SpecsSettings` / `ProjectSpecs`,
-// `specs` of `ProjectStart` and `ProjectView`, and `EffectiveSpecs::variant`.
+// `specs` of `ProjectStart` and `ProjectView`, and `EffectiveSpecs::variant`. Each thread has rules of
+// its own: `BoardCall::ThreadRulesGet` / `ThreadRulesSet`, `GlobalRulesView::revision`, and `rules` of
+// `ProjectStart` and `ProjectThreadStart`; the global rules are the Default rules a thread begins with.
 pub const PROTOCOL_VERSION: u32 = 32;
 pub const MIN_PROTOCOL_VERSION: u32 = 32;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.

@@ -8,7 +8,8 @@ use rusqlite::{params, Connection, Row};
 
 use crate::schema::{from_ms, ms, Raw, NO_TASK};
 use crate::{
-    ActiveConversation, EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy, SaidLine, Sayer,
+    AckedRevisions, ActiveConversation, EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy,
+    SaidLine, Sayer,
 };
 
 /// Keeps a line of a conversation as copied.
@@ -145,7 +146,7 @@ const ARCHIVE: &str = "INSERT INTO earlier_conversations
 impl Ledger {
     /// Writes down what a harness calls the conversation a member is in: the member's own
     /// (`task` is `None`) or the one it has for a task it holds. `now_ms`: when it began, kept
-    /// while it goes on under the same name.
+    /// while it goes on under the same name, as is what it was given ([`Self::conversation_acked`]).
     pub fn conversation_set(
         &self,
         member_id: i64,
@@ -167,7 +168,11 @@ impl Ledger {
              ON CONFLICT (member_id, task_id) DO UPDATE SET harness = excluded.harness,
                  name = excluded.name,
                  began_at_ms = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
-                     THEN conversations.began_at_ms ELSE excluded.began_at_ms END",
+                     THEN conversations.began_at_ms ELSE excluded.began_at_ms END,
+                 acked_role_rev = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
+                     THEN conversations.acked_role_rev END,
+                 acked_rules_rev = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
+                     THEN conversations.acked_rules_rev END",
                 params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
             )
         })
@@ -216,6 +221,33 @@ impl Ledger {
             )?
             .flatten()
             .map(from_ms))
+    }
+
+    /// What the conversation a member is in, its own or a task's, is known to have been given.
+    /// Nothing is known of one that is not there, or of a revision that does not read back.
+    pub fn conversation_acked(&self, member_id: i64, task: Option<i64>) -> Result<AckedRevisions, LedgerError> {
+        let read = |raw: Option<String>| raw.and_then(|hex| u64::from_str_radix(&hex, 16).ok());
+        let acked = self.one(
+            "SELECT acked_role_rev, acked_rules_rev FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK)],
+            |row| Ok(Ok(AckedRevisions { role: read(row.get(0)?), rules: read(row.get(1)?) })),
+        )?;
+        Ok(acked.unwrap_or_default())
+    }
+
+    /// Writes down what the conversation a member is in is known to have been given, or, with none, that
+    /// this is not known any more.
+    pub fn conversation_acked_set(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        acked: AckedRevisions,
+    ) -> Result<(), LedgerError> {
+        let hex = |revision: Option<u64>| revision.map(|revision| format!("{revision:016x}"));
+        self.exec(
+            "UPDATE conversations SET acked_role_rev = ?3, acked_rules_rev = ?4 WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK), hex(acked.role), hex(acked.rules)],
+        )
     }
 
     /// The harness and the name of the conversation a member is in, its own or a task's.

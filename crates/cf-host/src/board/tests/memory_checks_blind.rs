@@ -1736,6 +1736,7 @@ async fn oe07_host_enforced_blind_isolation_persistence_fresh_session_and_rechec
         BoardCall::SpecsTree,
         BoardCall::SpecsFile { path: "README.md".to_owned() },
         BoardCall::GlobalRulesGet,
+        BoardCall::ThreadRulesGet,
         BoardCall::TaskShow { task_id: Some(t1.id.clone()) },
         BoardCall::TaskShow { task_id: Some("T-99999".to_owned()) },
         BoardCall::Say { to: "w1".to_owned(), body: "hey sibling".to_owned(), task_id: None },

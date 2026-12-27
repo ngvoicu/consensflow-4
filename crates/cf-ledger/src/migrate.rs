@@ -52,7 +52,7 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
 }
 
 /// What brings a store up to each layout from the one before it, the oldest first.
-const UPGRADES: [(i64, &str); 7] = [
+const UPGRADES: [(i64, &str); 8] = [
     // Retires backup seats and converts unresolved quota refusals to `member_blocks`.
     (47, include_str!("../upgrades/47.sql")),
     // Deletes every Lead with its messages and drops the feature-check columns.
@@ -67,6 +67,8 @@ const UPGRADES: [(i64, &str); 7] = [
     (52, include_str!("../upgrades/52.sql")),
     // Puts every project in a workspace of its own, which it may later share with other threads.
     (53, include_str!("../upgrades/53.sql")),
+    // Gives every thread rules of its own, a copy of the host's, and a conversation what it was last given.
+    (54, include_str!("../upgrades/54.sql")),
 ];
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
@@ -101,6 +103,19 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
     if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    // Layout 53: layout 54 before a thread's own rules and what a conversation was given.
+    for (table, columns) in
+        [("projects", &["rules"][..]), ("conversations", &["acked_role_rev", "acked_rules_rev"][..])]
+    {
+        if let Some(held) = shape.tables.get_mut(table) {
+            columns.iter().for_each(|column| {
+                held.remove(*column);
+            });
+        }
+    }
+    if layout == 53 {
         return Ok(shape);
     }
     // Layouts 52 and 51: layout 53 before workspaces. They differ in a check of `project_routines` alone,
@@ -508,7 +523,7 @@ fn is_sound_backup(backup: &Path, layout: i64) -> bool {
     inspect_readonly(backup).is_ok_and(|health| health.integrity_ok && (1..layout).contains(&health.schema_version))
 }
 
-/// Brings a layout 46–52 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–53 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
 /// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file; once upgraded, only the newest
 /// such copies are kept ([`prune_pre_upgrade_backups`]). Caller holds `NO_CKPT_ON_CLOSE = true`
@@ -544,6 +559,8 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
         if let Some(plan) = &backup_plan {
             apply_independent_members(&tx, plan)?;
         }
+        // Before layout 54 copies the rules to each thread.
+        crate::projects::transition_legacy_architect_advisor_rules(&tx)?;
         for (_, upgrade) in UPGRADES.iter().filter(|(layout, _)| *layout > from) {
             tx.execute_batch(upgrade)?;
         }

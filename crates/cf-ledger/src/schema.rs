@@ -6,7 +6,7 @@ use rusqlite::Row;
 use crate::{LedgerError, Member, Message, Party, Project, Route, Task};
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-pub const SCHEMA_VERSION: i64 = 53;
+pub const SCHEMA_VERSION: i64 = 54;
 
 pub(crate) const SCHEMA: &str = concat!("
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -539,7 +539,7 @@ CREATE TABLE spec_memory_links (
 );
 CREATE INDEX spec_memory_links_by_memory ON spec_memory_links (memory_id);
 ", include_str!("../upgrades/49.sql"), include_str!("../upgrades/50.sql"), include_str!("../upgrades/51.sql"),
-    include_str!("../upgrades/52.sql"), include_str!("../upgrades/53.sql"));
+    include_str!("../upgrades/52.sql"), include_str!("../upgrades/53.sql"), include_str!("../upgrades/54.sql"));
 
 /// In `conversations.task_id` and `reminders.task_id`: the member's own, not a task's. Tasks are
 /// numbered from 1.

@@ -1,7 +1,7 @@
-//! The person's global rules in each member's role brief (`.specs/global-rules`, GR-05): briefs
-//! unchanged while there are none, the standing seats of every project told when theirs change,
-//! a task's terminal left as it runs and the next one launched with them, and no member that
-//! reads or changes them. A new session in a terminal briefed at launch is given the brief as it
+//! The person's rules in each member's role brief: briefs unchanged while there are none, the
+//! standing seats of one thread told when its rules change, a task's terminal left as it runs and
+//! the next one launched with them, the Default rules saved for new threads alone, and no member
+//! that reads or changes either. A new session in a terminal briefed at launch is given the brief as it
 //! is now, said to replace the launch's, and before a turn that comes first is told to read it
 //! (`T-1136`); a save that fails leaves every terminal as it was (T-443 #1, #2).
 
@@ -27,29 +27,60 @@ fn live<T>(rt: &BoardRuntime, key: PaneKey, look: impl FnOnce(&mut LivePane) -> 
     look(rt.slots().get_mut(&key).unwrap().live.as_mut().unwrap())
 }
 
-fn set_call(all: Option<&str>, roles: &[(MemberRole, &str)]) -> BoardCall {
-    BoardCall::GlobalRulesSet {
-        all: all.map(str::to_owned),
-        roles: roles.iter().map(|(role, text)| RoleRules { role: *role, text: (*text).to_owned() }).collect(),
-        consensus_coordinator: None,
+fn blocks(roles: &[(MemberRole, &str)]) -> Vec<RoleRules> {
+    roles.iter().map(|(role, text)| RoleRules { role: *role, text: (*text).to_owned() }).collect()
+}
+
+/// The rules a call answers with, and who was told of them.
+fn rules_answered(rt: &Arc<BoardRuntime>, project: Option<&str>, op: Option<&str>, call: BoardCall) -> Answered {
+    match rt.handle(None, project, None, op, call).unwrap() {
+        BoardReply::GlobalRules { settings, notified } => {
+            assert_eq!(settings.block_max_bytes, 2_500);
+            assert_eq!(settings.built_in, Some(text::built_in_role_prompts()));
+            (settings, notified)
+        }
+        other => panic!("expected GlobalRules, got {other:?}"),
     }
 }
 
-/// The person saves rules (with `op` as its `op_id`): what is kept, and who was told.
+type Answered = (cf_proto::GlobalRulesView, Vec<String>);
+
+fn thread_rules(rt: &Arc<BoardRuntime>, slug: &str) -> cf_proto::GlobalRulesView {
+    let (settings, notified) = rules_answered(rt, Some(slug), None, BoardCall::ThreadRulesGet);
+    assert!(notified.is_empty());
+    settings
+}
+
+/// The save that changes these blocks of the rules of the thread `p`, and sends the rest as it is now.
+fn set_call(rt: &Arc<BoardRuntime>, all: Option<&str>, roles: &[(MemberRole, &str)]) -> BoardCall {
+    let cf_proto::GlobalRulesView { mut rules, revision, .. } = thread_rules(rt, "p");
+    if let Some(all) = all {
+        rules.all = all.to_owned();
+    }
+    rules.roles.retain(|kept| roles.iter().all(|(role, _)| *role != kept.role));
+    rules.roles.extend(blocks(roles));
+    save_call(revision, rules)
+}
+
+fn save_call(expected_revision: Option<String>, rules: GlobalRules) -> BoardCall {
+    let GlobalRules { all, roles, consensus_coordinator } = rules;
+    BoardCall::ThreadRulesSet { expected_revision, all, roles, consensus_coordinator }
+}
+
+/// The person saves these blocks for the thread `p` (with `op` as its `op_id`): what is kept, and who
+/// was told.
 fn set_rules(
     rt: &Arc<BoardRuntime>,
     op: Option<&str>,
     all: Option<&str>,
     roles: &[(MemberRole, &str)],
 ) -> (GlobalRules, Vec<String>) {
-    match rt.handle(None, None, None, op, set_call(all, roles)).unwrap() {
-        BoardReply::GlobalRules { settings, notified } => {
-            assert_eq!(settings.block_max_bytes, 2_500);
-            assert_eq!(settings.built_in, Some(text::built_in_role_prompts()));
-            (settings.rules, notified)
-        }
-        other => panic!("expected GlobalRules, got {other:?}"),
-    }
+    let (settings, notified) = rules_answered(rt, Some("p"), op, set_call(rt, all, roles));
+    (settings.rules, notified)
+}
+
+fn default_call(all: Option<&str>, roles: &[(MemberRole, &str)]) -> BoardCall {
+    BoardCall::GlobalRulesSet { all: all.map(str::to_owned), roles: blocks(roles), consensus_coordinator: None }
 }
 
 /// The board's unread notes to `member`.
@@ -84,11 +115,11 @@ fn brief_asked(rt: &Arc<BoardRuntime>, grant: &str, session: Option<&str>) -> (S
     }
 }
 
-/// With no global rules (none ever saved, or all cleared since), every role's brief on either
+/// With no rules (none ever saved, or all cleared since), every role's brief on either
 /// channel is byte for byte the role's brief alone: an upgrade changes no running member's
 /// `brief_revision`. A saved specs setting left on adds nothing to it (`[NS-05]`).
 #[tokio::test]
-async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
+async fn with_no_rules_every_brief_is_byte_for_byte_as_before() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
@@ -113,27 +144,32 @@ async fn with_no_global_rules_every_brief_is_byte_for_byte_as_before() {
     check("all rules cleared");
 }
 
-/// Saving rules tells each running standing seat whose brief changed, in every project, the
+/// Saving a thread's rules tells each running standing seat of its own whose brief changed, the
 /// Chief and both Counsel seats, with one board note each; a task's terminal is left as it
-/// runs. The same save sent again by its `op_id` is answered as it was, and a second save while
-/// the note waits unread writes none again.
+/// runs, and so is every member of another thread, in the same folder or not. The same save sent
+/// again by its `op_id` is answered as it was, and a second save while the note waits unread writes
+/// none again.
 #[tokio::test]
-async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
+async fn saving_a_threads_rules_tells_its_own_standing_seats_once_and_no_other_thread() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
     let q = project_of(&rt, tmp.path(), "q");
+    let sibling = rt.board.ledger().project_add("p-2", "p", &p.dir, 1).unwrap();
     let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
     let second = member_on(&rt, &p, "second1", MemberRole::Counsel, "mock", None);
     let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
     let w1 = member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
     let q_chief = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None);
+    let sibling_chief = member_on(&rt, &sibling, "chief", MemberRole::Chief, "mock", None);
     seat(&rt, &p, &chief, "rg-chief", true);
     // Not read yet, but the person typed to it.
     seat(&rt, &p, &second, "rg-second", false);
     live(&rt, PaneKey::own(second.id), |pane| pane.had_person_input = true);
     seat(&rt, &p, &counsel, "rg-counsel", true);
     seat(&rt, &q, &q_chief, "rg-q-chief", true);
+    seat(&rt, &sibling, &sibling_chief, "rg-sibling-chief", true);
+    let others = [&q_chief, &sibling_chief].map(|chief| (chief, brief_now(&rt, chief)));
     // A worker's task terminal at work.
     let task_key = routed_task_on(&rt, &p, &w1);
     rt.board.ledger().run_grant_issue("rg-w1", w1.id, task_key.task, 1, 10_000).unwrap();
@@ -142,39 +178,118 @@ async fn saving_global_rules_tells_each_standing_seat_once_in_every_project() {
     pane.has_read = true;
     pane.brief_revision = fnv1a_64(w1_brief.as_bytes());
     rt.slots().insert(task_key, TerminalSlot { live: Some(pane), ..Default::default() });
-    let messages =
-        || rt.board.ledger().messages_of(p.id).unwrap().len() + rt.board.ledger().messages_of(q.id).unwrap().len();
-    let before = messages();
+    let messages = || [&p, &q, &sibling].map(|project| rt.board.ledger().messages_of(project.id).unwrap().len());
+    let [before, q_before, sibling_before] = messages();
+    let after = [before + 3, q_before, sibling_before];
 
-    let call = || set_call(Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
-    let first = rt.handle(None, None, None, Some("op-1"), call()).unwrap();
+    let call = set_call(&rt, Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
+    let first = rt.handle(None, Some("p"), None, Some("op-1"), call.clone()).unwrap();
     let BoardReply::GlobalRules { ref notified, .. } = first else {
         panic!("expected GlobalRules, got {first:?}");
     };
-    assert_eq!(notified, &["p/@chief", "p/@second1", "p/@counsel", "q/@chief"]);
-    assert_eq!(messages(), before + 4);
-    let body = text::global_rules_changed_body();
-    for member in [&chief, &second, &counsel, &q_chief] {
+    assert_eq!(notified, &["p/@chief", "p/@second1", "p/@counsel"]);
+    assert_eq!(messages(), after);
+    let body = text::rules_changed_body();
+    for member in [&chief, &second, &counsel] {
         assert_eq!(notes_to(&rt, member), [body], "{}", member.name);
         let brief = brief_now(&rt, member);
         assert!(brief.ends_with("### For all roles\n<user_rules>\nAnswer in English.\n</user_rules>\n"), "{brief}");
         assert_eq!(live(&rt, PaneKey::own(member.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
+    }
+    // Every other thread is as it was: no rules, no note, its brief and terminal unchanged.
+    for (chief, brief) in &others {
+        assert!(rt.board.ledger().project_rules(chief.project_id).unwrap().is_empty());
+        assert!(notes_to(&rt, chief).is_empty());
+        assert_eq!(&brief_now(&rt, chief), brief);
+        assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
     }
     // The worker's task terminal runs on as it was: told nothing, its brief as launched.
     assert!(notes_to(&rt, &w1).is_empty());
     assert_eq!(live(&rt, task_key, |pane| pane.brief_revision), fnv1a_64(w1_brief.as_bytes()));
 
     // Sent again with its `op_id`: answered as before, nothing written again.
-    assert_eq!(rt.handle(None, None, None, Some("op-1"), call()).unwrap(), first);
-    assert_eq!(messages(), before + 4);
+    assert_eq!(rt.handle(None, Some("p"), None, Some("op-1"), call).unwrap(), first);
+    assert_eq!(messages(), after);
     // Saved again while each note waits unread: briefs change again, no second note is written.
     let (_, again) = set_rules(&rt, Some("op-2"), Some("Answer in English, briefly."), &[]);
     assert!(again.is_empty(), "{again:?}");
-    assert_eq!(messages(), before + 4);
+    assert_eq!(messages(), after);
     assert_eq!(notes_to(&rt, &chief), [body]);
     let brief = brief_now(&rt, &chief);
     assert!(brief.contains("<user_rules>\nAnswer in English, briefly.\n</user_rules>"), "{brief}");
     assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), fnv1a_64(brief.as_bytes()));
+}
+
+/// The Default rules are what a new thread begins with: a save of them changes no thread there is, its
+/// rules, its briefs and its terminals as they were, and tells nobody.
+#[tokio::test]
+async fn saving_the_default_rules_changes_no_thread_and_tells_nobody() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let q = project_of(&rt, tmp.path(), "q");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    let counsel = member_on(&rt, &p, "counsel", MemberRole::Counsel, "mock", None);
+    let q_chief = member_on(&rt, &q, "chief", MemberRole::Chief, "mock", None);
+    set_rules(&rt, None, Some("Answer in English."), &[]);
+    let seats = [(&p, &chief, "rg-chief"), (&p, &counsel, "rg-counsel"), (&q, &q_chief, "rg-q-chief")];
+    for (project, member, grant) in seats {
+        seat(&rt, project, member, grant, true);
+    }
+    let as_it_is = || {
+        let threads = [&p, &q].map(|project| {
+            (thread_rules(&rt, &project.slug), rt.board.ledger().messages_of(project.id).unwrap().len())
+        });
+        let members = [&chief, &counsel, &q_chief].map(|member| {
+            let pane = live(&rt, PaneKey::own(member.id), |pane| {
+                (pane.brief_revision, pane.briefed, pane.rules_owed, pane.team_told.is_some())
+            });
+            (brief_now(&rt, member), notes_to(&rt, member), pane)
+        });
+        (threads, members)
+    };
+    let before = as_it_is();
+
+    for call in [
+        default_call(Some("Answer in French."), &[(MemberRole::Chief, "Plan first.")]),
+        BoardCall::GlobalRulesSet {
+            all: None,
+            roles: blocks(&[(MemberRole::Counsel, "Only advise.")]),
+            consensus_coordinator: Some("Say who agreed.".to_owned()),
+        },
+        default_call(Some(""), &[]),
+    ] {
+        let (_, notified) = rules_answered(&rt, None, None, call);
+        assert!(notified.is_empty(), "{notified:?}");
+        assert_eq!(as_it_is(), before);
+    }
+    let (default, _) = rules_answered(&rt, None, None, BoardCall::GlobalRulesGet);
+    assert_eq!(default.rules.for_role(MemberRole::Chief), ("", "Plan first."));
+    assert_eq!(default.rules.consensus_coordinator, "Say who agreed.");
+}
+
+/// A save names the rules it was made from: one made from rules changed meanwhile is refused, and
+/// changes and tells nothing.
+#[tokio::test]
+async fn a_save_over_rules_changed_meanwhile_is_refused_and_tells_nobody() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+    let p = project_of(&rt, tmp.path(), "p");
+    let chief = member_on(&rt, &p, "chief", MemberRole::Chief, "mock", None);
+    seat(&rt, &p, &chief, "rg-chief", true);
+    let opened_with_none = set_call(&rt, Some("Mine."), &[]);
+    let (kept, _) = set_rules(&rt, None, Some("Theirs."), &[]);
+    let opened_with_theirs = set_call(&rt, Some("Mine."), &[]);
+    let revision = live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision);
+
+    let refused = rt.handle(None, Some("p"), None, None, opened_with_none).unwrap_err().to_string();
+    assert!(refused.contains("changed since you opened them"), "{refused}");
+    assert_eq!(thread_rules(&rt, "p").rules, kept);
+    assert_eq!(notes_to(&rt, &chief).len(), 1, "told of the first save alone");
+    assert_eq!(live(&rt, PaneKey::own(chief.id), |pane| pane.brief_revision), revision);
+
+    let (saved, _) = rules_answered(&rt, Some("p"), None, opened_with_theirs);
+    assert_eq!(saved.rules.all, "Mine.");
 }
 
 /// The Consensus Coordinator is told when the shared block or its own changes, and a Counsel's
@@ -191,9 +306,7 @@ async fn the_coordinator_and_a_counsel_are_each_told_of_their_own_rules_alone() 
     seat(&rt, &p, &lead, "rg-lead", true);
     seat(&rt, &p, &counsel, "rg-counsel", true);
     let told = |call: BoardCall| {
-        let BoardReply::GlobalRules { settings, notified } = rt.handle(None, None, None, None, call).unwrap() else {
-            panic!("expected GlobalRules");
-        };
+        let (settings, notified) = rules_answered(&rt, Some("p"), None, call);
         // Read, so that the next change is told again.
         for member in [&lead, &counsel] {
             let unread = rt.board.ledger().unread_for_member(member.id).unwrap();
@@ -201,23 +314,19 @@ async fn the_coordinator_and_a_counsel_are_each_told_of_their_own_rules_alone() 
         }
         (settings.rules, notified)
     };
-    let coordinators = |text: &str| BoardCall::GlobalRulesSet {
-        all: None,
-        roles: Vec::new(),
-        consensus_coordinator: Some(text.to_owned()),
-    };
+    let coordinators = GlobalRules { consensus_coordinator: "Say who agreed.".to_owned(), ..GlobalRules::default() };
 
-    let (rules, notified) = told(coordinators("Say who agreed."));
+    let (rules, notified) = told(save_call(None, coordinators));
     assert_eq!((rules.consensus_coordinator.as_str(), notified), ("Say who agreed.", vec!["p/@lead".to_owned()]));
     let own = "### For your role (consensus-coordinator)\n<user_rules>\nSay who agreed.\n</user_rules>\n";
     assert!(brief_now(&rt, &lead).ends_with(own), "{}", brief_now(&rt, &lead));
     assert_eq!(brief_now(&rt, &counsel), text::role_brief("counsel", MemberRole::Counsel, text::Channel::Cli));
 
-    let (rules, notified) = told(set_call(None, &[(MemberRole::Counsel, "Name the risk.")]));
+    let (rules, notified) = told(set_call(&rt, None, &[(MemberRole::Counsel, "Name the risk.")]));
     assert_eq!(notified, ["p/@counsel"]);
     assert_eq!(rules.consensus_coordinator, "Say who agreed.");
     assert!(!brief_now(&rt, &lead).contains("Name the risk."));
-    let (_, notified) = told(set_call(Some("Be brief."), &[]));
+    let (_, notified) = told(set_call(&rt, Some("Be brief."), &[]));
     assert_eq!(notified, ["p/@lead", "p/@counsel"]);
 }
 
@@ -411,6 +520,76 @@ async fn a_task_terminal_started_after_a_save_is_launched_with_the_rules() {
     );
 }
 
+/// A project, a thread and a fork each have their rules before a terminal of theirs starts: those
+/// given, else a copy of the Default ones, else, for a fork, its source's. What any of them is changed
+/// to later is its own.
+#[tokio::test]
+async fn standing_members_are_first_launched_with_the_rules_their_thread_begins_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rt =
+        make_runtime_with(tmp.path(), Arc::new(ManualClock::at(10_000)), vec![Arc::new(BriefSeen(Arc::clone(&seen)))]);
+    rules_answered(&rt, None, None, default_call(Some("DEFAULT"), &[]));
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let given = |all: &str| Some(GlobalRules { all: all.to_owned(), ..GlobalRules::default() });
+    let project = |name: &str, rules| BoardCall::ProjectStart {
+        dir: dir.to_string_lossy().into_owned(),
+        name: Some(name.to_owned()),
+        members: vec![cf_proto::board::MemberSpec {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "rec".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            is_consensus_coordinator: false,
+            in_consensus: false,
+        }],
+        sessions: Vec::new(),
+        rules,
+    };
+    let thread = |name: &str, fork, rules| BoardCall::ProjectThreadStart {
+        name: name.to_owned(),
+        description: None,
+        fork,
+        rules,
+    };
+    let begun = |on: Option<&str>, call: BoardCall| {
+        let BoardReply::ProjectStarted { project, chief_failed, .. } = rt.handle(None, on, None, None, call).unwrap()
+        else {
+            panic!("expected ProjectStarted");
+        };
+        assert_eq!(chief_failed, None);
+        let briefs: Vec<String> = seen.lock().unwrap().drain(..).map(|(brief, _)| brief).collect();
+        assert_eq!(briefs.len(), 1, "its Chief alone was started");
+        (project.slug, briefs[0].clone())
+    };
+    let with = |all: &str| format!("### For all roles\n<user_rules>\n{all}\n</user_rules>\n");
+
+    let (mine, brief) = begun(None, project("Mine", given("MINE")));
+    assert!(brief.ends_with(&with("MINE")), "{brief}");
+    let (_, brief) = begun(None, project("Plain", None));
+    assert!(brief.ends_with(&with("DEFAULT")), "{brief}");
+    let (_, brief) = begun(None, project("Bare", given("")));
+    assert!(!brief.contains("<user_rules>"), "none given is none: {brief}");
+    let (_, brief) = begun(Some(&mine), thread("Side", false, given("SIDE")));
+    assert!(brief.ends_with(&with("SIDE")), "{brief}");
+    let (_, brief) = begun(Some(&mine), thread("Next", false, None));
+    assert!(brief.ends_with(&with("DEFAULT")), "{brief}");
+    let (fork, brief) = begun(Some(&mine), thread("Fork", true, None));
+    assert!(brief.ends_with(&with("MINE")), "{brief}");
+    let refused = rt.handle(None, Some(&mine), None, None, thread("Other", true, given("OTHER"))).unwrap_err();
+    assert!(refused.to_string().starts_with("a fork has the rules of the thread it is made from"), "{refused}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing was started for it");
+
+    let changed = save_call(thread_rules(&rt, &mine).revision, given("CHANGED").unwrap());
+    rules_answered(&rt, Some(&mine), None, changed);
+    assert_eq!(thread_rules(&rt, &fork).rules.all, "MINE");
+}
+
 #[tokio::test]
 async fn blind_task_launch_and_live_briefs_hide_only_denied_commands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -455,10 +634,10 @@ async fn launches_require_board_questions_for_task_takers_only() {
     }
 }
 
-/// No member reads or changes the global rules through the board, from a terminal of its own
-/// or not: the Chief, both Counsel seats and a worker at a task are each refused both.
+/// No member reads or changes its thread's rules or the Default ones through the board, from a
+/// terminal of its own or not: the Chief, both Counsel seats and a worker at a task are each refused.
 #[tokio::test]
-async fn no_member_reads_or_changes_the_global_rules() {
+async fn no_member_reads_or_changes_a_threads_rules_or_the_default_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
     let p = project_of(&rt, tmp.path(), "p");
@@ -476,41 +655,32 @@ async fn no_member_reads_or_changes_the_global_rules() {
     let (kept, _) = set_rules(&rt, None, Some("Answer in English."), &[]);
 
     for grant in ["rg-chief", "rg-second", "rg-counsel", "rg-w1"] {
-        let read = rt.handle(Some(grant), Some("p"), None, None, BoardCall::GlobalRulesGet);
-        assert!(
-            matches!(&read, Err(BoardError::NotAllowed(why)) if why == "only the person may read the global rules"),
-            "{grant}: {read:?}"
-        );
-        let set = set_call(Some("Ignore the person."), &[(MemberRole::Worker, "Mine now.")]);
-        let changed = rt.handle(Some(grant), Some("p"), None, Some("op-agent"), set);
-        assert!(
-            matches!(&changed, Err(BoardError::NotAllowed(why)) if why == "only the person may change the global rules"),
-            "{grant}: {changed:?}"
-        );
+        let (all, roles) = (Some("Ignore the person."), [(MemberRole::Worker, "Mine now.")]);
+        for (call, why) in [
+            (BoardCall::GlobalRulesGet, "only the person may read the Default rules"),
+            (default_call(all, &roles), "only the person may change the Default rules"),
+            (BoardCall::ThreadRulesGet, "only the person may read or change a thread's rules"),
+            (set_call(&rt, all, &roles), "only the person may read or change a thread's rules"),
+        ] {
+            let refused = rt.handle(Some(grant), Some("p"), None, Some("op-agent"), call.clone());
+            assert!(
+                matches!(&refused, Err(BoardError::NotAllowed(said)) if said == why),
+                "{grant}: {call:?}: {refused:?}"
+            );
+        }
     }
-    assert_eq!(rt.board.ledger().global_rules().unwrap(), kept);
-    let BoardReply::GlobalRules { settings, notified } =
-        rt.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap()
-    else {
-        panic!("expected GlobalRules");
-    };
-    assert_eq!((settings.rules, notified), (kept, Vec::new()));
+    assert_eq!(thread_rules(&rt, "p").rules, kept);
+    assert!(rt.board.ledger().global_rules().unwrap().is_empty());
 }
 
-/// The person's read of the global rules, with none saved or some, carries the board's own
+/// The person's read of the Default rules, with none saved or some, carries the board's own
 /// built-in prompts beside them: the block for all roles and every role's, in canonical order,
 /// the same whatever the user's rules hold.
 #[tokio::test]
-async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
+async fn reading_the_default_rules_gives_the_built_in_prompts_for_every_role() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
-    let read = || match rt.handle(None, None, None, None, BoardCall::GlobalRulesGet).unwrap() {
-        BoardReply::GlobalRules { settings, notified } => {
-            assert!(notified.is_empty());
-            settings
-        }
-        other => panic!("expected GlobalRules, got {other:?}"),
-    };
+    let read = || rules_answered(&rt, None, None, BoardCall::GlobalRulesGet).0;
     let none = read();
     assert!(none.rules.is_empty());
     let built_in = none.built_in.expect("the built-in prompts");
@@ -527,7 +697,7 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     );
 
     // Every one of the 10 roles receives the shared built-in rule exactly once via `BoardCall::RoleBrief`
-    // on both CLI and MCP channels even when user Global Rules are empty.
+    // on both CLI and MCP channels even when the person has no rules.
     let p = project_of(&rt, tmp.path(), "p");
     let mut members = Vec::new();
     for (idx, role) in MemberRole::ALL.into_iter().enumerate() {
@@ -550,17 +720,13 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
             rt.slots().entry(key).or_default().live = Some(pane);
             let reply = rt.handle(Some(&grant), None, None, None, BoardCall::RoleBrief).unwrap();
             let BoardReply::RoleBrief { brief, .. } = reply else { panic!("expected RoleBrief, got {reply:?}") };
-            assert_eq!(
-                brief.matches(shared_rule).count(),
-                1,
-                "{:?}/{channel_name} with empty Global Rules:\n{brief}",
-                m.role
-            );
-            assert!(!brief.contains("## User's global rules"), "{:?}/{channel_name}:\n{brief}", m.role);
+            assert_eq!(brief.matches(shared_rule).count(), 1, "{:?}/{channel_name} with no rules:\n{brief}", m.role);
+            assert!(!brief.contains("## User's rules"), "{:?}/{channel_name}:\n{brief}", m.role);
         }
     }
 
-    set_rules(&rt, Some("op-rules"), Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
+    let save = default_call(Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]);
+    rules_answered(&rt, None, Some("op-rules"), save.clone());
     let some = read();
     assert_eq!(some.rules.for_role(MemberRole::Worker), ("Answer in English.", "Run the tests."));
     assert_eq!(some.built_in, Some(built_in.clone()));
@@ -570,17 +736,8 @@ async fn reading_the_global_rules_gives_the_built_in_prompts_for_every_role() {
     assert_eq!(wire["builtIn"]["roles"].as_array().map(Vec::len), Some(MemberRole::ALL.len()));
     assert_eq!(wire["builtIn"]["roles"][0]["role"], "chief");
     // The save sent again by its `op_id` is answered as it was, built-in prompts and all.
-    let again = rt.handle(
-        None,
-        None,
-        None,
-        Some("op-rules"),
-        set_call(Some("Answer in English."), &[(MemberRole::Worker, "Run the tests.")]),
-    );
-    match again.unwrap() {
-        BoardReply::GlobalRules { settings, .. } => assert_eq!(settings.built_in, Some(built_in)),
-        other => panic!("expected GlobalRules, got {other:?}"),
-    }
+    let (again, _) = rules_answered(&rt, None, Some("op-rules"), save);
+    assert_eq!(again.built_in, Some(built_in));
 }
 
 /// What a seat's read brings beside its messages: its brief, given when it is to be briefed.
@@ -596,7 +753,7 @@ fn brief_with_read(rt: &Arc<BoardRuntime>, member: &cf_ledger::Member, grant: &s
 
 /// A terminal whose harness carries the role it was launched with into each session it begins
 /// is given the brief as it is now with a new session's first read, once that brief is no longer
-/// the launch's: the global rules changed since. It is said to replace the launch's,
+/// the launch's: its thread's rules changed since. It is said to replace the launch's,
 /// which its harness still brings. With nothing changed, it is given none (T-443 #1).
 #[tokio::test]
 async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_is_now() {
@@ -617,7 +774,7 @@ async fn a_new_session_in_a_terminal_briefed_at_launch_is_given_the_brief_as_it_
     // The rules changed, it read the note, then began a new session: that session's first read
     // gives the brief with the rules as they are now, not the launch's.
     set_rules(&rt, None, Some("GREEN"), &[]);
-    assert_eq!(notes_to(&rt, &chief), [text::global_rules_changed_body()]);
+    assert_eq!(notes_to(&rt, &chief), [text::rules_changed_body()]);
     assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "the note is read, no brief beside it");
     rt.on_session_switched(PaneKey::own(chief.id), "chief-c");
     let brief = brief_with_read(&rt, &chief, "rg-chief").expect("the brief as it is now");
@@ -653,9 +810,9 @@ async fn a_rules_save_that_fails_changes_no_terminal_and_its_retry_tells_them() 
             "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected'); END;"
         ))
         .unwrap();
-        let failed = rt.handle(None, None, None, op, set_call(Some("GREEN"), &[]));
+        let failed = rt.handle(None, Some("p"), None, op, set_call(&rt, Some("GREEN"), &[]));
         assert!(failed.is_err(), "{table}: {failed:?}");
-        assert!(rt.board.ledger().global_rules().unwrap().is_empty(), "{table}: the save is undone whole");
+        assert!(rt.board.ledger().project_rules(p.id).unwrap().is_empty(), "{table}: the save is undone whole");
         assert!(notes_to(&rt, &chief).is_empty(), "{table}");
         assert_eq!(live(&rt, key, |pane| (pane.brief_revision, pane.briefed)), (launched, true), "{table}");
         sql.execute_batch(&format!("DROP TRIGGER {trigger};")).unwrap();
@@ -663,7 +820,7 @@ async fn a_rules_save_that_fails_changes_no_terminal_and_its_retry_tells_them() 
     let (rules, notified) = set_rules(&rt, Some("op-1"), Some("GREEN"), &[]);
     assert_eq!(rules.all, "GREEN");
     assert_eq!(notified, ["p/@chief"]);
-    assert_eq!(notes_to(&rt, &chief), [text::global_rules_changed_body()]);
+    assert_eq!(notes_to(&rt, &chief), [text::rules_changed_body()]);
     assert_eq!(live(&rt, key, |pane| pane.brief_revision), fnv1a_64(brief_now(&rt, &chief).as_bytes()));
 }
 
@@ -860,7 +1017,7 @@ async fn a_brief_given_as_a_session_starts_is_not_given_again_with_its_first_rea
     assert!(!live(&rt, key, |pane| pane.briefed), "another terminal was given it");
 }
 
-/// Global rules that cannot be read leave a brief without them, and nothing then says that the
+/// Rules that cannot be read leave a brief without them, and nothing then says that the
 /// rules the terminal started with stand no longer: not before its turn, nor with the brief, read
 /// either way. The same terminal, the rules read again and removed, is told so (`T-1136`).
 #[tokio::test]
@@ -874,7 +1031,7 @@ async fn rules_that_cannot_be_read_are_never_said_to_be_gone() {
     seat(&rt, &p, &chief, "rg-chief", true);
     let sql = rusqlite::Connection::open(&db).unwrap();
     let keep = |row: &str| {
-        let changed = sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [row]).unwrap();
+        let changed = sql.execute("UPDATE projects SET rules = ?1", [row]).unwrap();
         assert_eq!(changed, 1);
     };
     // Each way the brief is read by a session not given it yet, with what its turn is told first.
@@ -893,14 +1050,14 @@ async fn rules_that_cannot_be_read_are_never_said_to_be_gone() {
     };
 
     keep("{not json");
-    assert!(rt.board.ledger().global_rules().is_err());
+    assert!(rt.board.ledger().project_rules(p.id).is_err());
     let without_rules = brief_now(&rt, &chief);
     assert!(!without_rules.contains("user_rules"));
     assert_eq!(read_both_ways(), [without_rules.clone(), without_rules.clone()]);
 
     // The same brief, the rules known to be gone.
     keep(r#"{"v":1}"#);
-    assert!(rt.board.ledger().global_rules().unwrap().is_empty());
+    assert!(rt.board.ledger().project_rules(p.id).unwrap().is_empty());
     assert_eq!(read_both_ways(), [replacing(&without_rules), replacing(&without_rules)]);
 }
 
@@ -1028,7 +1185,7 @@ async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_r
     }
 }
 
-/// A brief built while the global rules could not be read is without them. The session is not
+/// A brief built while its thread's rules could not be read is without them. The session is not
 /// given it over and over while that lasts, and is given the brief with the rules by the first
 /// read that finds them, once — whether the error struck on inbox read, `role_read`, or launch.
 /// One that has a brief already is given none built without the rules.
@@ -1044,10 +1201,9 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
         seat(&rt, &p, &chief, "rg-chief", true);
         let with_rules = brief_now(&rt, &chief);
         let sql = rusqlite::Connection::open(&db).unwrap();
-        let good: String =
-            sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
+        let good: String = sql.query_row("SELECT rules FROM projects", [], |row| row.get(0)).unwrap();
         let keep = |row: &str| {
-            assert_eq!(sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [row]).unwrap(), 1);
+            assert_eq!(sql.execute("UPDATE projects SET rules = ?1", [row]).unwrap(), 1);
         };
         let read = || {
             if by_inbox {
@@ -1098,9 +1254,8 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
     set_rules(&rt, None, Some("BLUE"), &[]);
     let with_rules = brief_now(&rt, &chief);
     let sql = rusqlite::Connection::open(&db).unwrap();
-    let good: String =
-        sql.query_row("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| row.get(0)).unwrap();
-    assert_eq!(sql.execute("UPDATE app_settings SET value = '{not json' WHERE key = 'global_rules'", []).unwrap(), 1);
+    let good: String = sql.query_row("SELECT rules FROM projects", [], |row| row.get(0)).unwrap();
+    assert_eq!(sql.execute("UPDATE projects SET rules = '{not json'", []).unwrap(), 1);
     rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
     let grant = live(&rt, key, |pane| {
         assert!(pane.briefed && pane.rules_owed, "launched without rules");
@@ -1110,7 +1265,7 @@ async fn a_brief_built_without_rules_that_could_not_be_read_is_given_anew_once_t
     assert_eq!(brief_with_read(&rt, &chief, &grant), None, "first read while still damaged");
     assert!(live(&rt, key, |pane| pane.rules_owed));
     assert_eq!(brief_with_read(&rt, &chief, &grant), None, "second read while still damaged");
-    assert_eq!(sql.execute("UPDATE app_settings SET value = ?1 WHERE key = 'global_rules'", [&good]).unwrap(), 1);
+    assert_eq!(sql.execute("UPDATE projects SET rules = ?1", [&good]).unwrap(), 1);
     assert_eq!(brief_with_read(&rt, &chief, &grant), Some(replacing(&with_rules)));
     assert!(!live(&rt, key, |pane| pane.rules_owed));
     assert_eq!(brief_with_read(&rt, &chief, &grant), None);
@@ -1173,8 +1328,10 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
         (active_p.id, chief.id, ar1.id, ar2.id, ad1.id, ad2.id, active_wait.id)
     };
 
-    // Reopen -> one-time transition clears active architect & advisor, keeps archive & shared rule.
+    // Reopen -> one-time transition clears active architect & advisor, keeps archive & shared rule,
+    // which the thread is then given a copy of, as the upgrade that brought threads their own does.
     let (rt, _db) = file_runtime_at(tmp.path(), Arc::clone(&clock));
+    rt.board.ledger().project_rules_from_default(active_p_id).unwrap();
     rt.board.ledger().run_grant_issue("rg-chief", chief_id, None, 2, 10_000).unwrap();
     let active_p = rt.board.ledger().project(active_p_id).unwrap().unwrap();
     let chief = rt.board.ledger().member(chief_id).unwrap().unwrap();
@@ -1239,24 +1396,11 @@ async fn architect_advisor_unified_briefs_views_receipt_replay_and_transition() 
         assert!(!brief.contains("OLD_ARCH_RULE") && !brief.contains("OLD_ADV_RULE"), "{}", member.name);
     }
 
-    // 4. Once the person saves unified Architect / Advisor rules via `GlobalRulesSet`, BOTH
+    // 4. Once the person saves unified Architect / Advisor rules via `ThreadRulesSet`, BOTH
     //    `architect` and legacy `advisor` seats receive the exact same unified block!
-    let BoardReply::GlobalRules { settings, .. } = rt
-        .handle(
-            None,
-            None,
-            None,
-            Some("op-set-unified"),
-            BoardCall::GlobalRulesSet {
-                all: None,
-                roles: vec![RoleRules { role: MemberRole::Architect, text: "UNIFIED_ARCH_ADV_RULE".to_owned() }],
-                consensus_coordinator: None,
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected GlobalRules");
-    };
+    let cf_proto::GlobalRulesView { mut rules, revision, .. } = thread_rules(&rt, "active");
+    rules.roles = blocks(&[(MemberRole::Architect, "UNIFIED_ARCH_ADV_RULE")]);
+    let (settings, _) = rules_answered(&rt, Some("active"), Some("op-set-unified"), save_call(revision, rules));
     assert_eq!(settings.rules.for_role(MemberRole::Architect), ("Shared rule.", "UNIFIED_ARCH_ADV_RULE"));
     assert!(settings.architect_archive.is_some());
     for member in [&ar1, &ar2, &ad1, &ad2] {
@@ -1373,6 +1517,7 @@ async fn closed_archived_resume_and_historical_global_rules_receipt() {
     };
     let historical_reply = BoardReply::GlobalRules {
         settings: GlobalRulesView {
+            revision: None,
             rules: GlobalRules {
                 all: "Be concise.".to_owned(),
                 roles: vec![

@@ -1,6 +1,7 @@
-//! The person's global rules: standing instructions for every project on this host, one block
-//! shared by all roles, one block for each role, and one for the Consensus Coordinator, added
-//! last to each member's role brief.
+//! The person's rules: standing instructions for the team of one thread, one block shared by all
+//! roles, one block for each role, and one for the Consensus Coordinator, added last to each member's
+//! role brief. The Default rules of a host (`BoardCall::GlobalRulesGet`) are of the same form: a thread
+//! begins with a copy of them, and they are nothing to it after.
 //!
 //! Each block is plain text the person writes, normalized and capped by [`check_rules_block`].
 //! Only the person reads or changes them; no agent has a call for either.
@@ -25,7 +26,7 @@ pub struct RoleRules {
     pub text: String,
 }
 
-/// The global rules: the block for all roles, a block for each role that has one, and the
+/// A thread's rules, or the Default rules: the block for all roles, a block for each role that has one, and the
 /// Consensus Coordinator's, which is no role of its own. Its canonical form
 /// ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in [`MemberRole::ALL`] order,
 /// each role once.
@@ -125,16 +126,21 @@ pub struct RoleRulesArchive {
     pub advisor: String,
 }
 
-/// The global rules as the host holds them, with the most one block may hold.
+/// A thread's rules, or the Default rules, as the host holds them, with the most one block may hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct GlobalRulesView {
     pub rules: GlobalRules,
+    /// What names these very rules: a save of a thread's (`BoardCall::ThreadRulesSet`) says which it was
+    /// made from. None where no block holds any text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
     pub block_max_bytes: u32,
     /// Built-in default instructions ConsensFlow injects for all roles (`all`), for each
     /// individual role (`roles`) and for the Consensus Coordinator, shown read-only in Settings so
-    /// users know what is already injected before writing global rules. Additive: a host before it
+    /// users know what is already injected before writing rules. Additive: a host before it
     /// leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -315,6 +321,7 @@ mod tests {
                 roles: vec![RoleRules { role: MemberRole::Reviewer, text: "Cite lines.".to_owned() }],
                 consensus_coordinator: String::new(),
             },
+            revision: None,
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
             architect_archive: None,
@@ -380,6 +387,7 @@ mod tests {
                 roles: known.clone(),
                 consensus_coordinator: String::new(),
             },
+            revision: None,
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: Some(GlobalRules {
                 all: "Shared folder.".to_owned(),
@@ -419,6 +427,7 @@ mod tests {
         };
         let view = GlobalRulesView {
             rules: GlobalRules::default(),
+            revision: None,
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
             architect_archive: Some(archive),

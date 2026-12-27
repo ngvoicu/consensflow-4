@@ -66,6 +66,7 @@ fn project_start(dir: &Path, id: &str) -> BoardCall {
         name: Some("demo".into()),
         members: vec![spec("chief", MemberRole::Chief, "pi"), spec("helper", MemberRole::Worker, "pi")],
         sessions: vec![MemberSessionSpec { member: "chief".into(), session_id: id.into() }],
+        rules: None,
     }
 }
 

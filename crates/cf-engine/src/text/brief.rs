@@ -1,5 +1,5 @@
 //! Role brief assembly (`roles/*.md`), the roles a coordinator may delegate to, and the user's
-//! global rules.
+//! rules for the thread.
 
 use cf_ledger::Member;
 use cf_proto::{GlobalRules, MemberRole, CONSENSUS_COORDINATOR};
@@ -16,7 +16,7 @@ pub(super) fn route(channel: Channel) -> &'static str {
 }
 
 /// Whose brief, commands and tools they are: a role's, or those of a Counsel with a place in the
-/// Consensus Group. The Coordinator has a brief and global rules of its own; one who takes part has
+/// Consensus Group. The Coordinator has a brief and rules of its own; one who takes part has
 /// a Counsel's, with its Consensus commands beside the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BriefRole {
@@ -75,7 +75,7 @@ impl BriefRole {
         }
     }
 
-    /// The word its global rules are changed by (`cf4 rules set <word>`).
+    /// The word its rules are changed by (`cf4 rules set <word>`).
     pub fn word(self) -> &'static str {
         match self {
             Self::Member(_) | Self::ConsensusParticipant => self.role().word(),
@@ -83,7 +83,7 @@ impl BriefRole {
         }
     }
 
-    /// The two blocks of the user's global rules it is given: the one for all roles, and its own.
+    /// The two blocks of its thread's rules it is given: the one for all roles, and its own.
     pub fn rules(self, rules: &GlobalRules) -> (&str, &str) {
         match self {
             Self::Member(_) | Self::ConsensusParticipant => rules.for_role(self.role()),
@@ -265,7 +265,7 @@ fn role_description(role: MemberRole) -> &'static str {
 pub(crate) const BUILT_IN_NAME: &str = "<name>";
 
 /// ConsensFlow's own instructions for all roles and for each role, for Settings to show read-only
-/// beside the user's global rules. `all` holds the shared built-in rule (`roles/shared-all.md`)
+/// beside the user's rules. `all` holds the shared built-in rule (`roles/shared-all.md`)
 /// once so it is not repeated in any role's own preview. `roles` holds every role in
 /// [`MemberRole::ALL`] order, assembled as [`role_brief`] assembles it (without `SHARED_ALL`), with
 /// what differs per project, member or channel said in brackets in its place, so no placeholder is
@@ -294,12 +294,16 @@ fn built_in_role_prompt(role: BriefRole) -> String {
     assemble(BUILT_IN_NAME, role, &parts, false).trim_end().to_owned()
 }
 
-/// Appends the `## User's global rules` section last: the user's rules `all` for every role, then
-/// `role_text` for `role`, each as saved in its own `<user_rules>` block, with nothing added.
+/// What the user's rules are to the brief they follow.
+const RULES_PRECEDENCE: &str =
+    "Where these differ from the brief above, follow these. They never change what the board allows.";
+
+/// Appends the `## User's rules` section last: how they stand to the brief, the user's rules `all` for
+/// every role, then `role_text` for `role`, each as saved in its own `<user_rules>` block.
 ///
-/// A block with no text is left out; with neither, `brief` is returned byte for byte, so a host
-/// without global rules gives every member the brief it gave before (no `brief_revision` change).
-pub fn with_global_rules(mut brief: String, role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
+/// A block with no text is left out; with neither, `brief` is returned byte for byte, so a thread
+/// without rules gives every member the brief alone.
+pub fn with_user_rules(mut brief: String, role: impl Into<BriefRole>, all: &str, role_text: &str) -> String {
     let (all, role_text) = (all.trim(), role_text.trim());
     if all.is_empty() && role_text.is_empty() {
         return brief;
@@ -307,7 +311,7 @@ pub fn with_global_rules(mut brief: String, role: impl Into<BriefRole>, all: &st
     if !brief.ends_with('\n') {
         brief.push('\n');
     }
-    brief.push_str("\n## User's global rules\n");
+    brief.push_str(&format!("\n## User's rules\n{RULES_PRECEDENCE}\n"));
     if !all.is_empty() {
         brief.push_str(&format!("\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n"));
     }

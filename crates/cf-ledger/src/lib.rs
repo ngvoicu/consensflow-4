@@ -489,6 +489,14 @@ pub struct ActiveConversation {
     pub launched: Option<Launched>,
 }
 
+/// The revisions of the role brief and of the rules a conversation is known to have been given, each
+/// none where that is not known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AckedRevisions {
+    pub role: Option<u64>,
+    pub rules: Option<u64>,
+}
+
 /// Who said a line of a conversation, as its harness's record has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sayer {

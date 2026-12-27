@@ -3,13 +3,18 @@ import type { GlobalRules } from "./GlobalRules";
 import type { RoleRulesArchive } from "./RoleRulesArchive";
 
 /**
- * The global rules as the host holds them, with the most one block may hold.
+ * A thread's rules, or the Default rules, as the host holds them, with the most one block may hold.
  */
-export type GlobalRulesView = { rules: GlobalRules, blockMaxBytes: number, 
+export type GlobalRulesView = { rules: GlobalRules, 
+/**
+ * What names these very rules: a save of a thread's (`BoardCall::ThreadRulesSet`) says which it was
+ * made from. None where no block holds any text.
+ */
+revision?: string, blockMaxBytes: number, 
 /**
  * Built-in default instructions ConsensFlow injects for all roles (`all`), for each
  * individual role (`roles`) and for the Consensus Coordinator, shown read-only in Settings so
- * users know what is already injected before writing global rules. Additive: a host before it
+ * users know what is already injected before writing rules. Additive: a host before it
  * leaves it out.
  */
 builtIn?: GlobalRules, 

@@ -779,6 +779,7 @@ fn start_board(rt: &Arc<BoardRuntime>, dir: &Path, slug: &str) -> cf_ledger::Pro
         dir: dir.to_string_lossy().into_owned(),
         name: Some(slug.into()),
         members,
+        rules: None,
     };
     let reply = rt.handle(None, None, None, None, call).unwrap();
     let BoardReply::ProjectStarted { project, chief_failed, not_started } = reply else { panic!("{reply:?}") };
@@ -1338,6 +1339,7 @@ async fn the_latest_conversation_in_a_shared_folder_is_refused_and_one_named_by_
         dir: dir.to_string_lossy().into_owned(),
         name: Some("beta".into()),
         members: vec![chief],
+        rules: None,
     };
     let why = refused(rt.handle(None, None, None, None, call), "alpha", "--resume <id>");
     assert!(why.starts_with("chief: "), "{why}");

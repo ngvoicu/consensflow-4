@@ -335,14 +335,15 @@ async fn a_first_read_gives_the_brief_anew_only_where_the_launch_brief_has_gone_
     assert_eq!(read(), (None, Some(hired.to_owned())));
     assert_eq!(read(), (None, None), "nothing of the tester told again");
 
-    // The global rules changed after launch, before the first read.
+    // Its thread's rules changed after launch, before the first read.
     launch();
-    let rules = BoardCall::GlobalRulesSet {
-        all: Some("Answer in English.".to_owned()),
+    let rules = BoardCall::ThreadRulesSet {
+        expected_revision: None,
+        all: "Answer in English.".to_owned(),
         roles: Vec::new(),
-        consensus_coordinator: None,
+        consensus_coordinator: String::new(),
     };
-    rt.handle(None, None, None, None, rules).unwrap();
+    rt.handle(None, Some("p"), None, None, rules).unwrap();
     assert_eq!(read(), (Some(format!("{}\n\n{}", text::BRIEF_REPLACES_EARLIER, brief_now())), None));
     assert_eq!(read(), (None, None));
 }

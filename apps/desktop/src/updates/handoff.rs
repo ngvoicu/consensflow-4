@@ -772,6 +772,7 @@ mod tests {
                     is_consensus_coordinator: false,
                     in_consensus: false,
                 }],
+                rules: None,
             },
         )
         .await;

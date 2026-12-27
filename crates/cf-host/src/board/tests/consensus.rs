@@ -201,6 +201,7 @@ async fn a_project_starts_with_its_group() {
             member("c2", MemberRole::Counsel, false, false),
         ],
         sessions: Vec::new(),
+        rules: None,
     };
     assert!(matches!(rt.handle(None, None, None, None, start(true)), Err(BoardError::Refused(_))));
     assert!(rt.board.ledger().projects().unwrap().is_empty());

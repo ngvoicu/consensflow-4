@@ -1,12 +1,54 @@
-//! The person's global rules on the command line (`cf4 rules`).
+//! The person's rules on the command line (`cf4 rules`): a thread's, or the Default ones a new
+//! thread begins with.
 
-use cf_proto::{BoardCall, MemberRole};
+use cf_proto::{BoardCall, GlobalRulesView, MemberRole};
 
 use crate::args::Command;
 use crate::command_line::{no_more, one, unknown_command, Line, Shape};
 use crate::team_cmd::selectable_role;
 
-/// One block of the person's global rules, as `cf4 rules` names it: `all`, for every role, a role's
+/// Whose rules a `cf4 rules` command is about, as its line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesOf {
+    /// `--project <slug>`: that thread's own.
+    Thread,
+    /// `--default`: those a new thread begins with a copy of.
+    Default,
+}
+
+impl RulesOf {
+    /// The one the line names; refused, with both ways, when it names none or both.
+    fn named(default: bool, project: bool) -> Result<Self, String> {
+        match (default, project) {
+            (true, false) => Ok(Self::Default),
+            (false, true) => Ok(Self::Thread),
+            (false, false) => Err("each thread has rules of its own. Say whose: cf4 rules --project <slug> for one \
+                                   thread's, or cf4 rules --default for those a new project or thread begins with"
+                .to_owned()),
+            (true, true) => Err("give --project <slug> or --default, not both: a change of the Default rules \
+                                 changes no thread there is"
+                .to_owned()),
+        }
+    }
+
+    /// What says it on the line.
+    pub fn option(self) -> &'static str {
+        match self {
+            Self::Thread => "--project <slug>",
+            Self::Default => "--default",
+        }
+    }
+
+    /// The call that reads them.
+    pub fn read(self) -> BoardCall {
+        match self {
+            Self::Thread => BoardCall::ThreadRulesGet,
+            Self::Default => BoardCall::GlobalRulesGet,
+        }
+    }
+}
+
+/// One block of the person's rules, as `cf4 rules` names it: `all`, for every role, a role's
 /// word, or the Consensus Coordinator's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesBlock {
@@ -27,7 +69,7 @@ impl RulesBlock {
         selectable_role(word, || {
             let words: Vec<&str> = MemberRole::ALL.iter().map(|role| role.word()).collect();
             format!(
-                "global rules are for all or one role: all, {}, {}; not {word:?}",
+                "rules are for all or one role: all, {}, {}; not {word:?}",
                 words.join(", "),
                 cf_proto::CONSENSUS_COORDINATOR
             )
@@ -44,8 +86,8 @@ impl RulesBlock {
         }
     }
 
-    /// The call that sets this block alone to `text` (empty clears it).
-    pub fn set(self, text: String) -> BoardCall {
+    /// The call that sets this block of the Default rules to `text` (empty clears it).
+    pub fn set_default(self, text: String) -> BoardCall {
         let (mut all, mut roles, mut consensus_coordinator) = (None, Vec::new(), None);
         match self {
             Self::All => all = Some(text),
@@ -55,15 +97,19 @@ impl RulesBlock {
         BoardCall::GlobalRulesSet { all, roles, consensus_coordinator }
     }
 
-    /// The one block `call` sets, when it sets one alone.
-    pub fn set_by(call: &BoardCall) -> Option<Self> {
-        let BoardCall::GlobalRulesSet { all, roles, consensus_coordinator } = call else { return None };
-        match (all, roles.as_slice(), consensus_coordinator) {
-            (Some(_), [], None) => Some(Self::All),
-            (None, [one], None) => Some(Self::Role(one.role)),
-            (None, [], Some(_)) => Some(Self::ConsensusCoordinator),
-            _ => None,
+    /// The call that sets this block to `text` in a thread's rules, read as `now`. The host is given
+    /// them whole: every other block goes as it was read, and is refused where they changed since.
+    pub fn set_in_thread(self, now: GlobalRulesView, text: String) -> BoardCall {
+        let cf_proto::GlobalRules { mut all, mut roles, mut consensus_coordinator } = now.rules;
+        match self {
+            Self::All => all = text,
+            Self::Role(role) => {
+                roles.retain(|block| block.role != role);
+                roles.push(cf_proto::RoleRules { role, text });
+            }
+            Self::ConsensusCoordinator => consensus_coordinator = text,
         }
+        BoardCall::ThreadRulesSet { expected_revision: now.revision, all, roles, consensus_coordinator }
     }
 
     /// Its text in `rules`, empty when it has none.
@@ -75,11 +121,11 @@ impl RulesBlock {
         }
     }
 
-    /// What `cf4 rules set` sends for it, from the text as written, piped or read from a file:
+    /// What `cf4 rules set` sends for it of the rules `of`, from the text as written, piped or read from a file:
     /// normalized here as the host keeps it ([`cf_proto::check_rules_block`]), so that no
     /// padding goes over the line. Refused here, as the host refuses it, when it is over what a
     /// block holds; and when nothing is left, since `clear` is how a block is emptied.
-    pub fn checked_text(self, raw: &str) -> Result<String, String> {
+    pub fn checked_text(self, of: RulesOf, raw: &str) -> Result<String, String> {
         let whose = match self {
             Self::All => "all roles",
             Self::Role(_) | Self::ConsensusCoordinator => self.word(),
@@ -87,7 +133,8 @@ impl RulesBlock {
         let text = cf_proto::check_rules_block(raw).map_err(|why| format!("Rules for {whose}: {why}"))?;
         if text.is_empty() {
             return Err(format!(
-                "the rules' text is empty after trimming; to remove the block use: cf4 rules clear {}",
+                "the rules' text is empty after trimming; to remove the block use: cf4 rules {} clear {}",
+                of.option(),
                 self.word()
             ));
         }
@@ -97,40 +144,47 @@ impl RulesBlock {
 
 /// What `cf4 rules <command>` takes.
 pub(crate) fn shape(verb: &[&str]) -> Shape {
+    let switches = &["--default"];
     match verb {
-        ["rules", "set"] => Shape { values: &["--file"], text_from: Some(3), ..Shape::default() },
-        _ => Shape::default(),
+        ["rules", "set"] => Shape { switches, values: &["--file"], text_from: Some(3), ..Shape::default() },
+        _ => Shape { switches, ..Shape::default() },
     }
 }
 
-pub(crate) fn parse(line: &mut Line, verb: &[&str]) -> Result<Command, String> {
+/// `project`: whether the line names one (`--project`).
+pub(crate) fn parse(line: &mut Line, verb: &[&str], project: bool) -> Result<Command, String> {
+    let of = RulesOf::named(line.switch("--default"), project);
     Ok(match verb {
         ["rules"] => {
             no_more(&line.all, 1, "rules")?;
-            Command::RulesShow { block: None }
+            Command::RulesShow { of: of?, block: None }
         }
         ["rules", "show"] => {
             no_more(&line.all, 3, &line.written)?;
-            Command::RulesShow { block: line.all.get(2).map(|word| RulesBlock::from_word(word)).transpose()? }
+            let block = line.all.get(2).map(|word| RulesBlock::from_word(word)).transpose()?;
+            Command::RulesShow { of: of?, block }
         }
         ["rules", "set"] => {
-            let block = RulesBlock::from_word(one(&line.all, 2, "whose rules (all or a role)")?)?;
+            let (of, block) = (of?, block_named(line)?);
             let text = line.text_from(3, "the rules' text", false)?;
             // Piped or from a file, it is checked once it is read (`apply_text_source`).
             let text = if line.text_source.is_some() {
                 text
             } else if line.all.len() > 3 {
-                block.checked_text(&text)?
+                block.checked_text(of, &text)?
             } else {
                 return Err("the rules' text is missing".to_owned());
             };
-            Command::Call(block.set(text))
+            Command::RulesSet { of, block, text }
         }
         ["rules", "clear"] => {
             no_more(&line.all, 3, &line.written)?;
-            let block = RulesBlock::from_word(one(&line.all, 2, "whose rules (all or a role)")?)?;
-            Command::Call(block.set(String::new()))
+            Command::RulesSet { of: of?, block: block_named(line)?, text: String::new() }
         }
         _ => return Err(unknown_command(verb)),
     })
+}
+
+fn block_named(line: &Line) -> Result<RulesBlock, String> {
+    RulesBlock::from_word(one(&line.all, 2, "whose rules (all or a role)")?)
 }

@@ -921,11 +921,11 @@ fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>, br
     body
 }
 
-/// Board note to a standing seat whose role brief changed with the user's global rules. One constant
+/// Board note to a standing seat whose role brief changed with its thread's rules. One constant
 /// body: a second save while it is unread adds no second note, and how to re-read the brief is said
 /// on read in the reader's own channel ([`super::reread_role_brief`]).
-pub fn global_rules_changed_body() -> &'static str {
-    "The user changed the global rules that apply to you. Re-read your role brief now and follow its \
-     \"User's global rules\" section from here on: it replaces the rules you started with. If the section \
+pub fn rules_changed_body() -> &'static str {
+    "The user changed the rules that apply to you. Re-read your role brief now and follow its \
+     \"User's rules\" section from here on: it replaces the rules you started with. If the section \
      is gone, those rules no longer apply."
 }

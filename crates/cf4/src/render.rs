@@ -5,8 +5,7 @@ use std::fmt::Write as _;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
     and_list, board_link_action, board_link_reason, board_link_state, consensus_guidance, from_the_person,
-    global_rules_changed_body, guidance_for, older_board_link_reason, reread_role_brief, start_waits_for_an_end,
-    Channel,
+    guidance_for, older_board_link_reason, reread_role_brief, rules_changed_body, start_waits_for_an_end, Channel,
 };
 use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
@@ -15,7 +14,7 @@ use cf_proto::{
     OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
-use crate::rules_cmd::RulesBlock;
+use crate::rules_cmd::{RulesBlock, RulesOf};
 use crate::{consensus_cmd, routines_cmd};
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen
@@ -1060,10 +1059,7 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", from_the_person(channel));
-        } else if message.from == BOARD
-            && message.kind == MessageKind::Note
-            && message.body == global_rules_changed_body()
-        {
+        } else if message.from == BOARD && message.kind == MessageKind::Note && message.body == rules_changed_body() {
             // The note is stored as it reads on either channel; how to re-read is said here.
             let _ = write!(out, "\n{}\n", reread_role_brief(channel));
         }
@@ -1075,7 +1071,7 @@ fn message_for(channel: Channel, message: &MessageView) -> String {
     out
 }
 
-/// What a block of the global rules is called: the word `cf4 rules` takes for it, and what it
+/// What a block of the person's rules is called: the word `cf4 rules` takes for it, and what it
 /// is where that word does not say.
 fn rules_label(block: RulesBlock) -> String {
     match block {
@@ -1093,7 +1089,7 @@ const ARCHITECT_RULES: RulesBlock = RulesBlock::Role(MemberRole::Architect);
 /// `{"block": "<all|role>", "text": "…", "blockMaxBytes": 2500}`, the text empty when none is set.
 /// The Architect / Advisor's also names, where present, its read-only backup (`architectArchive`),
 /// as the host's reply names it.
-pub fn global_rules_block_json(view: &GlobalRulesView, block: RulesBlock) -> String {
+pub fn rules_block_json(view: &GlobalRulesView, block: RulesBlock) -> String {
     let mut one = serde_json::json!({
         "block": block.word(),
         "text": block.text_in(&view.rules),
@@ -1126,74 +1122,85 @@ fn architect_rules_notes(view: &GlobalRulesView) -> String {
     out
 }
 
-/// `cf4 rules`: the host's global rules and what one block may hold; every block, or `only` one.
-pub fn global_rules(view: &GlobalRulesView, only: Option<RulesBlock>) -> String {
+/// What the rules of a thread, or the Default ones, are called, as a sentence begins.
+fn rules_name(of: RulesOf) -> &'static str {
+    match of {
+        RulesOf::Thread => "Rules",
+        RulesOf::Default => "Default rules",
+    }
+}
+
+/// `cf4 rules`: whose rules they are and what one block may hold; every block, or `only` one.
+pub fn rules(view: &GlobalRulesView, of: RulesOf, only: Option<RulesBlock>) -> String {
     let most = view.block_max_bytes;
-    let rules = &view.rules;
+    let (name, option) = (rules_name(of), of.option());
+    let none = match of {
+        RulesOf::Thread => "No rules set",
+        RulesOf::Default => "No Default rules set",
+    };
     if let Some(block) = only {
         let notes = if block == ARCHITECT_RULES { architect_rules_notes(view) } else { String::new() };
-        let text = block.text_in(rules);
+        let text = block.text_in(&view.rules);
+        let label = rules_label(block);
         if !text.is_empty() {
-            return format!(
-                "Global rules for {} · {} of {most} bytes\n{text}\n{notes}",
-                rules_label(block),
-                text.len()
-            );
+            return format!("{name} for {label} · {} of {most} bytes\n{text}\n{notes}", text.len());
         }
         return format!(
-            "No global rules set for {} (a block holds at most {most} bytes).\nSet them with: cf4 rules set {} \"<text>\"\n{notes}",
-            rules_label(block),
+            "{none} for {label} (a block holds at most {most} bytes).\nSet them with: cf4 rules {option} set {} \"<text>\"\n{notes}",
             block.word()
         );
     }
-    let notes = architect_rules_notes(view);
-    if rules.is_empty() {
+    if view.rules.is_empty() {
         return format!(
-            "No global rules set on this host (a block holds at most {most} bytes).\nSet one with: cf4 rules set <all|role> \"<text>\"\n{notes}"
+            "{none} (a block holds at most {most} bytes).\nSet one with: cf4 rules {option} set <all|role> \"<text>\"\n{}",
+            architect_rules_notes(view)
         );
     }
-    let mut out = format!(
-        "Global rules on this host: each team member of every project reads the block for all roles and its \
-         role's with its role brief (a block holds at most {most} bytes; keep secrets and tokens out).\n"
-    );
+    let whose = match of {
+        RulesOf::Thread => "Rules of this thread:",
+        RulesOf::Default => "Default rules: a new project or thread on this host begins with a copy of them, where",
+    };
+    format!(
+        "{whose} each team member reads the block for all roles and its role's with its role brief (a block holds \
+         at most {most} bytes; keep secrets and tokens out).\n{}",
+        rules_blocks(view)
+    )
+}
+
+/// Every block that holds text, with its size, and the Architect / Advisor's backup.
+fn rules_blocks(view: &GlobalRulesView) -> String {
+    let mut out = String::new();
     let blocks = std::iter::once(RulesBlock::All)
-        .chain(rules.roles.iter().map(|block| RulesBlock::Role(block.role)))
+        .chain(view.rules.roles.iter().map(|block| RulesBlock::Role(block.role)))
         .chain([RulesBlock::ConsensusCoordinator]);
     for block in blocks {
-        let text = block.text_in(rules);
+        let text = block.text_in(&view.rules);
         if !text.is_empty() {
             let _ = write!(out, "\n{} · {} bytes\n{text}\n", rules_label(block), text.len());
         }
     }
-    out.push_str(&notes);
-    out
+    out + &architect_rules_notes(view)
 }
 
-/// What `cf4 rules set|clear <block>` did: the block as the host keeps it now, and who was told.
-fn global_rules_set(view: &GlobalRulesView, block: RulesBlock, notified: &[String]) -> String {
+/// What `cf4 rules set|clear <block>` did: the block as the host keeps it now, and what it changes for
+/// the members there are.
+pub fn rules_set(view: &GlobalRulesView, of: RulesOf, block: RulesBlock, notified: &[String]) -> String {
+    let (name, label) = (rules_name(of), rules_label(block));
     let text = block.text_in(&view.rules);
-    let mut out = if text.is_empty() {
-        format!("Global rules for {} cleared.\n", rules_label(block))
+    let done = if text.is_empty() {
+        format!("{name} for {label} cleared.")
     } else {
-        format!(
-            "Global rules for {} set · {} of {} bytes\n{text}\n",
-            rules_label(block),
-            text.len(),
-            view.block_max_bytes
-        )
+        format!("{name} for {label} set · {} of {} bytes\n{text}", text.len(), view.block_max_bytes)
     };
-    out.push_str(&rules_told(notified));
-    out
-}
-
-/// Who a save of the global rules told to read its role brief again.
-fn rules_told(notified: &[String]) -> String {
-    if notified.is_empty() {
-        "No running Chief or Counsel was sent a note now; each team member reads the rules with its role brief.\n"
-            .to_owned()
-    } else {
-        format!("Told to read their role brief again: {}.\n", notified.join(", "))
-    }
+    let told = match of {
+        RulesOf::Default => "Only a project or thread started from now on begins with them.".to_owned(),
+        RulesOf::Thread if notified.is_empty() => {
+            "No running Chief or Counsel was sent a note now; each team member reads the rules with its role brief."
+                .to_owned()
+        }
+        RulesOf::Thread => format!("Told to read their role brief again: {}.", notified.join(", ")),
+    };
+    format!("{done}\n{told}\n")
 }
 
 /// A harness's models as a read listed them: one line each, as `--model` takes it, with its
@@ -1425,12 +1432,6 @@ fn reply_at(
             | BoardCall::MemberRetryCancel { .. },
             BoardReply::Member { member },
         ) => retry_reply(call, member, Reader::of(caller_role, channel), now_ms),
-        // One block set or cleared, as `cf4 rules set|clear <block>` does it.
-        (BoardCall::GlobalRulesSet { .. }, BoardReply::GlobalRules { settings, notified })
-            if RulesBlock::set_by(call).is_some() =>
-        {
-            global_rules_set(settings, RulesBlock::set_by(call).unwrap_or(RulesBlock::All), notified)
-        }
         // Told to a task nobody has read yet: it went into its brief, read with the task.
         (BoardCall::Say { .. }, BoardReply::Task { task }) => {
             format!("Added to {}'s brief: its member reads it with the task.\n", task.id)
@@ -2039,15 +2040,8 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
             ),
         },
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
-        // Every block; who was told, where a save told anyone. `cf4 rules set|clear` names its
-        // block ([`reply_at`]) and `cf4 rules show <block>` shows one ([`global_rules`]).
-        BoardReply::GlobalRules { settings, notified } => {
-            let mut out = global_rules(settings, None);
-            if !notified.is_empty() {
-                out.push_str(&rules_told(notified));
-            }
-            out
-        }
+        // `cf4 rules` says whose they are, and who was told ([`rules`], [`rules_set`]).
+        BoardReply::GlobalRules { settings, .. } => rules_blocks(settings),
         BoardReply::DefaultTeam { members: None, .. } => "No Default Team is saved on this host.\n".to_owned(),
         BoardReply::DefaultTeam { members: Some(members), .. } => default_team(members),
         BoardReply::DefaultTeamSaved { members, updated_projects, .. } => {

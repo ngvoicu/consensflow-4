@@ -397,7 +397,7 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    assert_eq!(SCHEMA_VERSION, 53);
+    assert_eq!(SCHEMA_VERSION, 54);
     assert!(inspect_readonly(&path).is_err());
     assert!(!path.exists());
     let store = Ledger::open(&path).unwrap();
@@ -420,7 +420,7 @@ fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
 #[test]
 fn incompatible_database_versions_are_rejected_without_changing_the_file_or_its_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    for version in [0, 21, 46, 47, 48, 49, 50, 51, 52, 54, 99] {
+    for version in [0, 21].into_iter().chain(46..SCHEMA_VERSION).chain([SCHEMA_VERSION + 1, 99]) {
         for wal in [false, true] {
             let path = tmp.path().join(format!("board-{version}-{wal}.sqlite3"));
             let conn = Connection::open(&path).unwrap();
@@ -482,6 +482,7 @@ fn every_layout_from_46_upgrades_once_and_keeps_every_row() {
                  updated_at_ms) VALUES (4, 1, 'By hand', 'And?', 0, '[]', '', 45, 0, 7, 8);
              INSERT INTO project_routine_members VALUES (4, 2);",
         ),
+        (53, A_WORKSPACE_EACH),
     ];
     for from in 46..SCHEMA_VERSION {
         let tmp = tempfile::tempdir().unwrap();
@@ -554,6 +555,82 @@ fn every_layout_from_46_upgrades_once_and_keeps_every_row() {
         assert_eq!(backups.len(), 1);
         assert_eq!(inspect_readonly(&backups[0]).unwrap().schema_version, from);
         assert_eq!(rows_of(&Connection::open(&backups[0]).unwrap()), before);
+    }
+}
+
+/// The person's rules go to every thread there is, open, closed or archived, as they are stored: with
+/// the fields and roles this build does not know, and the backup of the old Architect and Advisor
+/// rules. They stay the Default rules too, and from then on each is changed alone.
+#[test]
+fn every_layout_from_46_gives_each_thread_a_copy_of_the_hosts_rules() {
+    let kept = r#"{"v":2,"all":"Be brief.","later":{"x":[1,2]},"roles":{"worker":"Test it.","wizard":"Cast."},"architect_merge_archive":{"v":1,"resolved_at_ms":7,"architect":"Old arch.","advisor":"Old adv."}}"#;
+    let legacy =
+        r#"{"v":1,"all":"Be brief.","roles":{"advisor":"Old adv.","architect":"Old arch.","worker":"Test it."}}"#;
+    let raw =
+        |store: &Ledger, sql: &str| -> Vec<Option<String>> { store.many(sql, [], |row| Ok(Ok(row.get(0)?))).unwrap() };
+    for from in 46..SCHEMA_VERSION {
+        for rules in [None, Some(kept), Some(legacy), Some("not json")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("board.sqlite3");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(layout_sql(from)).unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, slug, name, dir, created_at_ms, archived_at_ms) VALUES
+                    (1, 'open', 'Open', '/one', 1, NULL), (3, 'closed', 'Closed', '/one', 2, NULL),
+                    (4, 'archived', 'Archived', '/two', 3, 9);",
+            )
+            .unwrap();
+            if from >= 51 {
+                conn.execute_batch("UPDATE projects SET closed_at_ms = 8 WHERE id IN (3, 4);").unwrap();
+            }
+            if from >= 53 {
+                conn.execute_batch(A_WORKSPACE_EACH).unwrap();
+            }
+            if let Some(rules) = rules {
+                conn.execute("INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)", [rules]).unwrap();
+            }
+            conn.pragma_update(None, "user_version", from).unwrap();
+            drop(conn);
+
+            let store = Ledger::open(&path).unwrap();
+            let default = raw(&store, "SELECT value FROM app_settings WHERE key = 'global_rules'").pop().flatten();
+            let threads = raw(&store, "SELECT rules FROM projects ORDER BY id");
+            assert_eq!(threads, vec![default.clone(); 3], "{from}: {rules:?}");
+            if rules != Some(legacy) {
+                assert_eq!(default.as_deref(), rules, "{from}: stored as it was");
+            }
+            if rules == Some("not json") {
+                assert!(store.global_rules().is_err() && store.project_rules(1).is_err(), "{from}");
+                continue;
+            }
+            let state = store.global_rules_state().unwrap();
+            for id in [1, 3, 4] {
+                assert_eq!(store.project_rules_state(id).unwrap(), state, "{from}: {id}");
+            }
+            assert_eq!(state.rules.is_empty(), rules.is_none(), "{from}");
+            // The old pair is out of the way in every copy, and kept in each.
+            assert_eq!(state.rules.for_role(MemberRole::Architect).1, "", "{from}");
+            let archive = state.architect_archive.as_ref();
+            assert_eq!(archive.map(|old| old.advisor.as_str()), rules.map(|_| "Old adv."), "{from}");
+
+            // Each is changed alone from here on, whatever else is stored beside its blocks.
+            let own = cf_proto::GlobalRules { all: "Mine.".to_owned(), ..state.rules.clone() };
+            let saved = store.project_rules_set(3, &own).unwrap();
+            assert_eq!((&saved.rules, &saved.architect_archive), (&own, &state.architect_archive), "{from}");
+            store.global_rules_patch(Some("For new ones."), &[]).unwrap();
+            drop(store);
+            let store = Ledger::open(&path).unwrap();
+            assert_eq!(store.project_rules_state(1).unwrap(), state, "{from}");
+            assert_eq!(store.project_rules_state(4).unwrap(), state, "{from}");
+            assert_eq!(store.project_rules(3).unwrap(), own, "{from}");
+            assert_eq!(store.global_rules().unwrap().all, "For new ones.", "{from}");
+            if rules == Some(kept) {
+                let edited = raw(&store, "SELECT rules FROM projects WHERE id = 3").pop().flatten().unwrap();
+                let mut expected: serde_json::Value = serde_json::from_str(kept).unwrap();
+                expected["all"] = "Mine.".into();
+                assert_eq!(serde_json::from_str::<serde_json::Value>(&edited).unwrap(), expected, "{from}");
+            }
+        }
     }
 }
 
@@ -1374,6 +1451,7 @@ fn layout_sql(layout: i64) -> &'static str {
         50 => include_str!("../tests/fixtures/layout-50.sql"),
         51 => include_str!("../tests/fixtures/layout-51.sql"),
         52 => include_str!("../tests/fixtures/layout-52.sql"),
+        53 => include_str!("../tests/fixtures/layout-53.sql"),
         _ => unreachable!("no fixture of layout {layout}"),
     }
 }
@@ -1385,14 +1463,33 @@ fn backups_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&named)).collect()
 }
 
+/// What makes each project of a layout 53 store, written down without one, a workspace's only thread.
+const A_WORKSPACE_EACH: &str =
+    "INSERT INTO workspaces (id, name) SELECT id, name FROM projects; UPDATE projects SET workspace_id = id;";
+
 /// Holds an upgraded store to a new one's schema and to the rows it had: every one is there with its
-/// values, and beside them is only a workspace for each project, of its id and name.
+/// values, and beside them is only a workspace for each project, of its id and name. Each project has
+/// the host's rules, and of no conversation is it known what it was given.
 fn assert_upgraded_whole(conn: &Connection, before: &Rows, from: i64) {
     assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
     assert_eq!(layout_of(conn), layout_of(&Ledger::in_memory().unwrap().conn()), "from {from}");
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap(), "from {from}");
     let mut after = rows_of(conn);
-    let workspaces = after.remove("workspaces").unwrap();
+    let saved = |key: &str| rusqlite::types::Value::Text(key.to_owned());
+    let host_rules = before["app_settings"].iter().find(|row| row["key"] == saved("global_rules"));
+    let host_rules = host_rules.map_or(rusqlite::types::Value::Null, |row| row["value"].clone());
+    for project in &after["projects"] {
+        assert_eq!(project["rules"], host_rules, "from {from}");
+    }
+    for conversation in &after["conversations"] {
+        for column in ["acked_role_rev", "acked_rules_rev"] {
+            assert_eq!(conversation[column], rusqlite::types::Value::Null, "from {from}: {column}");
+        }
+    }
+    let workspaces = after["workspaces"].clone();
+    if !before.contains_key("workspaces") {
+        after.remove("workspaces");
+    }
     assert_eq!(workspaces.len(), after["projects"].len(), "from {from}");
     for (workspace, project) in workspaces.iter().zip(&after["projects"]) {
         assert_eq!((&workspace["id"], &workspace["name"]), (&project["id"], &project["name"]), "from {from}");
@@ -2399,7 +2496,7 @@ fn role_rules(role: MemberRole, text: &str) -> cf_proto::RoleRules {
     cf_proto::RoleRules { role, text: text.to_owned() }
 }
 
-/// Global rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
+/// The Default rules live in the `app_settings` row `'global_rules'`: no migration of their own (they
 /// came at schema 37; 38 adds only `messages.revision`, `T-606`; 40 only lets projects share a
 /// folder, `MPSF-01`; 41 only keeps reminders, `CID-05`; 43 only drops `members.own_hands`,
 /// `SC-01`; 44 only lets a project be archived), empty until written, kept across the store being
@@ -2529,6 +2626,116 @@ fn a_global_rules_save_keeps_what_it_does_not_change_of_a_later_builds_row() {
     ledger.exec("UPDATE app_settings SET value = '[1]' WHERE key = 'global_rules'", []).unwrap();
     assert!(ledger.global_rules_patch(Some("x"), &[]).is_err());
     assert_eq!(stored_global_rules(&ledger), serde_json::json!([1]));
+}
+
+/// A thread's rules are its own: written block by block, copied whole from the Default rules or from
+/// another thread, and still there once that one is removed. What names them is what they say.
+#[test]
+fn a_threads_rules_are_its_own_and_outlive_the_thread_they_were_copied_from() {
+    let ledger = Ledger::in_memory().unwrap();
+    let source = ledger.project_add("shop", "Shop", "/work/shop", 1).unwrap();
+    let fork =
+        ledger.project_add_in_workspace(source.workspace_id, Some(source.id), "shop-fork", "Fork", &source.dir, 2);
+    let fork = fork.unwrap();
+    let none = ledger.project_rules_state(source.id).unwrap();
+    assert!(none.rules.is_empty() && none.revision().is_none());
+
+    let rules = |all: &str, worker: &str, coordinator: &str| cf_proto::GlobalRules {
+        all: all.to_owned(),
+        roles: vec![role_rules(MemberRole::Worker, worker)],
+        consensus_coordinator: coordinator.to_owned(),
+    };
+    let set = |id: i64, rules: &cf_proto::GlobalRules| ledger.project_rules_set(id, rules).unwrap();
+    let first = set(source.id, &rules("Be brief.", "Test it.", "Quote."));
+    assert_eq!(first.rules, rules("Be brief.", "Test it.", "Quote."));
+    assert_eq!(ledger.project_rules_state(source.id).unwrap(), first);
+    assert!(ledger.project_rules(fork.id).unwrap().is_empty() && ledger.global_rules().unwrap().is_empty());
+
+    // One block changed is another revision; the same text again is the first one.
+    let revision = first.revision().unwrap();
+    let names = [("Be brief", "Test it.", "Quote."), ("Be brief.", "Test.", "Quote."), ("Be brief.", "Test it.", "")];
+    for (all, worker, coordinator) in names {
+        assert_ne!(set(source.id, &rules(all, worker, coordinator)).revision().unwrap(), revision);
+    }
+    assert_eq!(set(source.id, &first.rules).revision(), Some(revision.clone()));
+
+    ledger.project_rules_copy(source.id, fork.id).unwrap();
+    ledger.project_remove(source.id).unwrap();
+    assert_eq!(ledger.project_rules_state(fork.id).unwrap(), first);
+    let cleared = set(fork.id, &cf_proto::GlobalRules::default());
+    assert!(cleared.rules.is_empty() && cleared.revision().is_none());
+
+    ledger.global_rules_patch(Some("By default."), &[]).unwrap();
+    ledger.project_rules_from_default(fork.id).unwrap();
+    assert_eq!(ledger.project_rules(fork.id).unwrap(), ledger.global_rules().unwrap());
+}
+
+/// A block of a thread's rules that is not text is left as it is by a save of the others, and refused
+/// where it would be written over.
+#[test]
+fn a_damaged_block_of_a_threads_rules_is_never_written_over() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("shop", "Shop", "/work/shop", 1).unwrap();
+    let stored = r#"{"v":1,"all":"Be brief.","roles":{"architect":{"bad":1}}}"#;
+    ledger.exec("UPDATE projects SET rules = ?2 WHERE id = ?1", (project.id, stored)).unwrap();
+    let raw = || -> String {
+        ledger
+            .one("SELECT rules FROM projects WHERE id = ?1", [project.id], |row| Ok(Ok(row.get(0)?)))
+            .unwrap()
+            .unwrap()
+    };
+    let with = |role, text: &str| cf_proto::GlobalRules {
+        all: "Be brief.".to_owned(),
+        roles: vec![role_rules(role, text)],
+        consensus_coordinator: String::new(),
+    };
+    let why = ledger.project_rules_set(project.id, &with(MemberRole::Architect, "Mine.")).unwrap_err();
+    assert!(matches!(&why, LedgerError::RulesRepairRequired(why) if why.starts_with("projects.rules")), "{why}");
+    assert_eq!(raw(), stored);
+    ledger.project_rules_set(project.id, &with(MemberRole::Worker, "Test it.")).unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&raw()).unwrap();
+    assert_eq!(kept["roles"], serde_json::json!({ "architect": { "bad": 1 }, "worker": "Test it." }));
+}
+
+/// What a conversation is known to have been given is kept, all 64 bits of it, over a reopen and while
+/// the conversation goes on. It is of that conversation alone: another one starts with nothing known.
+#[test]
+fn what_a_conversation_was_given_is_kept_with_it_and_not_with_the_next() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    let project = store.project_add("shop", "Shop", "/work/shop", 1).unwrap();
+    let chief = store.member_add(&member(project.id, "chief", MemberRole::Chief, "p-1"), 1).unwrap().id;
+    let unknown = AckedRevisions::default();
+    let given = AckedRevisions { role: Some(u64::MAX), rules: Some(1) };
+    // With no conversation yet there is nothing to write it down with.
+    store.conversation_acked_set(chief, None, given).unwrap();
+    assert_eq!(store.conversation_acked(chief, None).unwrap(), unknown);
+
+    store.conversation_set(chief, None, "pi", "first", 2).unwrap();
+    store.conversation_set(chief, Some(7), "pi", "of a task", 2).unwrap();
+    assert_eq!(store.conversation_acked(chief, None).unwrap(), unknown);
+    store.conversation_acked_set(chief, None, given).unwrap();
+    assert_eq!(store.conversation_acked(chief, Some(7)).unwrap(), unknown);
+    drop(store);
+
+    let store = Ledger::open(&path).unwrap();
+    store.conversation_set(chief, None, "pi", "first", 3).unwrap();
+    assert_eq!(store.conversation_acked(chief, None).unwrap(), given);
+    let stored: String = store
+        .one("SELECT acked_rules_rev FROM conversations WHERE task_id = 0", [], |row| Ok(Ok(row.get(0)?)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, "0000000000000001");
+    let of_the_brief = AckedRevisions { rules: None, ..given };
+    store.conversation_acked_set(chief, None, of_the_brief).unwrap();
+    assert_eq!(store.conversation_acked(chief, None).unwrap(), of_the_brief);
+
+    for (harness, name) in [("pi", "second"), ("codex", "second")] {
+        store.conversation_acked_set(chief, None, given).unwrap();
+        store.conversation_set(chief, None, harness, name, 4).unwrap();
+        assert_eq!(store.conversation_acked(chief, None).unwrap(), unknown, "{harness} {name}");
+    }
 }
 
 #[test]

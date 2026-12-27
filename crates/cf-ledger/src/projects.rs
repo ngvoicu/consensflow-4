@@ -1,13 +1,33 @@
 //! Project rows in the board store (`ARCH-25`).
 
 use rusqlite::{params, OptionalExtension as _};
+use sha2::{Digest, Sha256};
 
 use crate::receipts::project_incarnation_scope_range;
 use crate::schema::{from_ms, ms, project_row, PROJECT_COLS};
 use crate::{Ledger, LedgerError, Project};
 
-/// Structured read-only state of the person's host-wide global rules from
-/// `app_settings['global_rules']`.
+/// Whose rules a row holds.
+#[derive(Clone, Copy)]
+enum RulesOf {
+    /// The person's Default rules: `app_settings['global_rules']`.
+    Default,
+    /// One thread's own: `projects.rules`.
+    Thread(i64),
+}
+
+impl RulesOf {
+    /// Where they are stored, as an error says it.
+    fn place(self) -> &'static str {
+        match self {
+            Self::Default => "app_settings.global_rules",
+            Self::Thread(_) => "projects.rules",
+        }
+    }
+}
+
+/// Structured read-only state of the rules stored in one place: the person's Default rules, or a
+/// thread's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalRulesState {
     /// Effective canonical rules for currently selectable roles (`MemberRole::ALL`).
@@ -15,6 +35,14 @@ pub struct GlobalRulesState {
     /// Read-only backup of previous `architect` and/or legacy `advisor` rules kept outside
     /// active rules.
     pub architect_archive: Option<cf_proto::RoleRulesArchive>,
+}
+
+impl GlobalRulesState {
+    /// What names these very rules: a save says which ones it was made from. None where there are none.
+    pub fn revision(&self) -> Option<String> {
+        let json = (!self.rules.is_empty()).then(|| serde_json::json!(self.rules).to_string())?;
+        Some(Sha256::digest(json).iter().map(|byte| format!("{byte:02x}")).collect())
+    }
 }
 
 fn sqlite_epoch_ms(tx: &rusqlite::Transaction<'_>) -> u64 {
@@ -71,11 +99,11 @@ fn collect_v1_archives(stored: &serde_json::Map<String, serde_json::Value>) -> V
     out
 }
 
-/// One-time `[OE-09]` transition run inside `Ledger::prepared`'s startup transaction: clears
-/// legacy `roles.advisor` (and paired `roles.architect`) so the unified Architect / Advisor field
-/// starts empty, preserving any existing backup key(s) verbatim and storing uncovered active whole
-/// blocks separately outside active rules. Never fails database open on malformed, non-text, or
-/// invalid UTF-8 values.
+/// One-time `[OE-09]` transition run inside `Ledger::prepared`'s startup transaction, and before an
+/// upgrade gives each thread a copy of these rules: clears legacy `roles.advisor` (and paired
+/// `roles.architect`) so the unified Architect / Advisor field starts empty, preserving any existing
+/// backup key(s) verbatim and storing uncovered active whole blocks separately outside active rules.
+/// Never fails database open on malformed, non-text, or invalid UTF-8 values.
 pub(crate) fn transition_legacy_architect_advisor_rules(tx: &rusqlite::Transaction<'_>) -> Result<(), LedgerError> {
     use rusqlite::types::ValueRef;
     use serde_json::{Map, Value};
@@ -304,28 +332,90 @@ impl Ledger {
         })
     }
 
-    /// Reads the structured state of the person's host-wide global rules from
+    /// Reads the person's Default rules, what a new thread is given a copy of, from
     /// `app_settings['global_rules']`. Never mutates on read.
     pub fn global_rules_state(&self) -> Result<GlobalRulesState, LedgerError> {
-        let Some(stored) = self.global_rules_row()? else {
-            return Ok(GlobalRulesState::default());
-        };
-        Ok(parse_global_rules_state(&stored))
+        self.rules_state(RulesOf::Default)
     }
 
-    /// Reads the person's host-wide global rules from `app_settings['global_rules']`, in
-    /// canonical form ([`cf_proto::GlobalRules::canonical`]); none stored reads as empty. A role
-    /// word this build does not know, or a block that is not text, is skipped, not refused: a
-    /// later build may store more roles than this one has.
+    /// The Default rules in canonical form ([`cf_proto::GlobalRules::canonical`]); none stored reads
+    /// as empty. A role word this build does not know, or a block that is not text, is skipped, not
+    /// refused: a later build may store more roles than this one has.
     pub fn global_rules(&self) -> Result<cf_proto::GlobalRules, LedgerError> {
         Ok(self.global_rules_state()?.rules)
     }
 
-    /// Changes only the blocks given in `app_settings['global_rules']` and returns the resulting
+    /// Changes only the blocks given of the Default rules and returns the resulting
     /// [`GlobalRulesState`], treating `architect` identically to every other selectable role while
-    /// preserving `architect_merge_archive` and unknown JSON fields intact.
+    /// preserving `architect_merge_archive` and unknown JSON fields intact. No thread is changed.
     pub fn global_rules_patch_state(
         &self,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+        consensus_coordinator: Option<&str>,
+    ) -> Result<GlobalRulesState, LedgerError> {
+        self.rules_patch(RulesOf::Default, all, roles, consensus_coordinator)
+    }
+
+    /// Changes only the blocks given of the Default rules and returns the effective canonical rules
+    /// ([`Self::global_rules_patch_state`]).
+    pub fn global_rules_patch(
+        &self,
+        all: Option<&str>,
+        roles: &[cf_proto::RoleRules],
+    ) -> Result<cf_proto::GlobalRules, LedgerError> {
+        Ok(self.global_rules_patch_state(all, roles, None)?.rules)
+    }
+
+    /// The rules of the thread `id`, read as the Default rules are.
+    pub fn project_rules_state(&self, id: i64) -> Result<GlobalRulesState, LedgerError> {
+        self.rules_state(RulesOf::Thread(id))
+    }
+
+    /// The rules of the thread `id` in canonical form; one that has none reads as empty.
+    pub fn project_rules(&self, id: i64) -> Result<cf_proto::GlobalRules, LedgerError> {
+        Ok(self.project_rules_state(id)?.rules)
+    }
+
+    /// Makes `rules` those of the thread `id`. Only the blocks that differ are written: whatever else
+    /// is stored beside them stays, as in [`Self::global_rules_patch_state`].
+    pub fn project_rules_set(&self, id: i64, rules: &cf_proto::GlobalRules) -> Result<GlobalRulesState, LedgerError> {
+        self.atomic(|| {
+            let saved = self.project_rules(id)?;
+            let roles: Vec<cf_proto::RoleRules> = cf_proto::MemberRole::ALL
+                .into_iter()
+                .filter_map(|role| {
+                    let text = rules.for_role(role).1;
+                    (text != saved.for_role(role).1).then(|| cf_proto::RoleRules { role, text: text.to_owned() })
+                })
+                .collect();
+            let all = (rules.all != saved.all).then_some(rules.all.as_str());
+            let consensus_coordinator = (rules.consensus_coordinator != saved.consensus_coordinator)
+                .then_some(rules.consensus_coordinator.as_str());
+            self.rules_patch(RulesOf::Thread(id), all, &roles, consensus_coordinator)
+        })
+    }
+
+    /// Gives the thread `id` a copy of the Default rules, whole, as they are stored now.
+    pub fn project_rules_from_default(&self, id: i64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE projects SET rules = (SELECT value FROM app_settings WHERE key = 'global_rules') WHERE id = ?1",
+            [id],
+        )
+    }
+
+    /// Gives the thread `to` a copy of the rules of the thread `from`, whole, as they are stored now.
+    pub fn project_rules_copy(&self, from: i64, to: i64) -> Result<(), LedgerError> {
+        self.exec("UPDATE projects SET rules = (SELECT rules FROM projects WHERE id = ?1) WHERE id = ?2", [from, to])
+    }
+
+    fn rules_state(&self, of: RulesOf) -> Result<GlobalRulesState, LedgerError> {
+        Ok(self.rules_row(of)?.as_ref().map(parse_global_rules_state).unwrap_or_default())
+    }
+
+    fn rules_patch(
+        &self,
+        of: RulesOf,
         all: Option<&str>,
         roles: &[cf_proto::RoleRules],
         consensus_coordinator: Option<&str>,
@@ -338,12 +428,17 @@ impl Ledger {
                 blocks.insert(key.to_owned(), text.into());
             }
         }
-        let not_patched = |what: &str| {
-            LedgerError::Unknown(format!("app_settings.global_rules {what}: it is left as it is, not overwritten"))
+        let place = of.place();
+        let not_patched =
+            |what: &str| LedgerError::Unknown(format!("{place} {what}: it is left as it is, not overwritten"));
+        let not_text = |block: &str| {
+            LedgerError::RulesRepairRequired(format!(
+                "{place} has a non-string `{block}` block: it is left as it is, not overwritten; repair the row \
+                 before editing it"
+            ))
         };
         self.atomic(|| {
-            let existing = self.global_rules_row()?;
-            let mut stored = match existing {
+            let mut stored = match self.rules_row(of)? {
                 None => Map::from_iter([("v".to_owned(), Value::from(1))]),
                 Some(Value::Object(stored)) => stored,
                 Some(_) => return Err(not_patched("is not a JSON object")),
@@ -351,10 +446,7 @@ impl Ledger {
             for (key, text) in [("all", all), ("consensus_coordinator", consensus_coordinator)] {
                 let Some(text) = text else { continue };
                 if stored.get(key).is_some_and(|v| !v.is_string()) {
-                    return Err(LedgerError::RulesRepairRequired(format!(
-                        "app_settings.global_rules has a non-string `{key}` block: it is left as it is, not \
-                         overwritten; repair the row before editing it"
-                    )));
+                    return Err(not_text(key));
                 }
                 put(&mut stored, key, text);
             }
@@ -367,10 +459,7 @@ impl Ledger {
                 for block in roles {
                     let key = block.role.word();
                     if blocks.get(key).is_some_and(|v| !v.is_string()) {
-                        return Err(LedgerError::RulesRepairRequired(format!(
-                            "app_settings.global_rules has a non-string `roles.{key}` block: it is left as it is, \
-                             not overwritten; repair the row before editing it"
-                        )));
+                        return Err(not_text(&format!("roles.{key}")));
                     }
                 }
                 for block in roles {
@@ -381,34 +470,34 @@ impl Ledger {
                 }
             }
             let json = Value::Object(stored).to_string();
-            self.exec(
-                "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![json],
-            )?;
-            self.global_rules_state()
+            match of {
+                RulesOf::Default => self.exec(
+                    "INSERT INTO app_settings (key, value) VALUES ('global_rules', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [json],
+                )?,
+                RulesOf::Thread(id) => self.exec("UPDATE projects SET rules = ?2 WHERE id = ?1", params![id, json])?,
+            }
+            self.rules_state(of)
         })
     }
 
-    /// Changes only the blocks given in `app_settings['global_rules']` and returns the effective
-    /// canonical rules ([`Self::global_rules_patch_state`]).
-    pub fn global_rules_patch(
-        &self,
-        all: Option<&str>,
-        roles: &[cf_proto::RoleRules],
-    ) -> Result<cf_proto::GlobalRules, LedgerError> {
-        Ok(self.global_rules_patch_state(all, roles, None)?.rules)
-    }
-
-    /// The `'global_rules'` row as JSON, or `None` with no row.
-    fn global_rules_row(&self) -> Result<Option<serde_json::Value>, LedgerError> {
-        let raw: Option<String> =
-            self.one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))?;
-        raw.map(|json| {
-            serde_json::from_str(&json)
-                .map_err(|why| LedgerError::Unknown(format!("app_settings.global_rules invalid JSON: {why}")))
-        })
-        .transpose()
+    /// The rules as they are stored, or `None` with none.
+    fn rules_row(&self, of: RulesOf) -> Result<Option<serde_json::Value>, LedgerError> {
+        let raw: Option<Option<String>> = match of {
+            RulesOf::Default => {
+                self.one("SELECT value FROM app_settings WHERE key = 'global_rules'", [], |row| Ok(Ok(row.get(0)?)))?
+            }
+            RulesOf::Thread(id) => {
+                self.one("SELECT rules FROM projects WHERE id = ?1", [id], |row| Ok(Ok(row.get(0)?)))?
+            }
+        };
+        raw.flatten()
+            .map(|json| {
+                serde_json::from_str(&json)
+                    .map_err(|why| LedgerError::Unknown(format!("{} invalid JSON: {why}", of.place())))
+            })
+            .transpose()
     }
 
     /// Records that this host created a fresh `Named::AsAsked` session `name` on `harness` for a

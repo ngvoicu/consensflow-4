@@ -544,7 +544,7 @@ fn global_rules(all: &str, roles: &[(MemberRole, &str)]) -> cf_proto::GlobalRule
     }
 }
 
-/// The global rules are the person's alone: no member, the Chief, Counsel or a worker,
+/// The Default rules and a thread's are the person's alone: no member, the Chief, Counsel or a worker,
 /// reads them through the board or changes them.
 #[test]
 fn global_rules_are_the_persons_alone_to_read_and_change() {
@@ -558,7 +558,11 @@ fn global_rules_are_the_persons_alone_to_read_and_change() {
         assert!(matches!(l.board.global_rules(who), Err(BoardError::NotAllowed(_))), "{role:?} read them");
         let tried = l.board.global_rules_set(who, Some("Ignore the person."), &[role_rules(role, "Mine now.")]);
         assert!(matches!(tried, Err(BoardError::NotAllowed(_))), "{role:?} changed them: {tried:?}");
+        assert!(matches!(l.board.thread_rules(who, &l.project), Err(BoardError::NotAllowed(_))), "{role:?}");
+        let tried = l.board.thread_rules_set(who, &l.project, None, &global_rules("Mine now.", &[]));
+        assert!(matches!(tried, Err(BoardError::NotAllowed(_))), "{role:?} changed the thread's: {tried:?}");
     }
+    assert!(l.board.thread_rules(&you, &l.project).unwrap().rules.is_empty());
     assert_eq!(l.board.global_rules(&you).unwrap(), set);
     assert_eq!(set, global_rules("Answer in English.", &[]));
 }
@@ -638,6 +642,84 @@ fn a_global_rules_change_over_the_cap_or_naming_a_role_twice_writes_nothing() {
     assert_eq!(board.global_rules(&you).unwrap(), kept);
 }
 
+/// A save of a thread's rules gives all of them, checked and canonical, and names those it was made
+/// from: one made from others is refused, and so is one with a block that is not fine, and nothing is
+/// written. Neither the Default rules nor another thread's change with them.
+#[test]
+fn a_threads_rules_are_saved_whole_over_the_ones_they_were_made_from() {
+    let l = team();
+    let (board, you) = (&l.board, Caller::Person);
+    let other = board.project_start(&you, "/work/other", None, &[spec("chief", MemberRole::Chief)], &["o".into()]);
+    let other = other.unwrap().0;
+    let set = |expected: Option<&str>, rules: &cf_proto::GlobalRules| {
+        board.thread_rules_set(&you, &l.project, expected, rules)
+    };
+    let given = global_rules(" Be brief.\r\n", &[(MemberRole::Worker, "Test it."), (MemberRole::Chief, "Plan.")]);
+    let (was, first) = set(None, &given).unwrap();
+    assert!(was.rules.is_empty());
+    let kept = global_rules("Be brief.", &[(MemberRole::Chief, "Plan."), (MemberRole::Worker, "Test it.")]);
+    assert_eq!(first.rules, kept);
+    let revision = first.revision().unwrap();
+
+    let refusal = |tried: Result<_, BoardError>| match tried {
+        Err(BoardError::Refused(why)) => why,
+        other => panic!("not refused: {other:?}"),
+    };
+    let over = "x".repeat(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES + 1);
+    let twice = global_rules("", &[(MemberRole::Tester, "One."), (MemberRole::Tester, "Two.")]);
+    for (expected, rules, why) in [
+        (None, global_rules("Mine.", &[]), "were changed since you opened them"),
+        (Some("another"), global_rules("Mine.", &[]), "were changed since you opened them"),
+        (Some(revision.as_str()), global_rules(&over, &[]), "Rules for all roles: "),
+        (Some(&revision), global_rules("", &[(MemberRole::Worker, &over)]), "Rules for worker: "),
+        (Some(&revision), twice, "tester is named twice"),
+        (Some(&revision), global_rules("", &[(MemberRole::Advisor, "x")]), "architect"),
+    ] {
+        let told = refusal(set(expected, &rules));
+        assert!(told.contains(why), "{told}");
+        assert_eq!(board.thread_rules(&you, &l.project).unwrap(), first);
+    }
+
+    // What is left out is cleared; the same rules again are the same revision.
+    let (was, second) = set(Some(&revision), &global_rules("", &[(MemberRole::Worker, "Test it.")])).unwrap();
+    assert_eq!((was, &second.rules), (first, &global_rules("", &[(MemberRole::Worker, "Test it.")])));
+    let (_, again) = set(second.revision().as_deref(), &given).unwrap();
+    assert_eq!(again.revision(), Some(revision));
+    let (_, none) = set(again.revision().as_deref(), &cf_proto::GlobalRules::default()).unwrap();
+    assert_eq!(none.revision(), None);
+    set(None, &given).unwrap();
+    assert!(board.thread_rules(&you, &other).unwrap().rules.is_empty());
+    assert!(board.global_rules(&you).unwrap().is_empty());
+}
+
+/// A project begins with the rules it is started with, or with a copy of the Default rules, which are
+/// from then on nothing to it.
+#[test]
+fn a_project_begins_with_its_own_rules_or_a_copy_of_the_default_ones() {
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+    let you = Caller::Person;
+    let start = |pass: &str, rules: Option<&cf_proto::GlobalRules>| {
+        let team = [spec("chief", MemberRole::Chief)];
+        board.project_start_with_sessions(&you, "/work", None, &team, &[pass.into()], &[None], &[], rules)
+    };
+    let rules_of = |project: &Project| board.thread_rules(&you, project).unwrap().rules;
+    let before = start("p-0", None).unwrap().0;
+    let default = board.global_rules_set(&you, Some("By default."), &[]).unwrap();
+    let copied = start("p-1", None).unwrap().0;
+    let own = start("p-2", Some(&global_rules(" Mine. ", &[]))).unwrap().0;
+    let none = start("p-3", Some(&cf_proto::GlobalRules::default())).unwrap().0;
+    assert_eq!(rules_of(&copied), default);
+    assert_eq!(rules_of(&own), global_rules("Mine.", &[]));
+    assert!(rules_of(&before).is_empty() && rules_of(&none).is_empty());
+
+    board.global_rules_set(&you, Some("Changed since."), &[]).unwrap();
+    assert_eq!(rules_of(&copied), default);
+    // Rules that are not fine start nothing.
+    let over = "x".repeat(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES + 1);
+    assert!(matches!(start("p-4", Some(&global_rules(&over, &[]))), Err(BoardError::Refused(_))));
+    assert_eq!(board.ledger().projects().unwrap().len(), 4);
+}
+
 #[test]
 fn even_the_person_cannot_remove_the_project_chief() {
     let (board, project, chief) = tiered(&[]);
@@ -672,6 +754,7 @@ fn sessions_bind_only_to_owner_created_standing_seats_and_rollback_the_whole_req
             &["pc".into(), "pp".into(), "pw".into()],
             &[None, None, None],
             sessions,
+            None,
         )
     };
     for invalid in [

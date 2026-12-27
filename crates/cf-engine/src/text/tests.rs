@@ -628,15 +628,19 @@ fn stored_agent_facing_bodies_are_channel_neutral() {
             }
         }
     }
-    add("global_rules_changed_body", global_rules_changed_body().to_owned());
+    add("rules_changed_body", rules_changed_body().to_owned());
     for (what, body) in &bodies {
         assert_eq!(leaks_how(body), None, "{what} says how, not what:\n{body}");
         assert!(!body.contains("the person"), "{what} says 'the person':\n{body}");
     }
     // How to re-read is said on read, in the reader's channel.
-    let changed = global_rules_changed_body();
+    let changed = rules_changed_body();
     assert!(!changed.contains("cf4 ") && !changed.contains("role_read"), "{changed}");
 }
+
+/// What a brief says of the user's rules before giving them.
+const RULES_PRECEDENCE: &str =
+    "Where these differ from the brief above, follow these. They never change what the board allows.";
 
 /// Every role's brief, in both channels.
 fn every_brief() -> Vec<(MemberRole, Channel, String)> {
@@ -670,24 +674,23 @@ fn only_task_takers_must_ask_on_the_board() {
     }
 }
 
-/// No global rules, or rules of only whitespace: the brief is the one given before, byte for
-/// byte, so its revision does not change on upgrade.
+/// No rules, or rules of only whitespace: the brief alone, byte for byte.
 #[test]
-fn global_rules_with_no_text_leave_the_brief_byte_for_byte_unchanged() {
+fn rules_with_no_text_leave_the_brief_byte_for_byte_unchanged() {
     for (role, channel, brief) in every_brief() {
         for (all, own) in [("", ""), (" \n\t", "\n\n")] {
-            let ruled = with_global_rules(brief.clone(), role, all, own);
+            let ruled = with_user_rules(brief.clone(), role, all, own);
             assert_eq!(ruled.as_bytes(), brief.as_bytes(), "{role:?}/{channel:?}");
         }
     }
     // Not even a closing newline is added to a brief without one.
-    assert_eq!(with_global_rules("no newline".to_owned(), MemberRole::Worker, "", ""), "no newline");
+    assert_eq!(with_user_rules("no newline".to_owned(), MemberRole::Worker, "", ""), "no newline");
 }
 
 /// Each role's heading names it by its word (the one `cf4 rules set <role>` takes), including both
-/// designers. Both blocks come last, each in its own tags, with no preamble before them.
+/// designers. Both blocks come last, each in its own tags, after how they stand to the brief.
 #[test]
-fn global_rules_come_last_in_their_tags_for_every_role() {
+fn rules_come_last_in_their_tags_for_every_role() {
     let words = [
         (MemberRole::Chief, "chief"),
         (MemberRole::Counsel, "counsel"),
@@ -702,19 +705,19 @@ fn global_rules_come_last_in_their_tags_for_every_role() {
     assert_eq!(words.map(|(role, _)| role), MemberRole::ALL);
     for (role, channel, brief) in every_brief() {
         let word = words.iter().find(|(r, _)| *r == role).map(|(_, word)| *word).unwrap();
-        let ruled = with_global_rules(brief.clone(), role, "Use British spelling.", "Keep it short.");
+        let ruled = with_user_rules(brief.clone(), role, "Use British spelling.", "Keep it short.");
         let added = ruled.strip_prefix(brief.as_str()).expect("the brief comes first, as it was");
         assert_eq!(
             added,
             format!(
-                "\n## User's global rules\n\n\
+                "\n## User's rules\n{RULES_PRECEDENCE}\n\n\
                      ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n\n\
                      ### For your role ({word})\n<user_rules>\nKeep it short.\n</user_rules>\n"
             ),
             "{role:?}/{channel:?}"
         );
         // Last: after the sub-agent rule.
-        let rules_at = ruled.find("## User's global rules").unwrap();
+        let rules_at = ruled.find("## User's rules").unwrap();
         assert!(ruled.find("## Sub-agents").unwrap() < rules_at, "{role:?}/{channel:?}:\n{ruled}");
         assert_eq!(ruled.matches("<user_rules>").count(), 2, "{ruled}");
         assert_eq!(ruled.matches("</user_rules>").count(), 2, "{ruled}");
@@ -728,29 +731,29 @@ fn global_rules_come_last_in_their_tags_for_every_role() {
 
 /// One block or the other alone: only its own heading and tags.
 #[test]
-fn global_rules_for_all_roles_or_one_role_alone_leave_the_other_out() {
+fn rules_for_all_roles_or_one_role_alone_leave_the_other_out() {
     let brief = role_brief("w1", MemberRole::Worker, Channel::Cli);
-    let all_only = with_global_rules(brief.clone(), MemberRole::Worker, "  Use British spelling.\n", "");
+    let all_only = with_user_rules(brief.clone(), MemberRole::Worker, "  Use British spelling.\n", "");
     assert_eq!(
         all_only.strip_prefix(brief.as_str()).unwrap(),
         format!(
-            "\n## User's global rules\n\n\
+            "\n## User's rules\n{RULES_PRECEDENCE}\n\n\
                  ### For all roles\n<user_rules>\nUse British spelling.\n</user_rules>\n"
         )
     );
-    let role_only = with_global_rules(brief.clone(), MemberRole::Designer, "", "PNG only.");
+    let role_only = with_user_rules(brief.clone(), MemberRole::Designer, "", "PNG only.");
     assert_eq!(
         role_only.strip_prefix(brief.as_str()).unwrap(),
         format!(
-            "\n## User's global rules\n\n\
+            "\n## User's rules\n{RULES_PRECEDENCE}\n\n\
                  ### For your role (designer)\n<user_rules>\nPNG only.\n</user_rules>\n"
         )
     );
     // A brief without a closing newline gets one before the section's blank line.
-    let bare = with_global_rules("Brief.".to_owned(), MemberRole::Chief, "", "Rule.");
-    assert!(bare.starts_with("Brief.\n\n## User's global rules\n\n"), "{bare}");
+    let bare = with_user_rules("Brief.".to_owned(), MemberRole::Chief, "", "Rule.");
+    assert!(bare.starts_with(&format!("Brief.\n\n## User's rules\n{RULES_PRECEDENCE}\n\n")), "{bare}");
     // Several lines of a rule keep their own line breaks inside the tags.
-    let lines = with_global_rules(brief.clone(), MemberRole::Worker, "One.\n\n- Two.", "");
+    let lines = with_user_rules(brief.clone(), MemberRole::Worker, "One.\n\n- Two.", "");
     assert!(lines.ends_with("<user_rules>\nOne.\n\n- Two.\n</user_rules>\n"), "{lines}");
 }
 
@@ -1007,7 +1010,7 @@ fn approved_built_in_shared_holds_single_rule_and_not_in_role_previews() {
         );
         for gone in [
             "## Shared folder",
-            "User's global rules",
+            "User's rules",
             "precedence",
             "OPERATING RULE",
             "Others work in",
@@ -1018,7 +1021,7 @@ fn approved_built_in_shared_holds_single_rule_and_not_in_role_previews() {
         }
     }
     // Every effective brief across all 10 roles and both channels includes the shared rule
-    // exactly once, including when user Global Rules are empty.
+    // exactly once, including when the user has no rules.
     for (role, channel, brief) in every_brief() {
         assert_eq!(
             brief.matches(SHARED_ALL_RULE).count(),
@@ -1030,10 +1033,10 @@ fn approved_built_in_shared_holds_single_rule_and_not_in_role_previews() {
             1,
             "{role:?}/{channel:?} must include shared section once:\n{brief}"
         );
-        let with_empty_rules = with_global_rules(brief.clone(), role, "", "");
+        let with_empty_rules = with_user_rules(brief.clone(), role, "", "");
         assert_eq!(with_empty_rules.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
-        let with_user_rules = with_global_rules(brief, role, "User shared.", "User own.");
-        assert_eq!(with_user_rules.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
+        let ruled = with_user_rules(brief, role, "User shared.", "User own.");
+        assert_eq!(ruled.matches(SHARED_ALL_RULE).count(), 1, "{role:?}/{channel:?}");
     }
     // Both Architect and legacy Advisor resolve to the single unified Architect / Advisor brief.
     for role in [MemberRole::Architect, MemberRole::Advisor] {
@@ -1473,12 +1476,12 @@ fn no_other_brief_or_preview_says_a_word_of_the_consensus_group() {
     };
     assert_eq!(BriefRole::from(MemberRole::Counsel).rules(&rules), ("Be brief.", "Name the risk."));
     let (all, own) = BriefRole::ConsensusCoordinator.rules(&rules);
-    let ruled = with_global_rules(coordinator_brief(Channel::Cli), BriefRole::ConsensusCoordinator, all, own);
+    let ruled = with_user_rules(coordinator_brief(Channel::Cli), BriefRole::ConsensusCoordinator, all, own);
     assert!(
-        ruled.ends_with(
-            "\n## User's global rules\n\n### For all roles\n<user_rules>\nBe brief.\n</user_rules>\n\n\
+        ruled.ends_with(&format!(
+            "\n## User's rules\n{RULES_PRECEDENCE}\n\n### For all roles\n<user_rules>\nBe brief.\n</user_rules>\n\n\
                  ### For your role (consensus-coordinator)\n<user_rules>\nSay who agreed.\n</user_rules>\n"
-        ),
+        )),
         "{ruled}"
     );
 }
@@ -1556,24 +1559,24 @@ fn approved_previews_say_in_brackets_what_differs_in_a_real_brief() {
 }
 
 #[test]
-fn approved_global_rules_are_the_users_text_with_no_added_prose() {
+fn approved_rules_are_the_users_text_with_only_their_precedence_said() {
     let all = "Use British spelling.\n\n- Keep  two  spaces.";
     for (role, channel, brief) in every_brief() {
-        let ruled = with_global_rules(brief.clone(), role, all, "Keep it short.");
+        let ruled = with_user_rules(brief.clone(), role, all, "Keep it short.");
         assert_eq!(
             ruled.strip_prefix(brief.as_str()).map(str::to_owned),
             Some(format!(
-                "\n## User's global rules\n\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n\n\
+                "\n## User's rules\n{RULES_PRECEDENCE}\n\n### For all roles\n<user_rules>\n{all}\n</user_rules>\n\n\
                      ### For your role ({})\n<user_rules>\nKeep it short.\n</user_rules>\n",
                 role.word()
             )),
             "{role:?}/{channel:?}"
         );
-        let alone = with_global_rules(brief.clone(), role, "", "Only mine.");
+        let alone = with_user_rules(brief.clone(), role, "", "Only mine.");
         assert_eq!(
             alone.strip_prefix(brief.as_str()).map(str::to_owned),
             Some(format!(
-                "\n## User's global rules\n\n### For your role ({})\n<user_rules>\nOnly mine.\n</user_rules>\n",
+                "\n## User's rules\n{RULES_PRECEDENCE}\n\n### For your role ({})\n<user_rules>\nOnly mine.\n</user_rules>\n",
                 role.word()
             )),
             "{role:?}/{channel:?}"

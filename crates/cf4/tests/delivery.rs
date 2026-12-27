@@ -405,6 +405,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
                 is_consensus_coordinator: false,
                 in_consensus: false,
             }],
+            rules: None,
         },
     );
     assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");
@@ -1187,6 +1188,7 @@ fn what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited() {
                     in_consensus: false,
                 },
             ],
+            rules: None,
         },
     );
     assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");

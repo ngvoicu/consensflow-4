@@ -239,6 +239,7 @@ macro_rules! rules_by_kind {
 }
 
 const CHANGES_A_MEMBER: &str = "only the person may change or retry a team member";
+const THREAD_RULES: &str = "only the person may read or change a thread's rules";
 const DEFAULT_TEAM: &str = "only the person may use the Default Team";
 const DEFAULT_COUNSEL: &str = "only the person may use the Default Counsel";
 const LISTS_HARNESSES: &str = "only the user may list harnesses and models";
@@ -258,6 +259,8 @@ rules_by_kind! {
     ProjectResume | ProjectClose | ProjectRemove => R::PANES,
     ProjectRename | ProjectArchive | ProjectRestore | ProjectDescribe | ProjectAutoQuotaRecovery => R::LEDGER,
     GlobalRulesSet => R::LEDGER,
+    ThreadRulesGet => R::LOOKS.only(Person, THREAD_RULES),
+    ThreadRulesSet => R::LEDGER.only(Person, THREAD_RULES),
     DefaultTeamGet => R::LOOKS.only(Person, DEFAULT_TEAM),
     DefaultTeamSet | TeamApplyDefault => R::LEDGER.only(Person, DEFAULT_TEAM),
     DefaultCounselGet => R::LOOKS.only(Person, DEFAULT_COUNSEL),

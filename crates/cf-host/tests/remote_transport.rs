@@ -373,6 +373,7 @@ async fn rm15_durable_op_id_deduplicates_across_abrupt_transport_disconnect() {
                 is_consensus_coordinator: false,
                 in_consensus: false,
             }],
+            rules: None,
         },
         session: None,
         op_id: Some("op-rm15-dedup-1".into()),

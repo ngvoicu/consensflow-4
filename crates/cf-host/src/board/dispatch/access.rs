@@ -173,7 +173,7 @@ impl BoardRuntime {
                 Ok(Some(own_blind))
             }
             // Hard-deny every other board call (memory search, history, log page, screen,
-            // for_you, team_news, project lookup/list, specs, global rules, coordinator/person
+            // for_you, team_news, project lookup/list, specs, rules, coordinator/person
             // mutations) with a uniform content-free error before any lookup or receipt replay.
             BoardCall::MemorySearch { .. }
             | BoardCall::MemoryWithdraw { .. }
@@ -190,6 +190,8 @@ impl BoardRuntime {
             | BoardCall::SpecsFile { .. }
             | BoardCall::GlobalRulesGet
             | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::ThreadRulesGet
+            | BoardCall::ThreadRulesSet { .. }
             | BoardCall::DefaultTeamGet
             | BoardCall::DefaultTeamSet { .. }
             | BoardCall::DefaultCounselGet

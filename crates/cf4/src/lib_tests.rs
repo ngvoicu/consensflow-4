@@ -230,11 +230,17 @@ fn a_host_that_pages_badly_is_refused_never_looped_on() {
 fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_not() {
     let name = || "w1".to_owned();
     let changes = [
-        BoardCall::ProjectThreadStart { name: name(), description: None, fork: false },
+        BoardCall::ProjectThreadStart { name: name(), description: None, fork: false, rules: None },
         BoardCall::ProjectRename { name: name(), workspace: false },
         BoardCall::ProjectDescribe { description: "Mine".to_owned() },
         BoardCall::ProjectRemove,
         BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new(), consensus_coordinator: None },
+        BoardCall::ThreadRulesSet {
+            expected_revision: None,
+            all: String::new(),
+            roles: Vec::new(),
+            consensus_coordinator: String::new(),
+        },
         BoardCall::MemberChange {
             name: name(),
             new_name: None,
@@ -279,6 +285,7 @@ fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_n
         BoardCall::ForYou,
         BoardCall::ProjectList,
         BoardCall::GlobalRulesGet,
+        BoardCall::ThreadRulesGet,
     ];
     for call in &looks {
         assert!(!call.is_durable_mutation() && call.is_read_only(), "{call:?} only looks");
@@ -553,7 +560,7 @@ async fn a_call_goes_to_any_host_of_this_protocol() {
         },
         BoardCall::MemoryWithdraw { handle: "M-1".to_owned() },
         BoardCall::NativeSpecList { status: None },
-        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true },
+        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true, rules: None },
         BoardCall::ProjectRename { name: "Site".to_owned(), workspace: true },
         BoardCall::ConsensusSearch { query: Some("SQLite".to_owned()), before: None, limit: None },
         BoardCall::RoutineList,
@@ -676,7 +683,7 @@ async fn t1500_b4_w2b_reads_and_writes_require_matching_non_empty_host_id_on_ret
             needs: None,
             checks: Some(vec!["T-1".to_owned()]),
         },
-        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true },
+        BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: true, rules: None },
         routine_on_demand_drafted(),
     ];
 
@@ -2190,6 +2197,7 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
             ref dir,
             ref name,
             ref members,
+            rules: None,
         } if sessions.is_empty() && dir == "/work/demo"
             && name.as_deref() == Some("App")
             && members.len() == 1

@@ -40,6 +40,8 @@ impl Rearms {
             | BoardCall::MemoryWithdraw { .. }
             // Reading what waits for the person is no act on the team either.
             | BoardCall::Inbox
+            // A thread's rules change what its members read, not what runs.
+            | BoardCall::ThreadRulesSet { .. }
             // A dismissal changes only the person's read receipt.
             | BoardCall::QuestionDismiss { .. } => Self::Never,
             call if is_recovery(call) || call.is_read_only() => Self::Never,
@@ -55,7 +57,7 @@ pub(super) enum Announces {
     Now,
     /// In the list of projects too.
     InTheList,
-    /// The new unread count, or a draft's new text, only once its receipt is saved.
+    /// The new unread count, a draft's new text, or a thread's new rules, only once its receipt is saved.
     OnceSaved,
 }
 
@@ -71,7 +73,9 @@ impl Announces {
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore => Self::InTheList,
             // A Counsel's draft revised changes only its own text and revision (`T-606`).
-            BoardCall::QuestionDismiss { .. } | BoardCall::MessageRevise { .. } => Self::OnceSaved,
+            BoardCall::QuestionDismiss { .. } | BoardCall::MessageRevise { .. } | BoardCall::ThreadRulesSet { .. } => {
+                Self::OnceSaved
+            }
             BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => Self::Never,
             call if is_guarded(call) || is_recovery(call) => Self::OnceSaved,
             call if call.is_read_only() => Self::Never,

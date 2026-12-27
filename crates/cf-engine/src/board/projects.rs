@@ -3,7 +3,7 @@ use std::path::Path;
 
 use cf_ledger::{GlobalRulesState, LedgerError, Member, NewMember, Project};
 use cf_proto::board::MemberSpec;
-use cf_proto::MemberRole;
+use cf_proto::{GlobalRules, MemberRole, RoleRules};
 
 use super::{
     refused, require_selectable_role, slug_of, Board, BoardError, Caller, ThreadStart, DESCRIPTION_MOST, NAME_MOST,
@@ -36,6 +36,51 @@ fn description_checked<'a>(what: &str, description: &'a str) -> Result<Option<&'
         return refused(format!("a {what}'s description is at most {DESCRIPTION_MOST} characters"));
     }
     Ok((!description.is_empty()).then_some(description))
+}
+
+/// Checks one rules block as [`cf_proto::check_rules_block`] does; `whose` names it in a refusal.
+fn rules_block_checked(whose: &str, raw: &str) -> Result<String, BoardError> {
+    cf_proto::check_rules_block(raw).map_err(|why| BoardError::Refused(format!("Rules for {whose}: {why}")))
+}
+
+fn shared_rules_checked(raw: &str) -> Result<String, BoardError> {
+    rules_block_checked("all roles", raw)
+}
+
+fn coordinator_rules_checked(raw: &str) -> Result<String, BoardError> {
+    rules_block_checked(cf_proto::CONSENSUS_COORDINATOR, raw)
+}
+
+/// Each block checked, of a role that may be selected and that is named once.
+fn role_rules_checked(roles: &[RoleRules]) -> Result<Vec<RoleRules>, BoardError> {
+    let mut given: Vec<RoleRules> = Vec::with_capacity(roles.len());
+    for block in roles {
+        require_selectable_role(block.role)?;
+        let word = block.role.word();
+        if given.iter().any(|earlier| earlier.role == block.role) {
+            return refused(format!("{word} is named twice: give each role's rules once"));
+        }
+        given.push(RoleRules { role: block.role, text: rules_block_checked(word, &block.text)? });
+    }
+    Ok(given)
+}
+
+/// Whole rules, each block checked, in canonical form.
+fn rules_checked(rules: &GlobalRules) -> Result<GlobalRules, BoardError> {
+    let checked = GlobalRules {
+        all: shared_rules_checked(&rules.all)?,
+        roles: role_rules_checked(&rules.roles)?,
+        consensus_coordinator: coordinator_rules_checked(&rules.consensus_coordinator)?,
+    };
+    Ok(checked.canonical())
+}
+
+/// A stored block that a save may not write over is refused in the ledger's words.
+fn rules_not_saved(why: LedgerError) -> BoardError {
+    match why {
+        LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
+        other => BoardError::Ledger(other),
+    }
 }
 
 impl Board {
@@ -171,11 +216,12 @@ impl Board {
         passes: &[String],
         model_names: &[Option<String>],
     ) -> Result<(Project, Vec<Member>), BoardError> {
-        self.project_start_with_sessions(caller, dir, name, members, passes, model_names, &[])
+        self.project_start_with_sessions(caller, dir, name, members, passes, model_names, &[], None)
     }
 
     /// The host has verified the sessions. Recheck ownership and bind each seat before
-    /// committing any part of the project, even when the last seat conflicts.
+    /// committing any part of the project, even when the last seat conflicts. `rules`: those its thread
+    /// begins with; none for the Default rules.
     #[allow(clippy::too_many_arguments)]
     pub fn project_start_with_sessions(
         &self,
@@ -186,8 +232,10 @@ impl Board {
         passes: &[String],
         model_names: &[Option<String>],
         sessions: &[(String, cf_ledger::ExternalSession)],
+        rules: Option<&GlobalRules>,
     ) -> Result<(Project, Vec<Member>), BoardError> {
         Self::person_only(caller, "start a project")?;
+        let rules = rules.map(rules_checked).transpose()?;
         let mut imports = HashMap::new();
         for (seat, session) in sessions {
             if imports.insert(seat.as_str(), session).is_some() {
@@ -205,6 +253,7 @@ impl Board {
         }
         self.ledger.atomic(|| {
             let project = self.project_added(dir, name)?;
+            self.rules_begun(project.id, rules.as_ref())?;
             let added = self.members_hire(caller, &project, members, passes, model_names)?;
             for new in &added {
                 if let Some(session) = imports.remove(new.name.as_str()) {
@@ -218,11 +267,19 @@ impl Board {
         })
     }
 
+    /// Gives a thread just written down the rules it begins with: `rules`, or a copy of the Default rules.
+    fn rules_begun(&self, thread_id: i64, rules: Option<&GlobalRules>) -> Result<(), LedgerError> {
+        match rules {
+            Some(rules) => self.ledger.project_rules_set(thread_id, rules).map(drop),
+            None => self.ledger.project_rules_from_default(thread_id),
+        }
+    }
+
     /// Starts another thread beside `source`: a board of its own in the same workspace and folder, with
     /// `source`'s settings and a copy of each member on its team, all of it or nothing. `source` stays
     /// as it is, whether it is active, paused or closed; an archived one is restored first.
     ///
-    /// A fork is given `source`'s memory, specs and routines too, as they are now, and its Chief and
+    /// A fork is given `source`'s rules, memory, specs and routines too, as they are now, and its Chief and
     /// Counsels are told where they are ([`Self::send_fork_handovers`]). What `source`'s members are in
     /// the middle of stays theirs: their conversations, tasks, messages, stops and limits.
     ///
@@ -237,6 +294,10 @@ impl Board {
         Self::person_only(caller, "start a thread")?;
         let name = name_checked("thread", asked.name)?;
         let description = description_checked("thread", asked.description.unwrap_or_default())?;
+        if asked.fork && asked.rules.is_some() {
+            return refused("a fork has the rules of the thread it is made from: change them once it is there");
+        }
+        let rules = asked.rules.map(rules_checked).transpose()?;
         self.ledger.atomic(|| {
             let source = self.project_again(source)?;
             if source.archived {
@@ -276,11 +337,14 @@ impl Board {
                 })
                 .collect::<Result<Vec<_>, BoardError>>()?;
             if asked.fork {
+                self.ledger.project_rules_copy(source.id, thread.id)?;
                 let copy_of: HashMap<i64, i64> = copied.iter().map(|(member, copy)| (member.id, copy.id)).collect();
                 self.ledger.memory_clone_project(source.id, thread.id)?;
                 self.ledger.specs_clone_project(source.id, thread.id)?;
                 self.ledger.routines_clone_project(source.id, thread.id, &copy_of, now)?;
                 self.send_fork_handovers(&source, &copied, asked.active_specs, now)?;
+            } else {
+                self.rules_begun(thread.id, rules.as_ref())?;
             }
             Ok((self.project_again(&thread)?, copied.into_iter().map(|(_, copy)| copy).collect()))
         })
@@ -442,29 +506,29 @@ impl Board {
         Ok(self.ledger.effective_specs(project)?)
     }
 
-    /// Reads the person's host-wide global rules. The person's alone.
-    pub fn global_rules(&self, caller: &Caller) -> Result<cf_proto::GlobalRules, BoardError> {
+    /// Reads the person's Default rules, which a new thread is given a copy of. The person's alone.
+    pub fn global_rules(&self, caller: &Caller) -> Result<GlobalRules, BoardError> {
         Ok(self.global_rules_state(caller)?.rules)
     }
 
-    /// Reads the full structured state of the person's host-wide global rules (effective rules and
-    /// any read-only backup of transitioned legacy Architect / Advisor rules). The person's alone.
+    /// Reads the full structured state of the person's Default rules (effective rules and any
+    /// read-only backup of transitioned legacy Architect / Advisor rules). The person's alone.
     pub fn global_rules_state(&self, caller: &Caller) -> Result<GlobalRulesState, BoardError> {
-        Self::person_only(caller, "read the global rules")?;
+        Self::person_only(caller, "read the Default rules")?;
         Ok(self.ledger.global_rules_state()?)
     }
 
-    /// Changes the person's host-wide global rules and gives them back in canonical form. A
-    /// block left out (`all: None`, a role not in `roles`) stays as it is; one given is checked
-    /// by [`cf_proto::check_rules_block`] and replaces it, and one empty or only whitespace
-    /// clears it. A retired role (`advisor`), a role named twice, or any block over the cap refuses
-    /// the whole change: nothing is written. The person's alone.
+    /// Changes the person's Default rules and gives them back in canonical form; no thread there is
+    /// has them changed. A block left out (`all: None`, a role not in `roles`) stays as it is; one
+    /// given is checked by [`cf_proto::check_rules_block`] and replaces it, and one empty or only
+    /// whitespace clears it. A retired role (`advisor`), a role named twice, or any block over the cap
+    /// refuses the whole change: nothing is written. The person's alone.
     pub fn global_rules_set(
         &self,
         caller: &Caller,
         all: Option<&str>,
-        roles: &[cf_proto::RoleRules],
-    ) -> Result<cf_proto::GlobalRules, BoardError> {
+        roles: &[RoleRules],
+    ) -> Result<GlobalRules, BoardError> {
         Ok(self.global_rules_set_state(caller, all, roles, None)?.rules)
     }
 
@@ -474,31 +538,45 @@ impl Board {
         &self,
         caller: &Caller,
         all: Option<&str>,
-        roles: &[cf_proto::RoleRules],
+        roles: &[RoleRules],
         consensus_coordinator: Option<&str>,
     ) -> Result<GlobalRulesState, BoardError> {
-        Self::person_only(caller, "change the global rules")?;
-        let checked = |whose: &str, raw: &str| {
-            cf_proto::check_rules_block(raw).map_err(|why| BoardError::Refused(format!("Rules for {whose}: {why}")))
-        };
-        let all = all.map(|raw| checked("all roles", raw)).transpose()?;
-        let consensus_coordinator =
-            consensus_coordinator.map(|raw| checked(cf_proto::CONSENSUS_COORDINATOR, raw)).transpose()?;
-        let mut given: Vec<cf_proto::RoleRules> = Vec::with_capacity(roles.len());
-        for block in roles {
-            require_selectable_role(block.role)?;
-            let word = block.role.word();
-            if given.iter().any(|earlier| earlier.role == block.role) {
-                return refused(format!("{word} is named twice: give each role's rules once"));
-            }
-            given.push(cf_proto::RoleRules { role: block.role, text: checked(word, &block.text)? });
-        }
+        Self::person_only(caller, "change the Default rules")?;
+        let all = all.map(shared_rules_checked).transpose()?;
+        let consensus_coordinator = consensus_coordinator.map(coordinator_rules_checked).transpose()?;
+        let roles = role_rules_checked(roles)?;
         // Only the blocks given are written; what a later build stored beside them stays.
-        self.ledger.global_rules_patch_state(all.as_deref(), &given, consensus_coordinator.as_deref()).map_err(|err| {
-            match err {
-                LedgerError::RulesRepairRequired(why) => BoardError::Refused(why),
-                other => BoardError::Ledger(other),
+        self.ledger
+            .global_rules_patch_state(all.as_deref(), &roles, consensus_coordinator.as_deref())
+            .map_err(rules_not_saved)
+    }
+
+    /// Reads the rules of the thread `project`. The person's alone.
+    pub fn thread_rules(&self, caller: &Caller, project: &Project) -> Result<GlobalRulesState, BoardError> {
+        Self::person_only(caller, "read a thread's rules")?;
+        Ok(self.ledger.project_rules_state(project.id)?)
+    }
+
+    /// Makes `rules` those of the thread `project`, every block of them: one left out or empty is
+    /// cleared. Each is checked as [`Board::global_rules_set`] checks it. Refused where the thread's
+    /// rules are not those `expected` names ([`GlobalRulesState::revision`]; none: it had none), so that
+    /// no change made meanwhile is lost. Returns them as they were and as they are. The person's alone.
+    pub fn thread_rules_set(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        expected: Option<&str>,
+        rules: &GlobalRules,
+    ) -> Result<(GlobalRulesState, GlobalRulesState), BoardError> {
+        Self::person_only(caller, "change a thread's rules")?;
+        let rules = rules_checked(rules)?;
+        self.ledger.atomic(|| {
+            let was = self.ledger.project_rules_state(project.id)?;
+            if was.revision().as_deref() != expected {
+                return refused("this thread's rules were changed since you opened them: open them again, then save");
             }
+            let now = self.ledger.project_rules_set(project.id, &rules).map_err(rules_not_saved)?;
+            Ok((was, now))
         })
     }
 

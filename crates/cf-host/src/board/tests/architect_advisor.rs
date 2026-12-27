@@ -92,7 +92,7 @@ fn advisor_route(tier: Tier) -> Option<Route> {
 
 /// Every surface a role is written on refuses `advisor` with where its work went, before anything
 /// is made: two project members, a hire, a task by role, by name and after another,
-/// and the global rules. A reply saved with the old word before still replays for its own
+/// and the Default rules. A reply saved with the old word before still replays for its own
 /// `op_id`, and `@advisor` stays a handle like any other.
 #[tokio::test]
 async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_replies_replay() {
@@ -114,6 +114,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
             MemberSpec { tier: Some(Tier::Standard), ..spec("ar1", MemberRole::Architect, "mock") },
             MemberSpec { tier: Some(Tier::Standard), ..spec("ar1-b", MemberRole::Architect, "mock") },
         ],
+        rules: None,
     };
     let hire = |name: &str, tier| BoardCall::MemberAdd {
         session_id: None,
@@ -145,6 +146,12 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         roles: vec![RoleRules { role: MemberRole::Architect, text: "Stay read-only.".to_owned() }],
         consensus_coordinator: None,
     };
+    let thread_rules = BoardCall::ThreadRulesSet {
+        expected_revision: None,
+        all: String::new(),
+        roles: vec![RoleRules { role: MemberRole::Architect, text: "Stay read-only.".to_owned() }],
+        consensus_coordinator: String::new(),
+    };
     let role_word = |w: &mut serde_json::Value| w["role"] = json!("advisor");
     let frames = [
         (None, frame(&start, |w| w["members"][1]["role"] = json!("advisor"))),
@@ -167,6 +174,7 @@ async fn architect_advisor_retired_word_is_refused_on_every_frame_while_saved_re
         (Some("p"), frame(&task(None, None, Some(task_label(first))), role_word)),
         (None, frame(&rules, |w| w["roles"][0]["role"] = json!("advisor"))),
         (None, frame(&rules, |w| w["roles"][0] = json!({"role": "advisor", "text": ""}))),
+        (Some("p"), frame(&thread_rules, |w| w["roles"][0]["role"] = json!("advisor"))),
     ];
     let before = made(&rt);
     for (n, (project, call)) in frames.into_iter().enumerate() {

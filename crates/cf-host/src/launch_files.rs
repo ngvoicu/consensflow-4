@@ -205,7 +205,7 @@ mod tests {
     /// (agy 1.5.29, `[GR-01]`). The role's rule is written as it is, unescaped.
     const AGY_RULE_MOST: usize = 24_000;
 
-    /// A block of global rules as full as the board keeps one: `pattern` again and again, to
+    /// A block of the user's rules as full as the board keeps one: `pattern` again and again, to
     /// exactly `GLOBAL_RULES_BLOCK_MAX_BYTES`, ending in no space, so nothing of it is trimmed.
     fn full_block(pattern: &str) -> String {
         let most = cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES;
@@ -250,7 +250,7 @@ mod tests {
         for role in brief_roles() {
             for channel in [Channel::Cli, Channel::Mcp] {
                 let brief = text::task_role_brief(role.word(), role, channel, false, false, false);
-                briefs.push((role, channel, text::with_global_rules(brief, role, rules, rules)));
+                briefs.push((role, channel, text::with_user_rules(brief, role, rules, rules)));
             }
         }
         briefs
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn every_roles_text_fits_what_a_session_start_hook_may_print() {
         // Muse Code refuses a hook's output past 16,384 bytes. Every role at its longest, in both
-        // channels, with both blocks of the user's global rules full (`GR-06`): rules a person
+        // channels, with both blocks of the user's rules full (`GR-06`): rules a person
         // writes fit. Rules of only quotes, backslashes and line ends, which JSON doubles, may
         // not: a launch then gives the role with the first inbox (no role hook), and the live
         // hook points to where to read it. Never an answer Muse Code refuses.
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn codex_and_claude_launch_argv_stay_safely_within_os_bounds() {
         // A launch's whole command line stays within `ARGV_SAFE_BOUND` (`A2-05`, `#40`), every role
-        // at its longest with both blocks of the user's global rules full, in both channels
+        // at its longest with both blocks of the user's rules full, in both channels
         // (`GR-06`). Rules a person writes leave Codex briefed on its command line; rules of only
         // quotes, backslashes and line ends, which TOML doubles, may leave its brief off, for the
         // first inbox to give. Claude Code is handed a file, briefed either way.
@@ -450,7 +450,7 @@ mod tests {
                                 }
                                 let brief = text::task_role_brief(role.word(), role, channel, browser, desktop, false);
                                 assert_eq!(brief.contains("Host desktop only."), desktop);
-                                let full = text::with_global_rules(brief, role, &rules, &rules);
+                                let full = text::with_user_rules(brief, role, &rules, &rules);
                                 if custom {
                                     server.command = format!(
                                         "/Users/example/Applications/{}/Contents/MacOS/cf4",
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn every_roles_rule_file_stays_within_what_agy_reads_whole() {
         // agy cuts a rule's body past 24,000 bytes (`[GR-01]`); the role's rule is written
-        // unescaped, so with both blocks of global rules full every role keeps ~10 KB of room,
+        // unescaped, so with both blocks of the user's rules full every role keeps ~10 KB of room,
         // and agy needs no fallback of its own (`GR-06`).
         use cf_harness::Harness as _;
         let (server, env) = board_server();

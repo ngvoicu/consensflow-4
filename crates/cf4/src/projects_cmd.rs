@@ -101,6 +101,7 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, remote: bool) ->
             name: text_of(line.all.get(2..).unwrap_or(&[]), "the thread's name")?,
             description: line.option("--description"),
             fork: line.switch("--fork"),
+            rules: None,
         }),
         // Renames this thread only (workspace/project rename stays in the app).
         ["project", "rename"] => Command::Call(BoardCall::ProjectRename {

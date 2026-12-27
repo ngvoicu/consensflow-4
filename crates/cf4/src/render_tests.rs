@@ -1857,6 +1857,7 @@ fn rules_view(all: &str, roles: &[(MemberRole, &str)]) -> GlobalRulesView {
     let roles =
         roles.iter().map(|(role, text)| cf_proto::RoleRules { role: *role, text: (*text).to_owned() }).collect();
     GlobalRulesView {
+        revision: None,
         rules: cf_proto::GlobalRules { all: all.to_owned(), roles, consensus_coordinator: String::new() },
         block_max_bytes: 2500,
         built_in: None,
@@ -1870,27 +1871,36 @@ fn the_consensus_coordinators_rules_are_shown_as_a_block_of_their_own() {
     let mut view = rules_view("", &[]);
     view.rules.consensus_coordinator = "Say who agreed.".to_owned();
     let block = "consensus-coordinator · 15 bytes\nSay who agreed.\n";
-    assert!(global_rules(&view, None).ends_with(&format!("\n\n{block}")), "{}", global_rules(&view, None));
+    assert!(
+        rules(&view, RulesOf::Default, None).ends_with(&format!("\n\n{block}")),
+        "{}",
+        rules(&view, RulesOf::Default, None)
+    );
     view.rules.all = "Be brief.".to_owned();
-    assert!(global_rules(&view, None).ends_with(&format!("Be brief.\n\n{block}")));
+    assert!(rules(&view, RulesOf::Default, None).ends_with(&format!("Be brief.\n\n{block}")));
     let own = RulesBlock::ConsensusCoordinator;
     assert_eq!(
-        global_rules(&view, Some(own)),
-        "Global rules for consensus-coordinator · 15 of 2500 bytes\nSay who agreed.\n"
+        rules(&view, RulesOf::Default, Some(own)),
+        "Default rules for consensus-coordinator · 15 of 2500 bytes\nSay who agreed.\n"
     );
-    let one: serde_json::Value = serde_json::from_str(&global_rules_block_json(&view, own)).unwrap();
+    let one: serde_json::Value = serde_json::from_str(&rules_block_json(&view, own)).unwrap();
     assert_eq!((&one["block"], &one["text"]), (&"consensus-coordinator".into(), &"Say who agreed.".into()));
 }
 
-/// `cf4 rules`: each block with its size and what one may hold; one block alone; none at all
-/// said plainly; and what a set or a clear did, with who was told (`GR-07`).
+/// `cf4 rules`: whose they are, each block with its size and what one may hold; one block alone;
+/// none at all said plainly; and what a set or a clear did, with who was told (`GR-07`).
 #[test]
-fn the_global_rules_are_shown_block_by_block_with_their_size() {
+fn rules_are_shown_block_by_block_with_their_size_and_whose_they_are() {
     let none = rules_view("", &[]);
     assert_eq!(
-        global_rules(&none, None),
-        "No global rules set on this host (a block holds at most 2500 bytes).\n\
-             Set one with: cf4 rules set <all|role> \"<text>\"\n"
+        rules(&none, RulesOf::Default, None),
+        "No Default rules set (a block holds at most 2500 bytes).\n\
+         Set one with: cf4 rules --default set <all|role> \"<text>\"\n"
+    );
+    assert_eq!(
+        rules(&none, RulesOf::Thread, None),
+        "No rules set (a block holds at most 2500 bytes).\n\
+         Set one with: cf4 rules --project <slug> set <all|role> \"<text>\"\n"
     );
     let some = rules_view(
         "Be brief.",
@@ -1900,44 +1910,46 @@ fn the_global_rules_are_shown_block_by_block_with_their_size() {
             (MemberRole::Video, "MP4 only."),
         ],
     );
-    let every = global_rules(&some, None);
+    let blocks = "\nall (every role) · 9 bytes\nBe brief.\n\nworker · 18 bytes\nWrite tests first.\n\n\
+                  designer (image designer) · 15 bytes\nPNG only — é\n\n\
+                  video (video designer) · 9 bytes\nMP4 only.\n";
+    let read_with = "each team member reads the block for all roles and its role's with its role brief (a block \
+                     holds at most 2500 bytes; keep secrets and tokens out).";
+    assert_eq!(rules(&some, RulesOf::Thread, None), format!("Rules of this thread: {read_with}\n{blocks}"));
     assert_eq!(
-        every,
-        "Global rules on this host: each team member of every project reads the block for all roles and its \
-             role's with its role brief (a block holds at most 2500 bytes; keep secrets and tokens out).\n\
-             \nall (every role) · 9 bytes\nBe brief.\n\nworker · 18 bytes\nWrite tests first.\n\n\
-             designer (image designer) · 15 bytes\nPNG only — é\n\n\
-             video (video designer) · 9 bytes\nMP4 only.\n"
+        rules(&some, RulesOf::Default, None),
+        format!(
+            "Default rules: a new project or thread on this host begins with a copy of them, where {read_with}\n{blocks}"
+        )
     );
-    // The host's reply to a read is shown so too.
-    let read = BoardReply::GlobalRules { settings: some.clone(), notified: Vec::new() };
-    assert_eq!(reply_for_call(Channel::Cli, None, &BoardCall::GlobalRulesGet, &read), every);
     // One block, by the word it is named by; its size counted in UTF-8 bytes.
+    let designer = Some(RulesBlock::Role(MemberRole::Designer));
+    let said = "ules for designer (image designer) · 15 of 2500 bytes\nPNG only — é\n";
+    assert_eq!(rules(&some, RulesOf::Thread, designer), format!("R{said}"));
+    assert_eq!(rules(&some, RulesOf::Default, designer), format!("Default r{said}"));
     assert_eq!(
-        global_rules(&some, Some(RulesBlock::Role(MemberRole::Designer))),
-        "Global rules for designer (image designer) · 15 of 2500 bytes\nPNG only — é\n"
+        rules(&some, RulesOf::Thread, Some(RulesBlock::Role(MemberRole::Chief))),
+        "No rules set for chief (a block holds at most 2500 bytes).\n\
+         Set them with: cf4 rules --project <slug> set chief \"<text>\"\n"
+    );
+    // Set: the block as the host keeps it, and who was told.
+    let worker = RulesBlock::Role(MemberRole::Worker);
+    let told = ["shop/@chief".to_owned(), "shop/@counsel".to_owned()];
+    assert_eq!(
+        rules_set(&some, RulesOf::Thread, worker, &told),
+        "Rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
+         Told to read their role brief again: shop/@chief, shop/@counsel.\n"
     );
     assert_eq!(
-            global_rules(&some, Some(RulesBlock::Role(MemberRole::Chief))),
-            "No global rules set for chief (a block holds at most 2500 bytes).\nSet them with: cf4 rules set chief \"<text>\"\n"
-        );
-    // Set: the block as the host keeps it, and who was told.
-    let set = BoardReply::GlobalRules {
-        settings: some.clone(),
-        notified: vec!["shop/@chief".to_owned(), "shop/@chief".to_owned()],
-    };
-    let worker = RulesBlock::Role(MemberRole::Worker);
-    assert_eq!(
-        reply_for_call(Channel::Cli, None, &worker.set("Write tests first.".to_owned()), &set),
-        "Global rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
-             Told to read their role brief again: shop/@chief, shop/@chief.\n"
+        rules_set(&some, RulesOf::Default, worker, &[]),
+        "Default rules for worker set · 18 of 2500 bytes\nWrite tests first.\n\
+         Only a project or thread started from now on begins with them.\n"
     );
     // Cleared, and nobody running to tell.
-    let cleared = BoardReply::GlobalRules { settings: none, notified: Vec::new() };
     assert_eq!(
-        reply_for_call(Channel::Cli, None, &RulesBlock::All.set(String::new()), &cleared),
-        "Global rules for all (every role) cleared.\nNo running Chief or Counsel was sent a note now; \
-             each team member reads the rules with its role brief.\n"
+        rules_set(&none, RulesOf::Thread, RulesBlock::All, &[]),
+        "Rules for all (every role) cleared.\nNo running Chief or Counsel was sent a note now; \
+         each team member reads the rules with its role brief.\n"
     );
 }
 
@@ -1953,25 +1965,23 @@ fn the_architect_advisor_rules_archive_is_shown_cleanly_only_for_non_empty_block
         advisor: "Never edit — é".to_owned(),
     };
     let empty_with_archive = GlobalRulesView { architect_archive: Some(both.clone()), ..rules_view("", &[]) };
-    let shown = global_rules(&empty_with_archive, None);
-    assert!(shown.starts_with("No global rules set on this host"), "{shown}");
+    let shown = rules(&empty_with_archive, RulesOf::Default, None);
+    assert!(shown.starts_with("No Default rules set"), "{shown}");
     assert!(shown.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"), "{shown}");
     assert!(shown.contains("\narchitect, as it was · 12 bytes\nWrite specs.\n"), "{shown}");
     assert!(shown.contains("\nadvisor, as it was · 17 bytes\nNever edit — é\n"), "{shown}");
     assert!(!shown.contains("conflict") && !shown.contains("cf4 rules resolve"), "{shown}");
 
-    let one = global_rules(&empty_with_archive, Some(architect));
-    assert!(one.contains("Set them with: cf4 rules set architect"), "{one}");
+    let one = rules(&empty_with_archive, RulesOf::Default, Some(architect));
+    assert!(one.contains("Set them with: cf4 rules --default set architect"), "{one}");
     assert!(one.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"), "{one}");
-    assert!(!global_rules(&empty_with_archive, Some(RulesBlock::All)).contains("Saved backup"));
+    assert!(!rules(&empty_with_archive, RulesOf::Default, Some(RulesBlock::All)).contains("Saved backup"));
 
-    let json: serde_json::Value =
-        serde_json::from_str(&global_rules_block_json(&empty_with_archive, architect)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&rules_block_json(&empty_with_archive, architect)).unwrap();
     assert_eq!(json["architectArchive"]["architect"], "Write specs.");
     assert_eq!(json["architectArchive"]["advisor"], "Never edit — é");
     let worker: serde_json::Value =
-        serde_json::from_str(&global_rules_block_json(&empty_with_archive, RulesBlock::Role(MemberRole::Worker)))
-            .unwrap();
+        serde_json::from_str(&rules_block_json(&empty_with_archive, RulesBlock::Role(MemberRole::Worker))).unwrap();
     assert!(worker.get("architectArchive").is_none(), "{worker}");
 
     // Legacy advisor-only archive prints only the non-empty advisor block.
@@ -1979,8 +1989,8 @@ fn the_architect_advisor_rules_archive_is_shown_cleanly_only_for_non_empty_block
         cf_proto::RoleRulesArchive { resolved_at_ms: 10, architect: String::new(), advisor: "Advise only.".to_owned() };
     let view_adv_only =
         GlobalRulesView { architect_archive: Some(adv_only), ..rules_view("", &[(MemberRole::Architect, "Unified.")]) };
-    let shown_adv = global_rules(&view_adv_only, Some(architect));
-    assert!(shown_adv.contains("Global rules for architect (Architect / Advisor) · 8 of 2500 bytes\nUnified.\n"));
+    let shown_adv = rules(&view_adv_only, RulesOf::Default, Some(architect));
+    assert!(shown_adv.contains("Default rules for architect (Architect / Advisor) · 8 of 2500 bytes\nUnified.\n"));
     assert!(shown_adv.contains("\nadvisor, as it was · 12 bytes\nAdvise only.\n"), "{shown_adv}");
     assert!(!shown_adv.contains("architect, as it was"), "{shown_adv}");
 }
@@ -2038,15 +2048,15 @@ fn a_seat_and_a_task_given_as_advisor_read_as_architect_with_provenance() {
     );
 }
 
-/// The board's note that the global rules changed is stored as it reads on either channel;
+/// The board's note that its rules changed is stored as it reads on either channel;
 /// an agent reading it is told how to read its brief again in its own (`GR-04`, `GR-07`).
 #[test]
-fn the_global_rules_note_says_how_to_read_the_brief_again_in_the_readers_channel() {
+fn the_rules_note_says_how_to_read_the_brief_again_in_the_readers_channel() {
     let changed = MessageView {
         from: BOARD.to_owned(),
         from_role: None,
         to: "chief".to_owned(),
-        body: global_rules_changed_body().to_owned(),
+        body: rules_changed_body().to_owned(),
         ..note(MessageKind::Note, "chief", None)
     };
     let cli = message_for(Channel::Cli, &changed);
@@ -2067,14 +2077,14 @@ fn the_global_rules_note_says_how_to_read_the_brief_again_in_the_readers_channel
 
 /// `cf4 --json rules show <block>`: that block alone, named by the parts of the host's reply.
 #[test]
-fn one_block_of_global_rules_is_given_as_json_alone() {
+fn one_block_of_rules_is_given_as_json_alone() {
     let view = rules_view("Be brief.", &[(MemberRole::Worker, "Write tests first."), (MemberRole::Chief, "Delegate.")]);
     let one: serde_json::Value =
-        serde_json::from_str(&global_rules_block_json(&view, RulesBlock::Role(MemberRole::Worker))).unwrap();
+        serde_json::from_str(&rules_block_json(&view, RulesBlock::Role(MemberRole::Worker))).unwrap();
     assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
-    let all: serde_json::Value = serde_json::from_str(&global_rules_block_json(&view, RulesBlock::All)).unwrap();
+    let all: serde_json::Value = serde_json::from_str(&rules_block_json(&view, RulesBlock::All)).unwrap();
     assert_eq!(all, serde_json::json!({ "block": "all", "text": "Be brief.", "blockMaxBytes": 2500 }));
-    let none = global_rules_block_json(&view, RulesBlock::Role(MemberRole::Designer));
+    let none = rules_block_json(&view, RulesBlock::Role(MemberRole::Designer));
     assert!(none.ends_with("}\n"), "{none}");
     let none: serde_json::Value = serde_json::from_str(&none).unwrap();
     assert_eq!(none, serde_json::json!({ "block": "designer", "text": "", "blockMaxBytes": 2500 }));

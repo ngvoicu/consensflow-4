@@ -134,8 +134,8 @@ def check(place, programs, mode):
                            stderr=log)
     try:
         wait(30, "the host to greet", lambda: json.loads(cf4("--version", "--json"))["host_version"], host)
-        cf4("rules", "set", "chief", chief_mark)
-        cf4("rules", "set", "worker", worker_mark)
+        cf4("rules", "--default", "set", "chief", chief_mark)
+        cf4("rules", "--default", "set", "worker", worker_mark)
         cf4("project", "add", "--harness", "agy")
         cf4("team", "add", "w1", "--role", "worker", "--harness", "agy")
         cf4("say", "chief", "Hello.")

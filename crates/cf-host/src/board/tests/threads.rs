@@ -10,7 +10,7 @@ use super::projects::{calls_from, listed_of};
 use super::*;
 
 fn thread_call(name: &str, fork: bool) -> BoardCall {
-    BoardCall::ProjectThreadStart { name: name.to_owned(), description: None, fork }
+    BoardCall::ProjectThreadStart { name: name.to_owned(), description: None, fork, rules: None }
 }
 
 fn workspace_rename(name: &str) -> BoardCall {

@@ -263,7 +263,7 @@ fn ask_as_soon_as_idle(scene: &Scene, name: &str, question: &str) {
 
 /// The Chief and Counsel know their role in a turn the person starts, with no board message to
 /// bring it: typed as soon as the terminal first reports idle, and typed once it was left alone.
-/// With `rules`, each has them as its role's global rules, and `extra` are its own arguments.
+/// With `rules`, the project begins with them as each role's, and `extra` are its own arguments.
 fn run_chief_and_counsel_role_awareness(
     harness: &Arc<dyn Harness>,
     model: Option<&str>,
@@ -276,7 +276,7 @@ fn run_chief_and_counsel_role_awareness(
         let _ = writeln!(std::io::stdout(), "== {id}, typed at once: {at_once}");
         let scene = Scene::make(repo.as_deref(), |root| Host::start_with(root, Arc::clone(harness), live_env(root)));
         for whose in rules.iter().flat_map(|_| ["all", "chief", "counsel"]) {
-            scene.cf4(&["rules", "set", whose, rules.unwrap()]);
+            scene.cf4(&["rules", "--default", "set", whose, rules.unwrap()]);
         }
         add_live_project_with_chief(&scene, id, model, extra);
         if at_once {
@@ -732,6 +732,7 @@ fn live_devin_imported_chief_knows_its_role_and_its_earlier_conversation() {
             in_consensus: false,
         }],
         sessions: vec![cf_proto::MemberSessionSpec { member: "chief".to_owned(), session_id }],
+        rules: None,
     };
     let started = asked(&scene, start);
     assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");

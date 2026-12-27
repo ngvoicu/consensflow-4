@@ -18,7 +18,7 @@ pub use crate::memory::{
 use crate::osc7501::Osc7501Record;
 use crate::policy::BoardCallEffect;
 use crate::routines::{RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView};
-use crate::rules::{GlobalRulesView, RoleRules};
+use crate::rules::{GlobalRules, GlobalRulesView, RoleRules};
 use crate::specs::{
     NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecExportBundle,
     SpecMilestoneView, SpecsFileView, SpecsTreeView,
@@ -157,7 +157,7 @@ impl MemberRole {
         }
     }
 
-    /// Whether this role may be selected for new team members, task routes, or global rules edits.
+    /// Whether this role may be selected for new team members, task routes, or edits of the person's rules.
     pub const fn is_selectable(self) -> bool {
         !matches!(self, Self::Advisor)
     }
@@ -1278,9 +1278,15 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<MemberSessionSpec>>", optional)]
         sessions: Vec<MemberSessionSpec>,
+        /// The rules its thread begins with, in place before any terminal starts; left out, a copy of
+        /// the Default rules ([`BoardCall::GlobalRulesGet`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rules: Option<GlobalRules>,
     },
     /// Makes another thread of the project the named thread is of, in its folder, with its team and
-    /// settings, and starts its Chief and Counsels. `fork`: with its memory, specs and routines too.
+    /// settings, and starts its Chief and Counsels. `fork`: with its rules, memory, specs and routines
+    /// too.
     /// Answered as a [`BoardCall::ProjectStart`] is. The person's alone.
     ProjectThreadStart {
         name: String,
@@ -1288,6 +1294,11 @@ pub enum BoardCall {
         #[ts(optional)]
         description: Option<String>,
         fork: bool,
+        /// The rules it begins with, as [`BoardCall::ProjectStart`]'s. A fork has those of the thread it
+        /// is made from: given any, it is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rules: Option<GlobalRules>,
     },
     /// Another name for the project to be shown by. Its short name and its folder stay.
     /// `workspace`: for the project its threads are shown under instead, named by any one of them;
@@ -1704,12 +1715,12 @@ pub enum BoardCall {
     SpecsFile {
         path: String,
     },
-    /// Reads the host-wide global rules (`crate::rules`). Project-less. The person's alone.
+    /// Reads the person's Default rules on this host (`crate::rules`): what a thread begins with a copy
+    /// of. Project-less. The person's alone.
     GlobalRulesGet,
-    /// Changes the host-wide global rules: a block left out stays as it is, an empty (or only
-    /// whitespace) block is cleared. Each block is checked by [`crate::check_rules_block`]. The
-    /// standing members of every project whose role brief changed are told to read it again.
-    /// Project-less. The person's alone.
+    /// Changes the Default rules: a block left out stays as it is, an empty (or only whitespace) block
+    /// is cleared. Each block is checked by [`crate::check_rules_block`]. No thread there is has its
+    /// rules changed, and nobody is told. Project-less. The person's alone.
     GlobalRulesSet {
         /// The block for all roles: left out, it stays as it is; empty, it is cleared.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1723,6 +1734,19 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         consensus_coordinator: Option<String>,
+    },
+    /// Reads the thread's own rules. The person's alone.
+    ThreadRulesGet,
+    /// Saves the thread's own rules, every block of them: an empty (or only whitespace) block and a
+    /// role left out are cleared. Each block is checked as [`BoardCall::GlobalRulesSet`]'s. Refused where
+    /// `expected_revision` is not [`GlobalRulesView::revision`] of the rules it has now. Its standing
+    /// members whose role brief changed are told to read it again; no other thread's are. The person's
+    /// alone.
+    ThreadRulesSet {
+        expected_revision: Option<String>,
+        all: String,
+        roles: Vec<RoleRules>,
+        consensus_coordinator: String,
     },
     /// Reads the person's Default Team on this host. Project-less. The person's alone.
     DefaultTeamGet,
@@ -2384,8 +2408,8 @@ pub enum BoardReply {
     SpecsFile {
         file: SpecsFileView,
     },
-    /// The host-wide global rules, as [`BoardCall::GlobalRulesGet`] reads them or
-    /// [`BoardCall::GlobalRulesSet`] left them.
+    /// The Default rules, as [`BoardCall::GlobalRulesGet`] reads them or [`BoardCall::GlobalRulesSet`]
+    /// left them; or a thread's, of [`BoardCall::ThreadRulesGet`] or [`BoardCall::ThreadRulesSet`].
     GlobalRules {
         settings: GlobalRulesView,
         /// Each standing member told to read its role brief again (`<project-slug>/@<member>`).
@@ -2697,8 +2721,8 @@ pub(crate) mod tests {
             BoardCall::ProjectClose,
             BoardCall::ProjectArchive,
             BoardCall::ProjectRestore,
-            BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new() },
-            BoardCall::ProjectThreadStart { name: s(), description: None, fork: true },
+            BoardCall::ProjectStart { sessions: Vec::new(), dir: s(), name: None, members: Vec::new(), rules: None },
+            BoardCall::ProjectThreadStart { name: s(), description: None, fork: true, rules: None },
             BoardCall::ProjectRename { name: s(), workspace: false },
             BoardCall::ProjectDescribe { description: s() },
             BoardCall::ProjectAutoQuotaRecovery { enabled: true },
@@ -2799,6 +2823,13 @@ pub(crate) mod tests {
             BoardCall::SpecsFile { path: s() },
             BoardCall::GlobalRulesGet,
             BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new(), consensus_coordinator: None },
+            BoardCall::ThreadRulesGet,
+            BoardCall::ThreadRulesSet {
+                expected_revision: Some(s()),
+                all: s(),
+                roles: Vec::new(),
+                consensus_coordinator: s(),
+            },
             BoardCall::DefaultTeamGet,
             BoardCall::DefaultTeamSet { expected_revision: None, members: Vec::new() },
             BoardCall::TeamApplyDefault { slots: None },
@@ -3445,8 +3476,27 @@ pub(crate) mod tests {
                 serde_json::json!({"call": "projectRename", "name": "Site", "workspace": true}),
             ),
             (
-                BoardCall::ProjectThreadStart { name: "Billing".to_owned(), description: None, fork: false },
+                BoardCall::ProjectThreadStart {
+                    name: "Billing".to_owned(),
+                    description: None,
+                    fork: false,
+                    rules: None,
+                },
                 serde_json::json!({"call": "projectThreadStart", "name": "Billing", "fork": false}),
+            ),
+            (
+                BoardCall::ProjectThreadStart {
+                    name: "Billing".to_owned(),
+                    description: None,
+                    fork: false,
+                    rules: Some(GlobalRules { all: "Be brief.".to_owned(), ..Default::default() }),
+                },
+                serde_json::json!({
+                    "call": "projectThreadStart",
+                    "name": "Billing",
+                    "fork": false,
+                    "rules": { "all": "Be brief.", "roles": [] }
+                }),
             ),
         ] {
             assert_eq!(serde_json::to_value(&call).unwrap(), wire);
@@ -3556,7 +3606,7 @@ pub(crate) mod tests {
     /// left off the wire while empty.
     #[test]
     fn global_rules_calls_and_reply_on_the_wire() {
-        use crate::rules::{GlobalRules, GlobalRulesView, GLOBAL_RULES_BLOCK_MAX_BYTES};
+        use crate::rules::GLOBAL_RULES_BLOCK_MAX_BYTES;
 
         let get: BoardCall = serde_json::from_str(r#"{"call":"globalRulesGet"}"#).unwrap();
         assert_eq!(get, BoardCall::GlobalRulesGet);
@@ -3581,8 +3631,28 @@ pub(crate) mod tests {
         let null_all: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet","all":null}"#).unwrap();
         assert_eq!(null_all, BoardCall::GlobalRulesSet { all: None, roles: Vec::new(), consensus_coordinator: None });
 
+        // A thread's are saved whole: every block is there, none left out unnoticed.
+        let set = BoardCall::ThreadRulesSet {
+            expected_revision: Some("r1".to_owned()),
+            all: String::new(),
+            roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
+            consensus_coordinator: String::new(),
+        };
+        let wire = serde_json::json!({
+            "call": "threadRulesSet", "expected_revision": "r1", "all": "",
+            "roles": [{ "role": "designer", "text": "x" }], "consensus_coordinator": ""
+        });
+        assert_eq!(serde_json::to_value(&set).unwrap(), wire);
+        assert!(set.is_durable_mutation() && BoardCall::ThreadRulesGet.is_read_only());
+        for block in ["all", "roles", "consensus_coordinator"] {
+            let mut without = wire.clone();
+            without.as_object_mut().unwrap().remove(block);
+            assert!(serde_json::from_value::<BoardCall>(without).is_err(), "{block}");
+        }
+
         let settings = GlobalRulesView {
             rules: GlobalRules { all: "Be brief.".to_owned(), ..Default::default() },
+            revision: None,
             block_max_bytes: GLOBAL_RULES_BLOCK_MAX_BYTES as u32,
             built_in: None,
             architect_archive: None,
