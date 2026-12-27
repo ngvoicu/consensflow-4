@@ -192,6 +192,9 @@ tr.shared-queue .row-title .icon { width: 14px; height: 14px; margin-top: 1px; c
   overflow-wrap: anywhere;
 }
 .row-note-text { min-width: 0; flex: 1 1 auto; }
+/* What a terminal was launched without: whole in its head, two words with a tip where there is no room. */
+.row-note[data-tone="warn"] { border-left-color: var(--amber); background: rgba(252, 211, 77, .07); font: 11.5px/1.4 var(--ui); color: var(--text); }
+.launch-warning { text-decoration: underline dotted; text-underline-offset: 2px; cursor: help; }
 .note-dismiss {
   flex: none;
   border: 0;

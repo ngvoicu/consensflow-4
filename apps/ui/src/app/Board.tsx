@@ -21,7 +21,7 @@ import {
 } from "./lanes";
 import { keep, kept } from "./layout";
 import { LinkifiedText } from "./markdown";
-import { MemberNote } from "./MemberNote";
+import { LaunchWarningMark, MemberNote } from "./MemberNote";
 import { Dialog, Icon, ICONS, IconButton, Lamp, OutcomeBadge, Problem } from "./parts";
 import { PROJECT_ACTS, type ProjectAct, type ProjectActs, useProjectActs } from "./projectActs";
 import { effectiveRole } from "./roles";
@@ -1100,6 +1100,7 @@ function ChiefRow({ bridge, board, lane, cards, actions }: { bridge: Bridge; boa
         {blockedTiming ? <span className="row-timing">{blockedTiming}</span> : null}
         <RecoveryActions member={lane.member} {...{ board, bridge, actions }} />
         {now.links ? <MemberHeld member={lane.member} /> : null}
+        <LaunchWarningMark warning={lane.member.launchWarning} className="row-held" />
         <MemberNote member={lane.member} />
       </th>
       <CellsOf cells={lane.cells} cards={cards} who="Chief of Staff" actions={actions} />
@@ -1155,6 +1156,8 @@ function WorkerRow({
     terminals.some((one) => one.paneId !== null);
   const summaryLinks = now.links?.filter((link) => !terminals.some((one) => one.task === link.task));
   const heldBelow = terminals.some((one) => one.paneId === member.paneId && one.held === member.held);
+  // Of several terminals each line says its own; the row speaks for a single one.
+  const launchWarning = terminals.length > 0 ? undefined : member.terminals[0]?.launchWarning;
   const limit = limitWords(member, cards.nowMs);
   const blockedTiming = blockedTimingWords(member, cards.nowMs, { compact: true });
   const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
@@ -1200,6 +1203,7 @@ function WorkerRow({
         {limit?.kind === "rate" ? <LimitLines words={limit} className="row-limit" /> : null}
         <RecoveryActions {...{ member, board, bridge, actions }} />
         {heldBelow ? null : <MemberHeld member={member} />}
+        <LaunchWarningMark warning={launchWarning} className="row-held" />
         <MemberNote member={member} />
         <MemberTerminals member={member} terminals={terminals} onShow={(task) => actions.onShowTerminal(member.name, task)} />
         {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
@@ -1235,7 +1239,7 @@ export function MemberHeld({ member, whole = member }: { member: MemberView; who
   return <span className="row-held">{member.running ? "Held: " : ""}{holdWords(held)}</span>;
 }
 
-/** Show each listed task's activity and holds. Pressing its line reveals its card in the dock. */
+/** Show each listed task's activity, holds and launch warning. Pressing its line reveals its card in the dock. */
 export function MemberTerminals({ member, terminals = rowTerminals(member), onShow }: {
   member: MemberView; terminals?: TerminalSlot[]; onShow: (task: string) => void;
 }) {
@@ -1257,6 +1261,7 @@ export function MemberTerminals({ member, terminals = rowTerminals(member), onSh
             </button>
             <BoardLinks links={now.links} />
             <MemberHeld member={shown} whole={member} />
+            <LaunchWarningMark warning={shown.launchWarning} className="row-held" />
           </li>
         );
       })}

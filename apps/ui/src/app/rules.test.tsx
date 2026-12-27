@@ -60,6 +60,8 @@ async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } 
   const link = fixtureLink();
   const calls: Array<{ thread: string | null; call: BoardCall }> = [];
   const refuse = new Map<BoardCall["call"], string>();
+  /** Whom a save of a thread's rules reaches, as the host names them. */
+  const notified: string[] = [];
   const bridge: Bridge = {
     onEvent: (fn) => link.onEvent(fn),
     request: async (req): Promise<HostResponse> => {
@@ -68,7 +70,8 @@ async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } 
         const why = refuse.get(req.call.call);
         if (why !== undefined) return { kind: "error", code: "refused", message: why };
       }
-      return link.request(req);
+      const told = await link.request(req);
+      return told.kind === "board" && told.reply.reply === "globalRules" ? { ...told, reply: { ...told.reply, notified: [...notified] } } : told;
     },
   };
   const read = async (thread: string | null): Promise<GlobalRulesView> => {
@@ -94,6 +97,7 @@ async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } 
   return {
     bridge,
     refuse,
+    notified,
     put,
     projects,
     rules: async (thread: string | null) => (await read(thread)).rules,
@@ -304,6 +308,19 @@ describe("Thread settings → Rules", () => {
     await press(button(page, "Save"));
     expect(host.sent("threadRulesSet").at(-1)?.call).toMatchObject({ expected_revision: next });
     expect(textOf(await host.rules("pantry"), "chief")).toBe("Changed again.");
+  });
+
+  it("names the running members a save reaches, with their next turn", async () => {
+    const host = await makeHost({ pantry: MINE });
+    const page = await threadSettings(host);
+    host.notified.push("pantry/@chief");
+    await write(page, "chief", "Changed.");
+    await press(button(page, "Save"));
+    expect(foot(page)).toBe("Saved 1 block. @chief picks up the updated rules on its next turn.");
+    host.notified.push("pantry/@counsel", "pantry/@counsel2");
+    await write(page, "all", "Changed too.");
+    await press(button(page, "Save"));
+    expect(foot(page)).toBe("Saved 1 block. @chief, @counsel and @counsel2 pick up the updated rules on their next turn.");
   });
 
   it("keeps the edits when another window saved first, and puts them over the newer rules at a reload", async () => {

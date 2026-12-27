@@ -25,6 +25,7 @@ import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import { type BoardActions, BoardPage, BoardRailLinks } from "./Board";
 import { ChiefColumn } from "./ChiefColumn";
+import { CounselColumn } from "./CounselColumn";
 import { cardAsked, cardsOf, TerminalCard } from "./TerminalCard";
 import { TerminalsColumn } from "./TerminalsColumn";
 
@@ -304,6 +305,81 @@ describe("a member's note shown in two places (R5)", () => {
     expect(page.querySelector("tr[data-member='w1'] .row-note")).toBeNull();
     expect(page.querySelector(".terminal-card .row-note")).toBeNull();
     sessionStorage.clear();
+  });
+});
+
+describe("a terminal launched without its harness's hooks (launchWarning)", () => {
+  // As the host words it.
+  const WARNING =
+    "This terminal runs without ConsensFlow's hooks, so changes to its rules and its team reach it only when it reads its board inbox. Codex starts here through a batch file, which cannot be given them. Install Codex so that codex.exe is found first, then restart this terminal.";
+  const counsel = member("counsel", { role: "counsel", tier: null, paneId: "pane-counsel", running: true, status: { state: "idle" } });
+  const single = member("w2", { paneId: "pane-3", running: true, status: { state: "idle" }, terminals: [terminal("T-3", "pane-3")] });
+  const boardActions: BoardActions = { shown: [], onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing };
+  /** The Chief's and a Counsel's columns, every worker's terminals, and the Board of them all. */
+  const workspace = (chiefSeat: MemberView, counselSeat: MemberView, workers: MemberView[]) => {
+    const view = board([chiefSeat, counselSeat, ...workers], []);
+    const column = { bridge, project: "p", since: 1, collapsed: false, autoRailed: false, reveal: null, onToggle: nothing, onFocusColumn: nothing, onLit: nothing, onChanged: nothing };
+    return (
+      <>
+        <CounselColumn {...column} counsels={[counselSeat]} lit={null} />
+        <ChiefColumn {...column} chief={chiefSeat} lit={false} foldsTo="left" />
+        <TerminalsColumn {...column} board={view} shown={workers.map((one) => one.name)} workers={workers} open lit={null} onHide={nothing} />
+        <BoardPage bridge={bridge} board={view} actions={boardActions} />
+      </>
+    );
+  };
+  const strip = (page: ParentNode, card: string) => page.querySelector(`.terminal-card${card} .row-note[data-tone="warn"]`);
+  const mark = (page: ParentNode, where: string) => page.querySelector(`${where} .launch-warning`);
+
+  afterEach(() => sessionStorage.clear());
+
+  it("says it in the host's own words in the head of that very terminal, and in short on its Board line", () => {
+    const [t1, t2] = w1.terminals as [TerminalView, TerminalView];
+    const warned = { launchWarning: WARNING };
+    const page = drawn(workspace({ ...chief, ...warned }, { ...counsel, ...warned }, [{ ...w1, terminals: [t1, { ...t2, ...warned }] }, { ...single, terminals: [terminal("T-3", "pane-3", warned)] }]));
+    for (const card of ['[data-member="chief"]', '[data-member="counsel"]', '[data-task="T-2"]', '[data-task="T-3"]']) {
+      expect(strip(page, card)?.querySelector(".row-note-text")?.textContent, card).toBe(WARNING);
+      expect(strip(page, card)?.getAttribute("role"), card).toBe("note");
+    }
+    // The other terminal of the same worker lacks nothing.
+    expect(strip(page, '[data-task="T-1"]')).toBeNull();
+
+    // On the Board: the Chief's row, a worker's one terminal on its row, and of several the one alone.
+    expect(page.querySelectorAll("tbody .launch-warning")).toHaveLength(3);
+    const lines = [...page.querySelectorAll("tr[data-member='w1'] .row-terminals > li")];
+    expect(lines.map((line) => line.querySelector(".launch-warning")?.getAttribute("title"))).toEqual([undefined, WARNING]);
+    for (const row of ["tr.chief-lane", "tr[data-member='w2']"]) {
+      expect(mark(page, row)?.textContent, row).toBe("Launch warning");
+      expect(mark(page, row)?.getAttribute("title"), row).toBe(WARNING);
+      // The tip is for a pointer: the words are read out as well.
+      expect(text(mark(page, row)?.parentElement), row).toBe(`Launch warning: ${WARNING}`);
+    }
+  });
+
+  it("draws nothing where the host sends none", () => {
+    const page = drawn(workspace(chief, counsel, [w1, single]));
+    expect(page.querySelectorAll(".terminal-card")).toHaveLength(5);
+    expect(page.querySelectorAll('.launch-warning, .row-note, [title="Dismiss note"]')).toHaveLength(0);
+    expect(page.body.textContent).not.toMatch(/launch warning/i);
+  });
+
+  it("gives the terminal its room back when dismissed, leaves the mark, and is said in full again of the next launch", () => {
+    const note = "Started on a fresh conversation.";
+    const warned: MemberView = { ...chief, note, launchWarning: WARNING };
+    const page = live(workspace(warned, counsel, []));
+    press(page, "Dismiss launch warning for Chief of Staff");
+    expect(strip(page, '[data-member="chief"]')).toBeNull();
+    expect(mark(page, '.terminal-card[data-member="chief"]')?.getAttribute("title")).toBe(WARNING);
+    expect(mark(page, "tr.chief-lane")?.getAttribute("title")).toBe(WARNING);
+    // Its note is dismissed by itself, and neither brings the other back.
+    expect(text(page.querySelector(".terminal-card[data-member='chief'] .row-note-text"))).toBe(note);
+    press(page, "Dismiss note for @chief");
+    expect(page.querySelector(".row-note")).toBeNull();
+
+    act(() => root?.render(workspace({ ...warned, paneId: "pane-chief-2" }, counsel, [])));
+    expect(strip(page, '[data-member="chief"]')).not.toBeNull();
+    act(() => root?.render(workspace({ ...chief, paneId: "pane-chief-3" }, counsel, [])));
+    expect(page.querySelector(".row-note, .launch-warning")).toBeNull();
   });
 });
 

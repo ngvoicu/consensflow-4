@@ -5,6 +5,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { accentOf, activeRound, hiddenTabNeeds, splitCounsels } from "./consensus";
 import { ConsensusPanel } from "./ConsensusPanel";
+import { useUnreadLaunchWarning } from "./MemberNote";
 import { FoldButton } from "./parts";
 import type { RecoveryContext } from "./RecoveryActions";
 import { TerminalCard } from "./TerminalCard";
@@ -38,12 +39,14 @@ function CounselTabs({
   onTab: (tab: string) => void;
 }) {
   const live = coordinator ? activeRound(consensus) : null;
+  const unreadWarning = useUnreadLaunchWarning();
+  const needsOf = (one: MemberView, round: typeof live) => hiddenTabNeeds(one, round) ?? (unreadWarning(one) ? "Launch warning" : null);
   const tabs = regular.map((one) => ({
     key: one.name,
     member: one.name,
     label: `@${one.name}`,
     place: coordinator ? (one.inConsensus ? "in group" : "private") : null,
-    needs: hiddenTabNeeds(one, live),
+    needs: needsOf(one, live),
     accent: { "--speaker": accentOf(one.name, regular) } as CSSProperties | undefined,
     shows: terminalId(scope, one.name),
   }));
@@ -53,7 +56,7 @@ function CounselTabs({
       member: coordinator.name,
       label: "Consensus",
       place: null,
-      needs: hiddenTabNeeds(coordinator, null),
+      needs: needsOf(coordinator, null),
       accent: undefined,
       shows: `${roundsId(scope)} ${terminalId(scope, coordinator.name)}`,
     });

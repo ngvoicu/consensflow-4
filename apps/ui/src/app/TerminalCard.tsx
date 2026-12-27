@@ -5,7 +5,7 @@ import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { LimitLines, TryAgain } from "./Cooldowns";
 import { useCooldownNow, useStopStart } from "./hooks";
-import { MemberNote } from "./MemberNote";
+import { DismissibleNote, LaunchWarning, MemberNote } from "./MemberNote";
 import { Icon, ICONS, IconButton, Lamp, type TabPanel } from "./parts";
 import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
@@ -41,24 +41,11 @@ export function cardAsked(cards: Card[], member: string, task: string | null): s
   return (asked ?? cards.find((card) => card.member.name === member))?.key ?? member;
 }
 
-/** A note in a card's head the person can dismiss, drawn as `MemberNote` draws one. */
-function CardNote({ text, tone, label, onDismiss }: { text: string; tone?: MoveWords["tone"]; label: string; onDismiss: () => void }) {
-  const bad = tone === "bad";
-  return (
-    <span className={bad ? "row-note terminal-note" : "row-note"} role={bad ? "alert" : "note"} data-tone={tone}>
-      <span className="row-note-text">{text}</span>
-      <button type="button" className="note-dismiss" aria-label={label} title="Dismiss note" onClick={onDismiss}>
-        ×
-      </button>
-    </span>
-  );
-}
-
 /**
  * One terminal card: identity, live status lamp, actions (`Switch`, which is also where a new
  * session on the same model is started, `History`, `Stop` on all but the Chief, whose terminal
- * ends with its project's Close, `Hide` on revealed workers), dismissible `MemberNote`,
- * dismissible switch and input notes, and mounted `TerminalPane`.
+ * ends with its project's Close, `Hide` on revealed workers), dismissible `MemberNote`
+ * and `LaunchWarning`, dismissible switch and input notes, and mounted `TerminalPane`.
  */
 export function TerminalCard({
   bridge,
@@ -364,6 +351,7 @@ export function TerminalCard({
           {collapsed ? null : links}
           {limit?.kind === "rate" ? <LimitLines words={limit} className="terminal-limit" /> : null}
           {held && (member.running || (now.links && member.paneId)) ? <span className="terminal-note">Held: {holdWords(held)}</span> : null}
+          <LaunchWarning member={member} title={title} />
           <MemberNote member={member} />
           {notSentNow ? (
             <span className="terminal-note" data-tone="bad">
@@ -412,7 +400,7 @@ export function TerminalCard({
             </span>
           ) : null}
           {switchSaid ? (
-            <CardNote text={switchSaid.text} tone={switchSaid.tone} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
+            <DismissibleNote text={switchSaid.text} tone={switchSaid.tone} label={`Dismiss switch note for ${title}`} onDismiss={() => setSwitchSaid(null)} />
           ) : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>

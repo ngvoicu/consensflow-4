@@ -30,7 +30,9 @@ import {
 } from "./globalRules";
 import { useReadOnReconnect } from "./hooks";
 
-type RulesAnswer = { ok: true; settings: GlobalRulesView } | { ok: false; why: string };
+/** Rules as the host has them. `notified`: whom a save reaches while they run, as `<thread>/@<member>`. */
+type RulesTold = { ok: true; settings: GlobalRulesView; notified: string[] };
+type RulesAnswer = RulesTold | { ok: false; why: string };
 
 async function askRules(bridge: Bridge, thread: string | null, call: BoardCall): Promise<RulesAnswer> {
   const answer = await ask(bridge, thread, call);
@@ -38,7 +40,7 @@ async function askRules(bridge: Bridge, thread: string | null, call: BoardCall):
     return answer;
   }
   const { reply } = answer;
-  return reply.reply === "globalRules" ? { ok: true, settings: reply.settings } : { ok: false, why: `the host answered ${reply.reply}` };
+  return reply.reply === "globalRules" ? { ok: true, settings: reply.settings, notified: reply.notified ?? [] } : { ok: false, why: `the host answered ${reply.reply}` };
 }
 
 /** Reads a thread's rules, or the Default rules where `thread` is null. */
@@ -90,7 +92,7 @@ function useRulesRead(bridge: Bridge, thread: string | null, connected: boolean,
   const reload = useCallback(() => setAsked((n) => n + 1), []);
   useReadOnReconnect(connected, loaded || !wanted, reload);
 
-  const hold = useCallback((now: GlobalRulesView) => setHeld({ bridge, thread, answer: { ok: true, settings: now } }), [bridge, thread]);
+  const hold = useCallback((told: RulesTold) => setHeld({ bridge, thread, answer: told }), [bridge, thread]);
   const read: RulesRead = {
     phase: loaded ? "ready" : answer ? "failed" : "loading",
     problem: answer && !answer.ok ? answer.why : null,
@@ -103,7 +105,8 @@ function useRulesRead(bridge: Bridge, thread: string | null, connected: boolean,
 
 /** What was last done with the rules shown, until they next change. */
 export type RulesNotice =
-  | { did: "saved"; blocks: number }
+  /** `notified`: the running members given the changed rules with their next turn. */
+  | { did: "saved"; blocks: number; notified: string[] }
   /** A rule set was put in the drafts; with nothing left to save, it is what was saved already. */
   | { did: "applied"; name: string; unsaved: boolean }
   /** The newer rules were read, with these drafts kept over them; `both` were changed there too. */
@@ -161,8 +164,8 @@ export function useSavedRules(bridge: Bridge, thread: string | null, connected: 
       return;
     }
     // The host's own text from here on: what it trimmed or took out is not an edit.
-    hold(answer.settings);
-    redraft({}, { did: "saved", blocks });
+    hold(answer);
+    redraft({}, { did: "saved", blocks, notified: answer.notified });
   };
 
   const takeNewer = async () => {
@@ -177,7 +180,7 @@ export function useSavedRules(bridge: Bridge, thread: string | null, connected: 
     // Only what the person changed stays over the newer rules: a block typed in and put back is no edit.
     const kept: Partial<RulesByKey> = Object.fromEntries(now.dirty.filter((key) => now.states[key].kept !== newer[key]).map((key) => [key, now.states[key].text]));
     const keys = Object.keys(kept) as RuleKey[];
-    hold(answer.settings);
+    hold(answer);
     redraft(kept, { did: "reloaded", kept: keys.length, both: keys.filter((key) => newer[key] !== saved[key]) });
   };
 

@@ -839,7 +839,7 @@ export function taskTerminals(member: MemberView): TerminalView[] {
 }
 
 /** A key can outlast its pane during recovery. It has no screen to attach. */
-export type TerminalSlot = TerminalView | { task: string; paneId: null; running: false; status: null; held: string | null };
+export type TerminalSlot = TerminalView | { task: string; paneId: null; running: false; status: null; held: string | null; launchWarning?: undefined };
 
 /** Rows and cards use the same keys, without treating a missing screen as a pane. */
 export function taskTerminalSlots(member: MemberView): TerminalSlot[] {
@@ -864,7 +864,7 @@ export function taskTerminalSlots(member: MemberView): TerminalSlot[] {
 
 /** Projects a member view onto one of its task-scoped terminals. */
 export function asTerminal(member: MemberView, terminal: TerminalSlot): MemberView {
-  const { off: memberOff, boardLinks, limit, ...rest } = member;
+  const { off: memberOff, boardLinks, limit, launchWarning: _, ...rest } = member;
   const link = boardLinks?.find((one) => one.task === terminal.task);
   const off: Off = member.stopped ? "stopped" : memberOff === "paused" ? "paused" : "ended";
   const own = !limit || limit.task === undefined || limit.task === terminal.task;
@@ -880,6 +880,7 @@ export function asTerminal(member: MemberView, terminal: TerminalSlot): MemberVi
     running: terminal.running,
     status: terminal.status,
     held: terminal.held,
+    ...(terminal.launchWarning === undefined ? {} : { launchWarning: terminal.launchWarning }),
     ...(link ? { boardLinks: [link] } : {}),
     ...(own && limit ? { limit } : {}),
     ...(terminal.running ? {} : { off }),

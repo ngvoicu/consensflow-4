@@ -386,6 +386,23 @@ describe("the Counsel column's tabs", () => {
     expect(tab("c1").querySelector(".counsel-tab-dot")).toBeNull();
   });
 
+  it("marks a hidden Counsel whose launch warning is not read yet, after what holds it up", async () => {
+    sessionStorage.clear();
+    const launchWarning = "This terminal runs without ConsensFlow's hooks. Correct it, then restart this terminal.";
+    const blocked = { status: { state: "blocked", kind: "permission", msg: "approve Read" } } as const;
+    const { page, tab, press, card } = await column({ counsels: REGULAR.map((one) => (one.name === "c1" ? one : { ...one, launchWarning, ...(one.name === "c3" ? blocked : {}) })) });
+    const titles = () => REGULAR.map((one) => tab(one.name).title);
+    expect(titles()).toEqual(["@c1", "@c2 needs you: Launch warning", "@c3 needs you: Blocked: approve Read"]);
+    await press(tab("c2"));
+    await press(card("c2")?.querySelector<HTMLElement>(".note-dismiss"));
+    await press(tab("c1"));
+    // Read: the mark in its terminal's head stays, and its tab asks for nothing more.
+    expect(titles()).toEqual(["@c1", "@c2", "@c3 needs you: Blocked: approve Read"]);
+    expect(page.querySelectorAll(".counsel-tab-dot")).toHaveLength(1);
+    expect(card("c2")?.querySelector(".launch-warning")?.getAttribute("title")).toBe(launchWarning);
+    sessionStorage.clear();
+  });
+
   it("marks a hidden terminal blocked outside any round too: a private Counsel's, and the Coordinator's", async () => {
     const blocked = { status: { state: "blocked", kind: "permission", msg: "approve Read" } } as const;
     const { tab, press } = await column({ counsels: GROUP.map((one) => (one.name === "c3" || one.isConsensusCoordinator ? { ...one, ...blocked } : one)) });

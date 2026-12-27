@@ -27,7 +27,13 @@ const THREAD_COPY: RulesCopy = {
 /** What was last done, said beside Save. */
 function noticeWords(notice: Exclude<RulesNotice, { did: "applied" }>, thread: string | null): string {
   if (notice.did === "saved") {
-    return thread === null ? "New threads begin with these rules. Existing threads keep theirs." : "Only this thread's rules changed.";
+    if (thread === null) {
+      return "New threads begin with these rules. Existing threads keep theirs.";
+    }
+    const seats = notice.notified.map((seat) => seat.slice(seat.indexOf("@")));
+    return seats.length === 0
+      ? "Only this thread's rules changed."
+      : `${listed(seats)} ${seats.length === 1 ? "picks up the updated rules on its" : "pick up the updated rules on their"} next turn.`;
   }
   if (notice.kept === 0) {
     return "None of your edits differ from them.";
