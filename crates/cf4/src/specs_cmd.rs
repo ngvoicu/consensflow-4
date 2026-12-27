@@ -1,6 +1,6 @@
 //! Native Specs on the command line and over MCP (`[NS-02]`, `[NS-04]`).
 //!
-//! `cf4 spec …` (`args.rs`) and the `spec_*` tools (`catalog.rs`) read what they are given here
+//! `cf4 spec …` and the `spec_*` tools read what they are given here
 //! into the same `BoardCall::NativeSpec*`, with the same checks; every refusal is in fixed words
 //! and never repeats what was given. The replies are rendered here (`render.rs` hands them on),
 //! and `cf4 spec export --out <dir>` writes its portable bundle here.
@@ -20,7 +20,10 @@ use cf_proto::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::args::Command;
 use crate::catalog::{CatalogError, ToolCall};
+use crate::command_line::{no_more_private, one, Line, Shape};
+use crate::tool_args::{positive, type_of, ToolArgs};
 
 /// Client-side only. Each view reads the same spec from the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,150 +371,6 @@ fn spec_tool(name: &str) -> Value {
     }
 }
 
-/// The JSON type of `value`, said in place of the value itself.
-fn type_of(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// A positive integer that fits a criterion's number.
-fn positive(value: &Value) -> Option<u32> {
-    value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
-}
-
-/// One `spec_*`, `consensus_*` or `routine_*` tool's arguments, read strictly: a field the tool does
-/// not list, or a wrong type or value (`null` included: only a field left out takes its default) is
-/// refused in fixed words that name the field the tool lists, never what was given.
-pub(crate) struct ToolArgs<'a> {
-    tool: &'a str,
-    fields: Option<&'a Map<String, Value>>,
-}
-
-impl<'a> ToolArgs<'a> {
-    /// `given` as the arguments of `tool`, whose schema lists the fields it takes; none given
-    /// at all (`null`) is no field.
-    pub(crate) fn of(tool: &'a str, schema: &Map<String, Value>, given: &'a Value) -> Result<Self, CatalogError> {
-        let fields = match given {
-            Value::Null => None,
-            Value::Object(fields) => Some(fields),
-            other => {
-                return Err(CatalogError::new(
-                    CatalogError::INVALID_ARGUMENT,
-                    format!("{tool}'s arguments must be an object, not {}. Nothing was done.", type_of(other)),
-                ))
-            }
-        };
-        if fields.is_some_and(|fields| fields.keys().any(|key| !schema.contains_key(key))) {
-            let takes = schema.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
-            return Err(CatalogError::new(
-                CatalogError::INVALID_ARGUMENT,
-                format!("{tool} takes no field but {takes}: another was given. Nothing was done."),
-            ));
-        }
-        Ok(Self { tool, fields })
-    }
-
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.fields?.get(key)
-    }
-
-    pub(crate) fn invalid(&self, key: &str, why: &str) -> CatalogError {
-        CatalogError::new(CatalogError::INVALID_ARGUMENT, format!("{}'s {key}: {why}. Nothing was done.", self.tool))
-    }
-
-    /// `key` given as something other than `wanted`; given as `null`, it is to be left out.
-    fn wrong_type(&self, key: &str, wanted: &str, given: &Value) -> CatalogError {
-        let leave_out = if given.is_null() { " (leave it out for none)" } else { "" };
-        self.invalid(key, &format!("must be {wanted}, not {}{leave_out}", type_of(given)))
-    }
-
-    fn missing(&self, key: &str) -> CatalogError {
-        CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{} needs {key}", self.tool))
-    }
-
-    pub(crate) fn text(&self, key: &str) -> Result<Option<String>, CatalogError> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(other) => Err(self.wrong_type(key, "a string", other)),
-        }
-    }
-
-    /// The text at `key`, read by `parse` when given.
-    pub(crate) fn read<T>(
-        &self,
-        key: &str,
-        parse: impl Fn(&str) -> Result<T, String>,
-    ) -> Result<Option<T>, CatalogError> {
-        self.text(key)?.map(|text| parse(&text).map_err(|why| self.invalid(key, &why))).transpose()
-    }
-
-    pub(crate) fn need<T>(&self, key: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, CatalogError> {
-        self.read(key, parse)?.ok_or_else(|| self.missing(key))
-    }
-
-    pub(crate) fn flag(&self, key: &str) -> Result<Option<bool>, CatalogError> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(Value::Bool(flag)) => Ok(Some(*flag)),
-            Some(other) => Err(self.wrong_type(key, "a boolean", other)),
-        }
-    }
-
-    pub(crate) fn seq(&self, key: &str) -> Result<Option<u32>, CatalogError> {
-        let read = |value| positive(value).ok_or_else(|| self.invalid(key, "must be a positive integer"));
-        self.get(key).map(read).transpose()
-    }
-
-    fn need_seq(&self, key: &str) -> Result<u32, CatalogError> {
-        self.seq(key)?.ok_or_else(|| self.missing(key))
-    }
-
-    /// Each item of the list at `key`, read by `item`, when the list is given.
-    pub(crate) fn list<T>(
-        &self,
-        key: &str,
-        item: impl Fn(&Value) -> Result<T, String>,
-    ) -> Result<Option<Vec<T>>, CatalogError> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|value| item(value).map_err(|why| self.invalid(key, &why)))
-                .collect::<Result<_, _>>()
-                .map(Some),
-            Some(other) => Err(self.wrong_type(key, "an array", other)),
-        }
-    }
-
-    pub(crate) fn need_list<T>(
-        &self,
-        key: &str,
-        item: impl Fn(&Value) -> Result<T, String>,
-    ) -> Result<Vec<T>, CatalogError> {
-        self.list(key, item)?.ok_or_else(|| self.missing(key))
-    }
-
-    fn milestones(&self) -> Result<Option<Vec<SpecMilestoneView>>, CatalogError> {
-        self.list("milestones", |value| {
-            let fields = object_of(value, &["id", "title", "status", "summary"])?;
-            let text = |key: &str| field_text(fields, key);
-            milestone(
-                &text("id")?.unwrap_or_default(),
-                &text("title")?.unwrap_or_default(),
-                text("status")?.as_deref(),
-                text("summary")?.as_deref(),
-            )
-        })
-    }
-}
-
 /// `value` as an object holding no field but `allowed`.
 fn object_of<'v>(value: &'v Value, allowed: &[&str]) -> Result<&'v Map<String, Value>, String> {
     let Value::Object(fields) = value else {
@@ -531,15 +390,26 @@ fn field_text(fields: &Map<String, Value>, key: &str) -> Result<Option<String>, 
     }
 }
 
+/// The milestones at `milestones`, when the list is given.
+fn milestones(args: &ToolArgs) -> Result<Option<Vec<SpecMilestoneView>>, CatalogError> {
+    args.list("milestones", |value| {
+        let fields = object_of(value, &["id", "title", "status", "summary"])?;
+        let text = |key: &str| field_text(fields, key);
+        milestone(
+            &text("id")?.unwrap_or_default(),
+            &text("title")?.unwrap_or_default(),
+            text("status")?.as_deref(),
+            text("summary")?.as_deref(),
+        )
+    })
+}
+
 /// The board call of the `spec_*` tool `tool`, its arguments read strictly. The caller has already
 /// checked that the tool is offered to the member's role.
 pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogError> {
     let schema = tool_schema(tool);
     let Some(takes) = schema["inputSchema"]["properties"].as_object() else {
-        return Err(CatalogError::new(
-            CatalogError::UNKNOWN_TOOL,
-            format!("the board has no tool named {tool} for this team member"),
-        ));
+        return Err(CatalogError::unknown_tool(tool));
     };
     let args = ToolArgs::of(tool, takes, given)?;
     let slug = || args.need("slug", slug_of);
@@ -558,7 +428,7 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
             priority: args.read("priority", priority_of)?.unwrap_or_default(),
             objective: args.text("objective")?.unwrap_or_default(),
             body_md: args.text("body_md")?.unwrap_or_default(),
-            milestones: args.milestones()?.unwrap_or_default(),
+            milestones: milestones(&args)?.unwrap_or_default(),
             criteria: args
                 .list("criteria", |value| match value {
                     Value::String(text) => new_criterion(text),
@@ -572,7 +442,7 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
             let priority = args.read("priority", priority_of)?;
             let objective = args.text("objective")?;
             let body_md = args.text("body_md")?;
-            let milestones = args.milestones()?;
+            let milestones = milestones(&args)?;
             let criteria = args
                 .list("criteria", |value| {
                     let fields = object_of(value, &["seq", "text"])?;
@@ -629,6 +499,189 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
         other => unreachable!("{other} has a schema, so it is a spec tool"),
     };
     Ok(ToolCall { call, spec_body })
+}
+
+// ---------------------------------------------------------------------------------------------
+// `cf4 spec …`.
+// ---------------------------------------------------------------------------------------------
+
+/// Every `cf4 spec` command, as it is named back in an error.
+const SPEC_COMMANDS: &[&str] =
+    &["spec list", "spec get", "spec create", "spec update", "spec status", "spec accept", "spec link", "spec export"];
+
+/// What `cf4 spec <command>` takes. Named back as written only when it is one of
+/// [`SPEC_COMMANDS`]; as `spec` otherwise.
+pub(crate) fn shape(verb: &[&str]) -> Shape {
+    let written = verb.join(" ");
+    let said_as = SPEC_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("spec");
+    let shape = match said_as {
+        "spec list" => Shape { values: &["--status"], ..Shape::default() },
+        "spec get" => Shape { values: &["--section"], switches: &["--full"], ..Shape::default() },
+        "spec create" => Shape {
+            values: &["--title", "--priority", "--objective", "--body", "--file", "--criterion", "--milestone"],
+            repeatable: &["--criterion", "--milestone"],
+            ..Shape::default()
+        },
+        "spec update" => Shape {
+            values: &[
+                "--title",
+                "--priority",
+                "--objective",
+                "--body",
+                "--file",
+                "--criterion",
+                "--milestone",
+                "--recheck",
+            ],
+            repeatable: &["--criterion", "--milestone"],
+            ..Shape::default()
+        },
+        "spec accept" => Shape { switches: &["--undo", "--unaccept"], ..Shape::default() },
+        "spec link" => Shape { switches: &["--remove"], ..Shape::default() },
+        "spec export" => Shape { values: &["--out"], ..Shape::default() },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
+}
+
+/// What `cf4 spec` takes after its name.
+fn spec_commands(member: bool) -> String {
+    SPEC_COMMANDS
+        .iter()
+        .map(|command| command.trim_start_matches("spec "))
+        .filter(|command| !member || *command != "export")
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The spec a `cf4 spec` command names after its verb.
+fn spec_slug(words: &[String]) -> Result<String, String> {
+    slug_of(one(words, 2, "the spec's slug")?)
+}
+
+/// One spec call per item of a list ([`list_of`] reads at least one): a single one as
+/// it always was, more as a batch sent in turn.
+fn spec_calls<T>(items: Vec<T>, call: impl Fn(T) -> BoardCall) -> Command {
+    let mut calls: Vec<BoardCall> = items.into_iter().map(call).collect();
+    if calls.len() == 1 {
+        Command::Call(calls.remove(0))
+    } else {
+        Command::SpecBatch { calls }
+    }
+}
+
+/// Each of a repeatable option's values read by `read`; `None` when it was not given at all.
+fn given<T>(values: Vec<String>, read: impl Fn(&str) -> Result<T, String>) -> Result<Option<Vec<T>>, String> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    values.iter().map(|value| read(value)).collect::<Result<_, _>>().map(Some)
+}
+
+/// The command, and how much of a spec's body its reply shows.
+pub(crate) fn parse(line: &mut Line, verb: &[&str], member: bool) -> Result<(Command, SpecBodyMode), String> {
+    let mut spec_body = SpecBodyMode::Compact;
+    let command = match verb {
+        ["spec"] => return Err(format!("cf4 spec takes one of: {}", spec_commands(member))),
+        ["spec", "list"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let status = line.option_as("--status", status_of)?;
+            Command::Call(BoardCall::NativeSpecList { status })
+        }
+        ["spec", "get"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            spec_body = SpecBodyMode::parse(line.option("--section"), line.switch("--full"), Channel::Cli)?;
+            Command::Call(BoardCall::NativeSpecGet { slug: spec_slug(&line.all)? })
+        }
+        ["spec", "create"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let slug = spec_slug(&line.all)?;
+            let title = title_of(&line.option("--title").ok_or("say the spec's title: --title \"<title>\"")?)?;
+            let priority = line.option_as("--priority", priority_of)?;
+            let objective = line.option("--objective").unwrap_or_default();
+            let body_md = line.text_option("--body")?;
+            let criteria = given(line.every("--criterion"), new_criterion)?.unwrap_or_default();
+            let milestones = given(line.every("--milestone"), milestone_of)?.unwrap_or_default();
+            Command::Call(BoardCall::NativeSpecCreate {
+                slug,
+                title,
+                priority: priority.unwrap_or_default(),
+                objective,
+                body_md: body_md.unwrap_or_default(),
+                milestones,
+                criteria,
+            })
+        }
+        ["spec", "update"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let slug = spec_slug(&line.all)?;
+            let title = line.option_as("--title", title_of)?;
+            let priority = line.option_as("--priority", priority_of)?;
+            let objective = line.option("--objective");
+            let inline = line.text_option("--body")?;
+            // Read from stdin or a file, the body is filled in before the call is sent.
+            let body_md = inline.or_else(|| line.text_source.is_some().then(String::new));
+            let criteria = given(line.every("--criterion"), criterion_of)?.map(distinct_criteria).transpose()?;
+            let milestones = given(line.every("--milestone"), milestone_of)?;
+            let recheck_seqs = line.option_as("--recheck", seqs_of)?;
+            if title.is_none()
+                && priority.is_none()
+                && objective.is_none()
+                && body_md.is_none()
+                && criteria.is_none()
+                && milestones.is_none()
+                && recheck_seqs.is_none()
+            {
+                return Err("say what to update: --title, --priority, --objective, --body, --file, --criterion, \
+                            --milestone, or --recheck"
+                    .to_owned());
+            }
+            Command::Call(BoardCall::NativeSpecUpdate {
+                slug,
+                title,
+                priority,
+                objective,
+                body_md,
+                milestones,
+                criteria,
+                recheck_seqs: recheck_seqs.unwrap_or_default(),
+            })
+        }
+        ["spec", "status"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let slug = spec_slug(&line.all)?;
+            let status = status_of(one(&line.all, 3, "the status (active, paused, completed or archived)")?)?;
+            Command::Call(BoardCall::NativeSpecSetStatus { slug, status })
+        }
+        ["spec", "accept"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let undo = line.switch("--undo");
+            let unaccept = line.switch("--unaccept");
+            let slug = spec_slug(&line.all)?;
+            let seqs = seqs_of(one(&line.all, 3, "the criterion's number")?)?;
+            let accepted = !(undo || unaccept);
+            spec_calls(seqs, |seq| BoardCall::NativeSpecCriterionAccept { slug: slug.clone(), seq, accepted })
+        }
+        ["spec", "link"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let slug = spec_slug(&line.all)?;
+            let remove = line.switch("--remove");
+            let ids = one(&line.all, 3, "a task or memory ID (T-<n> or M-<n>)")?;
+            let targets = list_of(ids, LinkTarget::parse)?;
+            spec_calls(targets, |target| target.call(slug.clone(), remove))
+        }
+        ["spec", "export"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let slug = line.all.get(2).map(|slug| slug_of(slug)).transpose()?;
+            match line.option("--out") {
+                Some(dir) if dir.trim().is_empty() => return Err("--out needs a folder".to_owned()),
+                Some(dir) => Command::SpecExport { slug, dir: PathBuf::from(dir) },
+                None => Command::Call(BoardCall::NativeSpecExport { slug }),
+            }
+        }
+        _ => return Err(format!("cf4 spec has no such command. It takes one of: {}", spec_commands(member))),
+    };
+    Ok((command, spec_body))
 }
 
 // ---------------------------------------------------------------------------------------------

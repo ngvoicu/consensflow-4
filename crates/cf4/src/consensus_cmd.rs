@@ -10,8 +10,10 @@ use cf_proto::{
 };
 use serde_json::{json, Value};
 
+use crate::args::Command;
 use crate::catalog::CatalogError;
-use crate::specs_cmd::ToolArgs;
+use crate::command_line::{limit_of, no_more, one, parse_text_or_source, some_text, text_of, Line, Shape};
+use crate::tool_args::ToolArgs;
 
 /// Every `cf4 consensus` command, by the word after `consensus`.
 pub(crate) const COMMANDS: &str = "ask, amend, note, close, list, show, reply, clarify, skip, summarize-now";
@@ -128,10 +130,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
 pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogError> {
     let schema = tool_schema(tool);
     let Some(takes) = schema["inputSchema"]["properties"].as_object() else {
-        return Err(CatalogError::new(
-            CatalogError::UNKNOWN_TOOL,
-            format!("the board has no tool named {tool} for this team member"),
-        ));
+        return Err(CatalogError::unknown_tool(tool));
     };
     let args = ToolArgs::of(tool, takes, given)?;
     let needed = |key: &str| args.need(key, |text| Ok(text.to_owned()));
@@ -189,6 +188,109 @@ pub(crate) fn round_of(raw: &str) -> Result<u32, String> {
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(|| format!("a round is named by its number, not {raw:?}"))
+}
+
+/// What `cf4 consensus <command>` takes.
+pub(crate) fn shape(verb: &[&str]) -> Shape {
+    match verb {
+        ["consensus", "ask"] => Shape {
+            values: &["--title", "--context", "--to", "--round", "--parent", "--file"],
+            switches: &["--followup", "--verify", "--replace"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["consensus", "note"] => Shape { values: &["--question", "--context"], ..Shape::default() },
+        ["consensus", "amend" | "close" | "reply" | "clarify"] => {
+            Shape { values: &["--round", "--file"], text_from: Some(2), ..Shape::default() }
+        }
+        ["consensus", "list"] => Shape { values: &["--find", "--before", "--limit"], ..Shape::default() },
+        ["consensus", "skip" | "summarize-now"] => Shape { values: &["--round"], ..Shape::default() },
+        _ => Shape::default(),
+    }
+}
+
+/// The text of a `cf4 consensus` command: the words after its verb, `-` or `--file`.
+fn consensus_text(line: &mut Line, what: &str, required: bool) -> Result<String, String> {
+    let file = line.option("--file");
+    let before = line.words.get(2..).unwrap_or(&[]);
+    let (text, source) = parse_text_or_source(before, &line.after, file, what, required)?;
+    line.text_source = source;
+    Ok(text)
+}
+
+/// The round an option of a `cf4 consensus` command names.
+fn round_option(line: &mut Line, option: &str) -> Result<Option<u32>, String> {
+    line.option_as(option, round_of)
+}
+
+pub(crate) fn parse(line: &mut Line, verb: &[&str]) -> Result<Command, String> {
+    Ok(match verb {
+        ["consensus", "ask"] => {
+            let kind = match (line.switch("--followup"), line.switch("--verify")) {
+                (false, false) => ConsensusCallKind::First,
+                (true, false) => ConsensusCallKind::Followup,
+                (false, true) => ConsensusCallKind::Verify,
+                (true, true) => return Err("choose one of --followup or --verify".to_owned()),
+            };
+            let question = consensus_text(line, "the question", false)?;
+            Command::Call(BoardCall::ConsensusAsk {
+                kind,
+                round: round_option(line, "--round")?,
+                title: line.option("--title"),
+                question: some_text(question),
+                context: line.option("--context"),
+                to: line
+                    .option("--to")
+                    .map(|names| names.split(',').map(|name| name.trim().to_owned()).collect())
+                    .unwrap_or_default(),
+                parent: round_option(line, "--parent")?,
+                replace: line.switch("--replace"),
+            })
+        }
+        ["consensus", "amend"] => {
+            let body = consensus_text(line, "the amendment", true)?;
+            Command::Call(BoardCall::ConsensusAmend { round: round_option(line, "--round")?, body })
+        }
+        ["consensus", "note"] => {
+            let title = text_of(line.all.get(2..).unwrap_or(&[]), "the title")?;
+            let question = line.option("--question").ok_or("say what question to note: --question \"<question>\"")?;
+            Command::Call(BoardCall::ConsensusNote { title, question, context: line.option("--context") })
+        }
+        ["consensus", "close"] => {
+            let synthesis = consensus_text(line, "the synthesis", false)?;
+            Command::Call(BoardCall::ConsensusClose {
+                round: round_option(line, "--round")?,
+                synthesis: some_text(synthesis),
+            })
+        }
+        ["consensus", "list"] => {
+            no_more(&line.all, 2, &line.written)?;
+            Command::Call(list_call(line.option("--find"), round_option(line, "--before")?, limit_of(line)?))
+        }
+        ["consensus", "show"] => {
+            no_more(&line.all, 3, &line.written)?;
+            let round = line.all.get(2).map(|raw| round_of(raw)).transpose()?;
+            Command::Call(BoardCall::ConsensusShow { round })
+        }
+        ["consensus", "reply"] => {
+            let body = consensus_text(line, "the reply", true)?;
+            Command::Call(BoardCall::ConsensusReply { round: round_option(line, "--round")?, body })
+        }
+        ["consensus", "clarify"] => {
+            let body = consensus_text(line, "the question", true)?;
+            Command::Call(BoardCall::ConsensusClarify { round: round_option(line, "--round")?, body })
+        }
+        ["consensus", "skip"] => {
+            no_more(&line.all, 3, &line.written)?;
+            let member = one(&line.all, 2, "who to go on without")?.trim_start_matches('@').to_owned();
+            Command::Call(BoardCall::ConsensusSkip { round: round_option(line, "--round")?, member })
+        }
+        ["consensus", "summarize-now"] => {
+            no_more(&line.all, 2, &line.written)?;
+            Command::Call(BoardCall::ConsensusSummarizeNow { round: round_option(line, "--round")? })
+        }
+        _ => return Err(format!("cf4 consensus takes one of: {}", COMMANDS)),
+    })
 }
 
 /// The participants `asked` takes, by name: "@c1, @c2".

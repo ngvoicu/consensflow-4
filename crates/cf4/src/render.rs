@@ -15,7 +15,7 @@ use cf_proto::{
     OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
-use crate::args::RulesBlock;
+use crate::rules_cmd::RulesBlock;
 use crate::{consensus_cmd, routines_cmd};
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen

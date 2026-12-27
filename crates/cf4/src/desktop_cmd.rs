@@ -1,7 +1,7 @@
 //! Single host-managed ConsensFlow Computer Use interface on the command line and over MCP
 //! (`[BCU-09]`, `T-1929`).
 //!
-//! `cf4 desktop …` (`args.rs`) and the single `desktop` MCP tool (`catalog.rs`) read what they
+//! `cf4 desktop …` and the single `desktop` MCP tool read what they
 //! are given into the same `BoardCall::DesktopRun` / `DesktopStatus` / `DesktopDone`, with the
 //! field readers here and one set of rules an operation's fields keep together ([`checked`]).
 //! Every refusal uses fixed words and NEVER echoes untrusted input, unknown keys, handles, roles,
@@ -19,7 +19,10 @@ use cf_proto::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::args::Command;
 use crate::catalog::CatalogError;
+use crate::command_line::{no_more_private, one, Line, Shape, TextSource};
+use crate::tool_args::type_of;
 
 const MAX_APP_NAME_BYTES: usize = 256;
 const MAX_HANDLE_BYTES: usize = 256;
@@ -344,17 +347,6 @@ pub(crate) fn tool_schema() -> Value {
     })
 }
 
-fn type_of(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 struct DesktopArgs<'a> {
     fields: &'a Map<String, Value>,
 }
@@ -542,6 +534,182 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
     };
     let op = checked(op).map_err(|why| args.invalid(word, &why))?;
     Ok(BoardCall::DesktopRun { op })
+}
+
+// ---------------------------------------------------------------------------------------------
+// `cf4 desktop …`.
+// ---------------------------------------------------------------------------------------------
+
+/// What `cf4 desktop <command>` takes, an alias as the subcommand it stands for. Named back only
+/// as one of [`DESKTOP_COMMANDS`]; as `desktop` otherwise, so no input word is echoed.
+pub(crate) fn shape(verb: &[&str]) -> Shape {
+    let written = match verb {
+        [desktop, command] => format!("{desktop} {}", subcommand_of(command)),
+        _ => verb.join(" "),
+    };
+    let said_as = DESKTOP_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("desktop");
+    let shape = match said_as {
+        "desktop list-windows" => Shape { values: &["--app"], ..Shape::default() },
+        "desktop inspect-window" => {
+            Shape { values: &["--surface", "--root", "--max-depth", "--max-nodes"], ..Shape::default() }
+        }
+        "desktop find" => Shape {
+            values: &["--surface", "--root", "--role", "--name", "--limit"],
+            switches: &["--exact"],
+            ..Shape::default()
+        },
+        "desktop set-text" => Shape { values: &["--text", "--mode"], ..Shape::default() },
+        "desktop scroll" => Shape { values: &["--amount"], ..Shape::default() },
+        "desktop screenshot" => Shape { switches: &["--png"], ..Shape::default() },
+        "desktop pointer" => Shape { values: &["--to-x", "--to-y"], ..Shape::default() },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
+}
+
+/// What `cf4 desktop` without one of its actions is told: where this host's are said, never a list
+/// that could name one this host does not run (`T-1929` §4.2).
+const DESKTOP_ACTIONS_ARE_SAID: &str = "cf4 desktop status says the actions this host runs now and how each is written";
+
+/// A desktop action as the command line sends it, once its fields keep their rules together.
+fn run(op: DesktopOp) -> Result<Command, String> {
+    Ok(Command::Call(BoardCall::DesktopRun { op: checked(op)? }))
+}
+
+/// `cf4 desktop …`; `json` when its reply is to be JSON.
+pub(crate) fn parse(line: &mut Line, verb: &[&str], json: bool) -> Result<Command, String> {
+    Ok(match verb {
+        ["desktop"] => return Err(format!("cf4 desktop takes an action: {DESKTOP_ACTIONS_ARE_SAID}")),
+        ["desktop", "list-apps"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            run(DesktopOp::ListApps)?
+        }
+        ["desktop", "list-windows"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let app = line.option_as("--app", app_of)?;
+            run(DesktopOp::ListWindows { app })?
+        }
+        ["desktop", "inspect-window"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            // Neither scope is sent unless given: a plain inspection is one every host takes.
+            run(DesktopOp::InspectWindow {
+                window_handle: handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?,
+                max_depth: line.option_as("--max-depth", |w| number_of(w, "--max-depth", MAX_DEPTH))?,
+                max_nodes: line.option_as("--max-nodes", |w| number_of(w, "--max-nodes", MAX_NODES))?,
+                root_handle: line.option_as("--root", |w| handle_of(w, "a root handle"))?,
+                surface: line.option_as("--surface", surface_of)?,
+            })?
+        }
+        ["desktop", "find"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            run(DesktopOp::Find {
+                window_handle: handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?,
+                root_handle: line.option_as("--root", |w| handle_of(w, "a root handle"))?,
+                surface: line.option_as("--surface", surface_of)?,
+                role: line.option_as("--role", role_of)?,
+                name: line.option_as("--name", name_of)?,
+                exact: line.switch("--exact").then_some(true),
+                limit: line.option_as("--limit", |w| number_of(w, "--limit", FIND_LIMIT))?,
+            })?
+        }
+        ["desktop", "invoke-control" | "focus-control"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let element_handle = handle_of(one(&line.all, 2, "the element handle")?, "an element handle")?;
+            run(if verb[1] == "invoke-control" {
+                DesktopOp::InvokeControl { element_handle }
+            } else {
+                DesktopOp::FocusControl { element_handle }
+            })?
+        }
+        ["desktop", "set-text"] => {
+            let mode = line.option_as("--mode", text_mode_of)?.unwrap_or_default();
+            let text_opt = line.option("--text");
+            let element_handle = handle_of(one(&line.all, 2, "the element handle")?, "an element handle")?;
+            let text = if let Some(val) = text_opt {
+                if line.all.len() > 3 {
+                    return Err("pass the text positionally or with --text, not both".to_owned());
+                }
+                if val == "-" {
+                    line.text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else {
+                    text_of(&val, mode)?
+                }
+            } else {
+                no_more_private(&line.all, 4, &line.written)?;
+                if line.words.len() == 4 && line.after.is_empty() && line.words[3] == "-" {
+                    line.text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else if let Some(val) = line.all.get(3) {
+                    text_of(val, mode)?
+                } else {
+                    return Err("the text to set is missing".to_owned());
+                }
+            };
+            run(DesktopOp::SetText { element_handle, text, mode })?
+        }
+        ["desktop", "scroll"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let element_handle = handle_of(one(&line.all, 2, "the element handle")?, "an element handle")?;
+            let direction = direction_of(one(&line.all, 3, "the scroll direction (up, down, left, or right)")?)?;
+            let amount = line.option_as("--amount", |w| number_of(w, "--amount", SCROLL_AMOUNT))?;
+            run(DesktopOp::Scroll { element_handle, direction, amount })?
+        }
+        ["desktop", "focus-window"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let window_handle = handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?;
+            run(DesktopOp::FocusWindow { window_handle })?
+        }
+        ["desktop", "press-key"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let window_handle = handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?;
+            let key = key_of(one(&line.all, 3, "the key")?)?;
+            run(DesktopOp::PressKey { window_handle, key })?
+        }
+        ["desktop", "hotkey"] => {
+            no_more_private(&line.all, 4, &line.written)?;
+            let window_handle = handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?;
+            let (modifiers, key) = chord_of(one(&line.all, 3, "the hotkey (<modifier>+<key>)")?)?;
+            run(DesktopOp::Hotkey { window_handle, modifiers, key })?
+        }
+        // An image is never written where it would be read as text: the bytes to a file or a
+        // pipe (`--png`), or the reply as JSON (`--json`); refused with neither, before it is sent.
+        ["desktop", "screenshot"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let window_handle = handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?;
+            match (line.switch("--png"), json) {
+                (true, true) => return Err("cf4 desktop screenshot takes --png or --json, not both".to_owned()),
+                (true, false) => Command::Png(BoardCall::DesktopRun { op: DesktopOp::Screenshot { window_handle } }),
+                (false, true) => run(DesktopOp::Screenshot { window_handle })?,
+                (false, false) => {
+                    return Err("cf4 desktop screenshot needs --png (binary PNG to a file or a pipe) or the reply \
+                                as JSON: cf4 --json desktop screenshot <window>"
+                        .to_owned())
+                }
+            }
+        }
+        ["desktop", "pointer"] => {
+            no_more_private(&line.all, 7, &line.written)?;
+            run(DesktopOp::Pointer {
+                window_handle: handle_of(one(&line.all, 2, "the window handle")?, "a window handle")?,
+                frame_handle: handle_of(one(&line.all, 3, "the frame handle")?, "a frame handle")?,
+                gesture: gesture_of(one(&line.all, 4, "the gesture")?)?,
+                x: number_of(one(&line.all, 5, "the x coordinate")?, "x", COORDINATE)?,
+                y: number_of(one(&line.all, 6, "the y coordinate")?, "y", COORDINATE)?,
+                to_x: line.option_as("--to-x", |w| number_of(w, "--to-x", COORDINATE))?,
+                to_y: line.option_as("--to-y", |w| number_of(w, "--to-y", COORDINATE))?,
+            })?
+        }
+        ["desktop", "status"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            Command::Call(BoardCall::DesktopStatus)
+        }
+        ["desktop", "done"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            Command::Call(BoardCall::DesktopDone)
+        }
+        _ => return Err(format!("cf4 desktop has no such action: {DESKTOP_ACTIONS_ARE_SAID}")),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -18,17 +18,28 @@ use cf_proto::{BoardCall, BoardCapability, BoardReply, HostEvent, HostIdRetry, H
 mod args;
 mod browser_cmd;
 pub mod catalog;
+mod catalog_error;
+mod command_line;
 mod consensus_cmd;
 pub mod demo;
 mod desktop_cmd;
 mod doctor;
 mod mcp;
 mod member_mcp;
+mod memory_cmd;
+mod messages_cmd;
+mod projects_cmd;
 pub mod render;
 mod routines_cmd;
+mod rules_cmd;
 pub mod specs_cmd;
+mod tasks_cmd;
+mod team_cmd;
+mod tool_args;
+mod usage;
 
-use args::{Command, Invocation, RulesBlock, SessionRoleMode, TextSource};
+use args::{Command, Invocation, SessionRoleMode, TextSource};
+use rules_cmd::RulesBlock;
 
 /// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
 const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;

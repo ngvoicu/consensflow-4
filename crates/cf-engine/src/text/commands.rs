@@ -1,17 +1,15 @@
-//! Single-source command list per role and channel-aware inbox guidance (`CCB-17`).
-//!
-//! `cf4`'s parity test verifies `commands(role)` stays aligned with
-//! `catalog::OPERATIONS` for every role.
+//! How a brief lists a role's commands, and channel-aware inbox guidance (`CCB-17`). Which
+//! commands those are is the one table's to say ([`super::operations`]).
 
 use cf_proto::{BoardLinkAction, BoardLinkState, BoardLinkView, MemberRole, MessageKind};
 
-use super::{BriefRole, Channel};
+use super::{commands_for_capabilities, BriefRole, Channel};
 
 /// One member-facing board operation rendered inside `{commands}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
-    /// Canonical operation name matching `catalog::Operation::mcp_name`: also the exact MCP
-    /// tool name shown on `Channel::Mcp`.
+    /// Canonical operation name ([`super::Operation::mcp_name`]): also the exact MCP tool name
+    /// shown on `Channel::Mcp`.
     pub op: &'static str,
     /// Exact CLI form for `Channel::Cli`.
     pub cli: &'static str,
@@ -19,7 +17,7 @@ pub struct Command {
     pub what: &'static str,
 }
 
-/// Canonical ordered command list visible to `role` (matching `catalog::OPERATIONS` order).
+/// Canonical ordered command list visible to `role` (in [`super::OPERATIONS`] order).
 pub fn commands(role: MemberRole) -> Vec<Command> {
     commands_for(role, false)
 }
@@ -28,270 +26,6 @@ pub fn commands(role: MemberRole) -> Vec<Command> {
 /// `browser_enabled` is `true`.
 pub(crate) fn commands_for(role: MemberRole, browser_enabled: bool) -> Vec<Command> {
     commands_for_capabilities(role, browser_enabled, false)
-}
-
-/// Canonical ordered command list visible to `role`, appending `browser` and/or `desktop` strictly
-/// when enabled.
-pub fn commands_for_capabilities(
-    role: impl Into<BriefRole>,
-    browser_enabled: bool,
-    computer_enabled: bool,
-) -> Vec<Command> {
-    let place = role.into();
-    let role = place.role();
-    let mut out = vec![
-        Command {
-            op: "inbox_read",
-            cli: "cf4 inbox",
-            what: "Read once per turn. Notes and result may be grouped by task.",
-        },
-        Command { op: "role_read", cli: "cf4 role", what: "Reread your role and team." },
-    ];
-    if role.outlives_tasks() {
-        out.push(Command { op: "board_show", cli: "cf4 board", what: "See team status and tasks." });
-        out.push(if role.is_counsel() {
-            Command {
-                op: "history",
-                cli: "cf4 history [--of <name>] [--page <n>] [--find \"<words>\"] [--tools] | --message <m-n>",
-                what: "Read transcripts (other Counsels hidden) or read a message by ID.",
-            }
-        } else {
-            Command {
-                op: "history",
-                cli: "cf4 history [--page <n>] [--find \"<words>\"] [--tools] | --message <m-n>",
-                what: "Search your conversations or read a message by ID.",
-            }
-        });
-    }
-    if role.is_counsel() {
-        out.push(Command {
-            op: "messages_log",
-            cli: "cf4 messages --all [--task <T-n>] [--before <m-n>] [--limit <n>] [--find \"<words>\"]",
-            what: "Search messages excluding other Counsels.",
-        });
-    }
-    if role.coordinates() {
-        out.push(Command {
-            op: "task_new",
-            cli: "cf4 task new \"<title>\" --brief \"<text>\" [--tier <t>] [--role <r>] [--needs <T-12,T-19>] [--after <T-n>] [--checks <T-1,T-2>] [--spec <slug[,slug...]>] [--blind]",
-            what: "Create a task. Unrouted tasks stay in backlog. Checks never block. Blind isolates CF4 board and memory.",
-        });
-        out.push(Command {
-            op: "task_edit",
-            cli: "cf4 task edit <T-n> [--brief \"<text>\"] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]",
-            what: "Edit brief, needs, or checks before dispatch (lists replace whole).",
-        });
-    }
-    out.push(match role {
-        MemberRole::Chief | MemberRole::Counsel => {
-            Command { op: "task_show", cli: "cf4 task show <T-n>", what: "Inspect a task." }
-        }
-        _ => Command { op: "task_show", cli: "cf4 task show [T-n]", what: "Read task details." },
-    });
-    if role.takes_tasks() {
-        out.push(Command {
-            op: "task_finish",
-            cli: "cf4 task finish [T-n] [--outcome success|partial|blocked] \
-                  [--memory decision|finding|verification --topic requirement|choice|change|risk|test|gap \
-                  [--summary \"...\"] [--limitation ...] [--verdict ...] \
-                  [--supersedes M-n]] \"<result>\"",
-            what: "Report results with optional memory.",
-        });
-    }
-    if role.coordinates() {
-        out.push(Command {
-            op: "task_accept",
-            cli: "cf4 task accept <T-n> [--outcome success|partial|blocked]",
-            what: "Accept work and confirm outcome.",
-        });
-        out.push(Command {
-            op: "task_rework",
-            cli: "cf4 task rework <T-n> \"<what to change>\"",
-            what: "Return work for changes.",
-        });
-        out.push(Command {
-            op: "task_cancel",
-            cli: "cf4 task cancel <T-n> [\"<reason>\"]",
-            what: "Cancel work. Dependents stay blocked.",
-        });
-        out.push(Command { op: "answer", cli: "cf4 answer <m-n> \"<answer>\"", what: "Answer a blocking question." });
-    }
-    if !role.is_counsel() {
-        out.push(match role {
-            MemberRole::Chief => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask the user a question." },
-            _ => Command { op: "ask", cli: "cf4 ask \"<question>\"", what: "Ask your delegator when blocked." },
-        });
-    }
-    out.push(match role {
-        MemberRole::Chief => Command {
-            op: "say",
-            cli: "cf4 say <name|person|T-n> [--task <T-n>] \"<text>\"",
-            what: with_say_person_inbox!(
-                "Message a teammate (include task ID for workers) or person.",
-                "Before first read, T-n amends the brief."
-            ),
-        },
-        MemberRole::Counsel => Command {
-            op: "say",
-            cli: "cf4 say <person|chief> \"<text>\"",
-            what: with_say_person_inbox!("Message person, or draft a message to the Chief (held for user approval)."),
-        },
-        _ => Command { op: "say", cli: "cf4 say <name> \"<text>\"", what: super::NOTES_GO },
-    });
-    if role.is_counsel() {
-        out.push(Command {
-            op: "message_revise",
-            cli: "cf4 message revise <m-n> \"<text>\"",
-            what: "Revise a pending Chief draft.",
-        });
-    }
-    out.extend(consensus_commands(place));
-    if role.is_counsel() {
-        out.push(Command {
-            op: "routine_list",
-            cli: "cf4 routine list",
-            what: "List the project's routines, on and off.",
-        });
-        out.push(Command {
-            op: "routine_draft",
-            cli: "cf4 routine draft --name \"<name>\" --prompt \"<text>\"|-|--file <path> --members <c1[,c2...]> [--days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA>] [--coordinated] [--timeout <min>]",
-            what: "Draft a routine for the user. It is always saved off: the user reviews it and turns it on. Without days, times and timezone it is on demand: it runs only when the user presses Run now.",
-        });
-    }
-    out.push(Command {
-        op: "memory_search",
-        cli: "cf4 memory search [query] [--task T-n] [--kind decision|finding|verification] \
-              [--topic requirement|choice|change|risk|test|gap] [--id M-n] [--history] [--limit N]",
-        what: "Find memory by ID, task, topic or kind.",
-    });
-    if !role.is_counsel() {
-        out.push(Command {
-            op: "memory_save",
-            cli: "cf4 memory save --kind decision|finding|verification \
-                  --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
-                  [--limitation <l>] [--verdict <v>] [--task T-n] [--supersedes M-n]",
-            what:
-                "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.",
-        });
-        out.push(Command {
-            op: "memory_withdraw",
-            cli: "cf4 memory withdraw <M-n>",
-            what: "Hide from search, retain history.",
-        });
-    }
-    // Native Specs: every member reads them on demand; the Chief keeps them.
-    out.push(Command {
-        op: "spec_list",
-        cli: "cf4 spec list [--status active|paused|completed|archived]",
-        what: "List specs and progress.",
-    });
-    out.push(Command {
-        op: "spec_get",
-        cli: "cf4 spec get <slug> [--section \"<heading>\" | --full]",
-        what: "Target a section. Read all only if needed.",
-    });
-    if role.coordinates() {
-        out.extend([
-            Command {
-                op: "spec_create",
-                cli: "cf4 spec create <slug> --title \"<t>\" [--priority high|medium|low] [--objective \"<t>\"] [--body \"<md>\"|-|--file <p>] [--criterion \"<t>\"...] [--milestone \"<id>:<t>[:<st>[:<s>]]\"...]",
-                what: "Create a native spec.",
-            },
-            Command {
-                op: "spec_update",
-                cli: "cf4 spec update <slug> [--title...] [--priority...] [--objective...] [--body...|--file <p>] [--criterion \"[<n>:]<t>\"...] [--milestone...] [--recheck <n,n>]",
-                what: "Update a spec (criteria/milestones replace whole; changed criteria need recheck).",
-            },
-            Command {
-                op: "spec_status",
-                cli: "cf4 spec status <slug> <active|paused|completed|archived>",
-                what: "Paused holds unstarted linked tasks.",
-            },
-            Command {
-                op: "spec_accept",
-                cli: "cf4 spec accept <slug> <n[,n...]> [--undo]",
-                what: "Batch accept verified criteria or undo.",
-            },
-            Command {
-                op: "spec_link",
-                cli: "cf4 spec link <slug> <T-n|M-n[,...]> [--remove]",
-                what: "Link or unlink tasks and memory.",
-            },
-        ]);
-    }
-    if browser_enabled {
-        out.push(Command {
-            op: "browser",
-            cli: "cf4 browser <open|inspect|screenshot|click|hover|scroll|fill|fill-fields|upload|download|press|wait|select-tab|close-tab|close-session|request-login|diagnose> ...",
-            what: "Control the CF4 browser (isolated by default) or run diagnostics. Use it instead of your harness's own browser tools. For sign-in, request login, await the board note, then verify access with open and inspect.",
-        });
-    }
-    // The live actions are the host's to say (`cf4 desktop status`): no operation list here, so a
-    // launch's argv stays within its bound (`T-1929` §4.3).
-    if computer_enabled {
-        out.push(Command {
-            op: "desktop",
-            cli: "cf4 desktop status",
-            what: "Host desktop only. See status for actions. Use done to release.",
-        });
-    }
-    out
-}
-
-/// The commands of a Consensus round. A Counsel outside the group has those a routine's round takes.
-fn consensus_commands(place: BriefRole) -> Vec<Command> {
-    let asked = [
-        Command { op: "consensus_show", cli: "cf4 consensus show [<n>]", what: "Reread a round you were asked in." },
-        Command {
-            op: "consensus_reply",
-            cli: "cf4 consensus reply \"<text>\" [--round <n>]",
-            what: "Reply to what the board asked you in a round. A routine asks in one as well.",
-        },
-    ];
-    match place {
-        BriefRole::Member(role) if role.is_counsel() => asked.into(),
-        BriefRole::Member(_) => Vec::new(),
-        BriefRole::ConsensusCoordinator => vec![
-            Command {
-                op: "consensus_ask",
-                cli: "cf4 consensus ask \"<question>\" [--title \"<t>\"] [--context \"<text>\"] [--to <c1,c2>] [--round <n>] [--parent <n>] [--replace] | --followup|--verify \"<question>\" [--to <c1,c2>]",
-                what: "Ask the group, or start a noted round. A follow-up or a claim to verify goes on with the open round.",
-            },
-            Command {
-                op: "consensus_amend",
-                cli: "cf4 consensus amend \"<text>\" [--round <n>]",
-                what: "Add to the active question. Only those who have not replied are told.",
-            },
-            Command {
-                op: "consensus_note",
-                cli: "cf4 consensus note \"<title>\" --question \"<question>\" [--context \"<text>\"]",
-                what: "Note a topic for later. Starts nothing.",
-            },
-            Command {
-                op: "consensus_close",
-                cli: "cf4 consensus close \"<synthesis>\" [--round <n>]",
-                what: "End the active round and save its synthesis.",
-            },
-            Command {
-                op: "consensus_list",
-                cli: "cf4 consensus list [--find \"<words>\"] [--before <n>] [--limit <n>]",
-                what: "List rounds and noted topics.",
-            },
-            Command {
-                op: "consensus_show",
-                cli: "cf4 consensus show [<n>]",
-                what: "Read a round, its status and what is open of it.",
-            },
-        ],
-        BriefRole::ConsensusParticipant => {
-            let clarify = Command {
-                op: "consensus_clarify",
-                cli: "cf4 consensus clarify \"<question>\" [--round <n>]",
-                what: "Ask the user what you need to know before you can reply. Not in a routine round.",
-            };
-            asked.into_iter().chain([clarify]).collect()
-        }
-    }
 }
 
 /// Renders `{commands}` strictly for `channel` (never mixing CLI and MCP in the same brief).
@@ -318,7 +52,7 @@ pub fn render_commands_for_capabilities(
     render_task_commands(role.into(), channel, browser_enabled, computer_enabled, false)
 }
 
-/// Filter only the rendered brief. The catalog still describes all operations for this role.
+/// Filter only the rendered brief. The table still holds all operations of this role.
 pub(super) fn render_task_commands(
     role: BriefRole,
     channel: Channel,

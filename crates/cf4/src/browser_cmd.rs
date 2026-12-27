@@ -1,6 +1,6 @@
 //! Single host-managed ConsensFlow Browser interface on the command line and over MCP (`BCU-08`).
 //!
-//! `cf4 browser …` (`args.rs`) and the single `browser` MCP tool (`catalog.rs`) read what they
+//! `cf4 browser …` and the single `browser` MCP tool read what they
 //! are given here into the same Protocol 24 `BoardCall::BrowserRun` / `BoardCall::BrowserDiagnose`
 //! variants with the same strict validation. Every refusal uses fixed words and NEVER echoes
 //! untrusted input, unknown keys, URLs, or `fill` values.
@@ -17,7 +17,10 @@ use cf_proto::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::args::Command;
 use crate::catalog::CatalogError;
+use crate::command_line::{no_more_private, one, Line, Shape, TextSource};
+use crate::tool_args::type_of;
 
 /// Maximum accepted URL length (matching `cf-host`'s `sanitize::MAX_URL_BYTES`).
 const MAX_URL_BYTES: usize = 4096;
@@ -461,17 +464,6 @@ pub(crate) fn tool_schema() -> Value {
     })
 }
 
-fn type_of(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
 fn positive_u32(value: &Value) -> Option<u32> {
     value.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
 }
@@ -723,6 +715,210 @@ pub(crate) fn call_for(given: &Value) -> Result<BoardCall, CatalogError> {
         }),
         _ => unreachable!("checked against MCP_ACTIONS"),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `cf4 browser …`.
+// ---------------------------------------------------------------------------------------------
+
+/// What `cf4 browser <command>` takes. Named back as written only when it is one of
+/// [`BROWSER_COMMANDS`]; as `browser` otherwise, so no input word is echoed.
+pub(crate) fn shape(verb: &[&str]) -> Shape {
+    let written = verb.join(" ");
+    let said_as = BROWSER_COMMANDS.iter().copied().find(|command| *command == written).unwrap_or("browser");
+    let shape = match said_as {
+        "browser open" => Shape { values: &["--target", "--viewport", "--color-scheme"], ..Shape::default() },
+        "browser fill" => Shape { values: &["--target", "--value"], ..Shape::default() },
+        "browser fill-fields" => Shape { values: &["--target", "--fields", "--file"], ..Shape::default() },
+        "browser press" => Shape { values: &["--target", "--element-ref"], ..Shape::default() },
+        "browser wait" => Shape { values: &["--target", "--text", "--selector", "--timeout-ms"], ..Shape::default() },
+        "browser diagnose" => Shape { values: &["--target", "--url"], ..Shape::default() },
+        "browser request-login" => Shape { values: &["--url", "--reason"], ..Shape::default() },
+        "browser screenshot" => {
+            Shape { values: &["--target"], switches: &["--full-page", "--png"], ..Shape::default() }
+        }
+        "browser scroll" => Shape { values: &["--target", "--amount", "--element-ref"], ..Shape::default() },
+        "browser inspect"
+        | "browser click"
+        | "browser hover"
+        | "browser upload"
+        | "browser download"
+        | "browser select-tab"
+        | "browser close-tab"
+        | "browser close-session" => Shape { values: &["--target"], ..Shape::default() },
+        _ => Shape::default(),
+    };
+    Shape { said_as: Some(said_as), ..shape }
+}
+
+/// What `cf4 browser` takes after its name.
+fn browser_commands() -> String {
+    let commands = BROWSER_COMMANDS.iter().map(|command| command.trim_start_matches("browser "));
+    commands.collect::<Vec<_>>().join(", ")
+}
+
+/// The session a command is for: isolated unless `--target` says otherwise.
+fn target_option(line: &mut Line) -> Result<BrowserTarget, String> {
+    Ok(line.option_as("--target", target_of)?.unwrap_or_default())
+}
+
+/// `cf4 browser …`, given in the folder `cwd`; `json` when its reply is to be JSON.
+pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, json: bool) -> Result<Command, String> {
+    Ok(match verb {
+        ["browser"] => return Err(format!("cf4 browser takes one of: {}", browser_commands())),
+        ["browser", "open"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let viewport = line.option_as("--viewport", viewport_of)?;
+            let color_scheme = line.option_as("--color-scheme", color_scheme_of)?;
+            let url = url_of(one(&line.all, 2, "the URL")?)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Open { url, viewport, color_scheme } })
+        }
+        ["browser", "inspect"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let target = target_option(line)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Inspect })
+        }
+        ["browser", "screenshot"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let target = target_option(line)?;
+            let call = BoardCall::BrowserRun {
+                target,
+                action: BrowserAction::Screenshot { full_page: line.switch("--full-page") },
+            };
+            match (line.switch("--png"), json) {
+                (true, true) => return Err("cf4 browser screenshot takes --png or --json, not both".to_owned()),
+                (true, false) => Command::Png(call),
+                (false, true) => Command::Call(call),
+                (false, false) => {
+                    return Err("cf4 browser screenshot needs --png (binary PNG to a file or a pipe) or the reply as \
+                                JSON: cf4 --json browser screenshot"
+                        .to_owned())
+                }
+            }
+        }
+        ["browser", "click" | "hover" | "download"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let element_ref = element_ref_of(one(&line.all, 2, "the element reference")?)?;
+            let action = match verb[1] {
+                "click" => BrowserAction::Click { element_ref },
+                "hover" => BrowserAction::Hover { element_ref },
+                _ => BrowserAction::Download { element_ref },
+            };
+            Command::Call(BoardCall::BrowserRun { target, action })
+        }
+        ["browser", "scroll"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let amount = line.option_as("--amount", scroll_amount_of)?;
+            let element_ref = line.option_as("--element-ref", element_ref_of)?;
+            let direction = scroll_direction_of(one(&line.all, 2, "the scroll direction")?)?;
+            Command::Call(BoardCall::BrowserRun {
+                target,
+                action: BrowserAction::Scroll { direction, amount, element_ref },
+            })
+        }
+        ["browser", "upload"] => {
+            let target = target_option(line)?;
+            let element_ref = element_ref_of(one(&line.all, 2, "the element reference")?)?;
+            one(&line.all, 3, "the file to upload")?;
+            let paths = cli_upload_paths_of(&line.all[3..], cwd)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Upload { element_ref, paths } })
+        }
+        ["browser", "fill"] => {
+            let target = target_option(line)?;
+            let value_opt = line.option("--value");
+            let element_ref = element_ref_of(one(&line.all, 2, "the element reference")?)?;
+            let value = if let Some(val) = value_opt {
+                if line.all.len() > 3 {
+                    return Err("pass the fill value positionally or with --value, not both".to_owned());
+                }
+                if val == "-" {
+                    line.text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else {
+                    val
+                }
+            } else {
+                no_more_private(&line.all, 4, &line.written)?;
+                if line.words.len() == 4 && line.after.is_empty() && line.words[3] == "-" {
+                    line.text_source = Some(TextSource::Stdin);
+                    String::new()
+                } else if let Some(val) = line.all.get(3) {
+                    val.clone()
+                } else {
+                    return Err("the value to fill is missing".to_owned());
+                }
+            };
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Fill { element_ref, value } })
+        }
+        ["browser", "fill-fields"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let target = target_option(line)?;
+            if target == BrowserTarget::Authenticated {
+                return Err(
+                    "fill-fields is only supported on isolated browser sessions; use single-field browser fill on \
+                     authenticated sessions"
+                        .to_owned(),
+                );
+            }
+            let fields = match line.text_option("--fields")? {
+                Some(raw_json) => cli_fill_fields_of(&raw_json)?,
+                None if line.text_source.is_some() => Vec::new(),
+                None => return Err("pass --fields '<json>', --fields -, or --file <path>".to_owned()),
+            };
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::FillFields { fields } })
+        }
+        ["browser", "press"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let element_ref = line.option_as("--element-ref", element_ref_of)?;
+            let key = key_of(one(&line.all, 2, "the key")?)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Press { key, element_ref } })
+        }
+        ["browser", "wait"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let target = target_option(line)?;
+            let text = line.option_as("--text", wait_text_of)?;
+            let selector = line.option_as("--selector", selector_of)?;
+            let timeout_ms = line.option_as("--timeout-ms", timeout_ms_of)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::Wait { text, selector, timeout_ms } })
+        }
+        ["browser", "select-tab" | "close-tab"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let tab_ref = tab_ref_of(one(&line.all, 2, "the tab reference")?)?;
+            let action = if verb[1] == "select-tab" {
+                BrowserAction::SelectTab { tab_ref }
+            } else {
+                BrowserAction::CloseTab { tab_ref }
+            };
+            Command::Call(BoardCall::BrowserRun { target, action })
+        }
+        ["browser", "close-session"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let target = target_option(line)?;
+            Command::Call(BoardCall::BrowserRun { target, action: BrowserAction::CloseSession })
+        }
+        ["browser", "request-login"] => {
+            no_more_private(&line.all, 2, &line.written)?;
+            let url = login_url_of(&line.option("--url").ok_or("--url <url> is missing")?)?;
+            let reason = login_reason_of(&line.option("--reason").ok_or("--reason \"<text>\" is missing")?)?;
+            Command::Call(BoardCall::BrowserRun {
+                target: BrowserTarget::Authenticated,
+                action: BrowserAction::RequestLogin { url, reason },
+            })
+        }
+        ["browser", "diagnose"] => {
+            no_more_private(&line.all, 3, &line.written)?;
+            let target = target_option(line)?;
+            let url = line.option_as("--url", url_of)?;
+            let kind = cli_diagnostic_kind_of(one(&line.all, 2, "the diagnostic kind (lighthouse or trace-metrics)")?)?;
+            Command::Call(BoardCall::BrowserDiagnose { target, kind, url })
+        }
+        _ => return Err(format!("cf4 browser has no such command. It takes one of: {}", browser_commands())),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

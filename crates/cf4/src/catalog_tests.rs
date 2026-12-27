@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::*;
+use cf_proto::{MemoryTopic, Tier};
 
 /// Every catalog operation must have a valid CLI parser counterpart and produce the same
 /// [`BoardCall`] variant across CLI and MCP (`ARCH-18`, `ARCH-22`).

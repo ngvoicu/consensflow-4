@@ -8,8 +8,10 @@ use cf_proto::{
 };
 use serde_json::{json, Value};
 
+use crate::args::Command;
 use crate::catalog::CatalogError;
-use crate::specs_cmd::ToolArgs;
+use crate::command_line::{no_more, Line, Shape};
+use crate::tool_args::ToolArgs;
 
 /// The schema of the `routine_*` tool `name`. It takes no field but those it lists
 /// (`additionalProperties: false`). `Null` for any other name.
@@ -75,10 +77,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
 pub(crate) fn call_for(tool: &str, given: &Value) -> Result<BoardCall, CatalogError> {
     let schema = tool_schema(tool);
     let Some(takes) = schema["inputSchema"]["properties"].as_object() else {
-        return Err(CatalogError::new(
-            CatalogError::UNKNOWN_TOOL,
-            format!("the board has no tool named {tool} for this team member"),
-        ));
+        return Err(CatalogError::unknown_tool(tool));
     };
     let args = ToolArgs::of(tool, takes, given)?;
     if tool == "routine_list" {
@@ -178,6 +177,51 @@ pub(crate) fn timeout_of(minutes: Option<u32>) -> Result<u32, String> {
     minutes
         .filter(|minutes| range.contains(minutes))
         .ok_or_else(|| format!("a routine waits {} to {} minutes for its replies", range.start(), range.end()))
+}
+
+/// What `cf4 routine <command>` takes.
+pub(crate) fn shape(verb: &[&str]) -> Shape {
+    match verb {
+        ["routine", "draft"] => Shape {
+            values: &["--name", "--prompt", "--file", "--members", "--days", "--times", "--timezone", "--timeout"],
+            switches: &["--coordinated"],
+            ..Shape::default()
+        },
+        _ => Shape::default(),
+    }
+}
+
+pub(crate) fn parse(line: &mut Line, verb: &[&str]) -> Result<Command, String> {
+    Ok(match verb {
+        ["routine", "list"] => {
+            no_more(&line.all, 2, &line.written)?;
+            Command::Call(BoardCall::RoutineList)
+        }
+        ["routine", "draft"] => {
+            no_more(&line.all, 2, &line.written)?;
+            let prompt = line.text_option("--prompt")?;
+            if prompt.is_none() && line.text_source.is_none() {
+                return Err(
+                    "say what the routine asks: --prompt \"<text>\" (or --prompt - or --file <path>)".to_owned()
+                );
+            }
+            let mut need = |option: &str| {
+                let given = line.option(option);
+                given.ok_or_else(|| format!("cf4 {} needs {option} (see cf4 --help)", line.written))
+            };
+            let (name, members) = (need("--name")?, listed(&need("--members")?));
+            let schedule = schedule_of(
+                line.option_as("--days", days_of)?,
+                line.option("--times").map(|raw| listed(&raw)),
+                line.option("--timezone"),
+            )
+            .map_err(ScheduleError::into_message)?;
+            let timeout = line.option_as("--timeout", |raw| timeout_of(raw.trim().parse().ok()))?;
+            let prompt = prompt.unwrap_or_default();
+            Command::Call(draft(name, prompt, members, line.switch("--coordinated"), schedule, timeout))
+        }
+        _ => return Err("cf4 routine takes one of: list, draft".to_owned()),
+    })
 }
 
 /// One line for each routine.
