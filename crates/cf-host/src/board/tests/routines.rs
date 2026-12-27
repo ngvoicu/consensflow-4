@@ -34,7 +34,7 @@ impl Harness for Waits {
 }
 
 /// Every day at 08:00, waiting 45 minutes.
-fn daily(name: &str, members: &[&str], coordinated: bool) -> RoutineSpec {
+pub(super) fn daily(name: &str, members: &[&str], coordinated: bool) -> RoutineSpec {
     RoutineSpec {
         name: name.to_owned(),
         prompt: format!("What of {name}?"),

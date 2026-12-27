@@ -58,6 +58,8 @@ mod recovery;
 mod routines;
 mod sessions;
 mod specmint_retired;
+#[cfg(unix)]
+mod start_hold;
 mod team_news;
 #[cfg(unix)]
 mod teardown;
