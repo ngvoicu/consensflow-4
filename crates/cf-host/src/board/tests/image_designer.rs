@@ -1,5 +1,5 @@
-//! An Image Designer runs only on a harness that generates images itself: Codex and Antigravity, of
-//! those a host has. It is given a model and an effort as any other member is.
+//! An Image Designer runs only on a harness that generates images itself. It is given a model and
+//! an effort as any other member is.
 
 use cf_ledger::DefaultMember;
 use cf_proto::board::MemberSpec;
@@ -8,9 +8,8 @@ use cf_proto::{ModelChoice, ModelListing, TeamSlot};
 use super::*;
 
 const DESIGNERS: TeamSlot = TeamSlot { role: MemberRole::Designer, tier: Tier::Standard };
-const DRAW: [&str; 2] = ["agy", "codex"];
-const DRAW_NOT: [(&str, &str); 4] =
-    [("claude", "Claude Code"), ("devin", "Devin"), ("muse", "Muse Code"), ("pi", "Pi")];
+const DRAW: [&str; 3] = ["agy", "codex", "muse"];
+const DRAW_NOT: [(&str, &str); 3] = [("claude", "Claude Code"), ("devin", "Devin"), ("pi", "Pi")];
 
 /// A runtime with each harness a host has, and the Chief's, `mock`, which generates no images.
 fn every_harness(tmp: &Path) -> Arc<BoardRuntime> {
@@ -105,7 +104,7 @@ fn refused(rt: &Arc<BoardRuntime>, call: BoardCall) -> String {
 fn why_not(display_name: &str) -> String {
     format!(
         "an image designer runs only on a harness that generates images itself, and {display_name} does not: \
-         choose Antigravity or Codex"
+         choose Antigravity, Codex or Muse Code"
     )
 }
 
@@ -118,6 +117,23 @@ fn team(rt: &BoardRuntime, project: i64) -> Vec<(String, String, Option<String>,
 fn on(name: &str, harness: &str, runs: Option<(&str, &str)>) -> (String, String, Option<String>, Option<String>) {
     let (model, effort) = runs.unzip();
     (name.into(), harness.into(), model.map(str::to_owned), effort.map(str::to_owned))
+}
+
+#[tokio::test]
+async fn image_designer_refusals_list_only_the_image_harnesses_on_this_host() {
+    for (known, choices) in [
+        (&["pi"][..], "no harness on this host generates images"),
+        (&["pi", "muse"], "choose Muse Code"),
+        (&["pi", "muse", "agy"], "choose Antigravity or Muse Code"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let harnesses = cf_harness::all().into_iter().filter(|one| known.contains(&one.id())).collect();
+        let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), harnesses);
+        let Err(BoardError::Refused(why)) = rt.harness_fits_role("pi", MemberRole::Designer) else {
+            panic!("expected a refusal for Pi");
+        };
+        assert!(why.ends_with(choices), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -172,8 +188,8 @@ async fn an_image_designer_is_not_switched_to_any_harness() {
 }
 
 #[tokio::test]
-async fn an_image_designer_runs_on_codex_and_antigravity_with_a_model_and_an_effort() {
-    for (harness, other) in [("codex", "agy"), ("agy", "codex")] {
+async fn an_image_designer_runs_on_each_image_harness_with_a_model_and_an_effort() {
+    for (harness, other) in [("codex", "agy"), ("agy", "muse"), ("muse", "codex")] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = every_harness(tmp.path());
         let runs = Some(("m-1", "high"));

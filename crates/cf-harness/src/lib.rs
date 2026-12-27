@@ -1414,7 +1414,12 @@ mod tests {
             assert_eq!(meta.program, harness.program());
             assert!(!meta.display_name.is_empty());
             assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
-            assert_eq!(meta.capabilities.can_generate_images, matches!(meta.id, "codex" | "agy"), "{}", meta.id);
+            assert_eq!(
+                meta.capabilities.can_generate_images,
+                matches!(meta.id, "codex" | "agy" | "muse"),
+                "{}",
+                meta.id
+            );
             assert_eq!(
                 meta.capabilities.supports_mcp,
                 matches!(meta.id, "claude" | "codex" | "muse" | "pi"),

@@ -1229,9 +1229,8 @@ fn run_agy_hook_self_test() -> Result<(), String> {
     crate::launch_files::write_file(&script_path, script_body)
         .map_err(|_| "Failed to write Antigravity deny hook self-test script.".to_owned())?;
 
-    // 1. Positive case: `invoke_subagent` with `TypeName: "browser"` MUST return permissionDecision = "deny".
-    let deny_payload =
-        r#"{"tool_name":"invoke_subagent","tool_input":{"TypeName":"browser","Prompt":"open https://example.com"}}"#;
+    // 1. Deny a browser call in the PreToolUse envelope Antigravity sends.
+    let deny_payload = r#"{"toolCall":{"id":"toolu_01","name":"invoke_subagent","args":{"TypeName":"browser"}}}"#;
     let deny_out = run_agy_hook_once(&script_path, is_windows, deny_payload)?;
     let parsed: Value = serde_json::from_str(deny_out.trim()).map_err(|_| {
         "Antigravity browser deny hook self-test returned non-JSON output (fail-open detected).".to_owned()
@@ -1249,19 +1248,18 @@ fn run_agy_hook_self_test() -> Result<(), String> {
         return Err("Antigravity browser deny hook self-test did not fail closed on malformed JSON.".to_owned());
     }
 
-    // 3. Negative case: `invoke_subagent` with `TypeName: "research"` MUST NOT be denied.
-    let allow_payload = r#"{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Prompt":"read files"}}"#;
+    // 3. The hook allows research by exiting successfully with empty stdout.
+    let allow_payload = r#"{"toolCall":{"id":"toolu_02","name":"invoke_subagent","args":{"TypeName":"research"}}}"#;
     let allow_out = run_agy_hook_once(&script_path, is_windows, allow_payload)?;
-    let trimmed = allow_out.trim();
-    if !trimmed.is_empty() {
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if hook_permission_decision(&val).as_deref() == Some("deny") {
-                return Err("Antigravity browser deny hook self-test over-blocked a non-browser subagent.".to_owned());
-            }
-        }
-    }
+    check_agy_hook_allow_output(&allow_out)
+}
 
-    Ok(())
+fn check_agy_hook_allow_output(allow_out: &str) -> Result<(), String> {
+    if allow_out.is_empty() {
+        Ok(())
+    } else {
+        Err("Antigravity browser deny hook self-test expected empty output for an allowed subagent.".to_owned())
+    }
 }
 
 fn hook_permission_decision(val: &Value) -> Option<String> {
@@ -1618,6 +1616,14 @@ mod tests {
 
     #[cfg(unix)]
     use crate::browser::{BrowserEngine, BrowserEngineError, BrowserLaunchRequest, OwnedBrowserSession};
+
+    #[test]
+    fn agy_hook_allow_requires_empty_stdout() {
+        assert!(check_agy_hook_allow_output("").is_ok());
+        for out in [" ", "\r\n", "\u{2003}", "unexpected output", r#"{"decision":"allow"}"#, r#"{"decision":"deny"}"#] {
+            assert!(check_agy_hook_allow_output(out).is_err(), "unexpected stdout {out:?}");
+        }
+    }
 
     #[cfg(unix)]
     struct ReadyMockBrowserEngine;

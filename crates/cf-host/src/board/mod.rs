@@ -3650,10 +3650,14 @@ impl BoardRuntime {
         let mut fit: Vec<&str> =
             metas.filter(|meta| meta.capabilities.can_generate_images).map(|meta| meta.display_name).collect();
         fit.sort_unstable();
+        let choices = match fit.as_slice() {
+            [] => "no harness on this host generates images".to_owned(),
+            [only] => format!("choose {only}"),
+            [others @ .., last] => format!("choose {} or {last}", others.join(", ")),
+        };
         Err(refused(format!(
-            "an image designer runs only on a harness that generates images itself, and {} does not: choose {}",
-            asked.display_name,
-            fit.join(" or ")
+            "an image designer runs only on a harness that generates images itself, and {} does not: {choices}",
+            asked.display_name
         )))
     }
 

@@ -773,7 +773,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
 });
 
 describe("the image designer is offered the harnesses that generate images, with the model, effort and tier pickers of every other taking role", () => {
-  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true, canGenerateImages: id === "codex" || id === "agy" });
+  const harness = (id: string, displayName: string, installed = true): HarnessView => ({ id, displayName, installed, supportsMcp: true, canGenerateImages: id === "codex" || id === "agy" || id === "muse" });
   const allHarnesses = [
     PI,
     harness("claude", "Claude Code"),
@@ -782,7 +782,7 @@ describe("the image designer is offered the harnesses that generate images, with
     harness("muse", "Muse Code"),
     harness("agy", "Antigravity"),
   ];
-  const NEEDS_IMAGES = "An image designer needs a harness that generates images itself: choose Codex or Antigravity.";
+  const NEEDS_IMAGES = "An image designer needs a harness that generates images itself: choose Codex, Muse Code or Antigravity.";
   const options = (at: HTMLElement, label: string) => [...(field(at, label) as HTMLSelectElement).options].map((one) => [one.value, one.textContent]);
   const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
@@ -822,6 +822,7 @@ describe("the image designer is offered the harnesses that generate images, with
     expect(options(at, "Harness for image designer 1")).toEqual([
       ["", "choose one"],
       ["codex", "Codex"],
+      ["muse", "Muse Code"],
       ["agy", "Antigravity"],
     ]);
     // Unpicked harness waits just like Worker; picking Codex waits on Codex's model read.
@@ -851,22 +852,26 @@ describe("the image designer is offered the harnesses that generate images, with
     expect(start.members.find((m) => m.name === "d1")?.read).toMatch(/^r\.\d+$/);
   });
 
-  it("is hired in Project settings in any tier with full harness, model, effort and read round-trip", async () => {
+  it.each([
+    ["codex", "r.3"],
+    ["muse", "r.5"],
+  ])("is hired on %s in Project settings with its model, effort and read", async (harness, read) => {
     const pi = host([[luna, fable]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire complex image designer").click());
     expect(options(at, "Harness for the new team member")).toEqual([
       ["", "choose one"],
       ["codex", "Codex"],
+      ["muse", "Muse Code"],
       ["agy", "Antigravity"],
     ]);
-    set(field(at, "Harness for the new team member"), "codex");
+    set(field(at, "Harness for the new team member"), harness);
     await act(async () => undefined);
     set(field(at, "Model for the new team member"), "anthropic/fable");
     set(field(at, "Effort for the new team member"), "high");
     await send(at);
     expect(sent(pi.calls, "memberAdd")).toMatchObject([
-      { name: "d1", role: "designer", harness: "codex", model: "anthropic/fable", effort: "high", read: "r.3", tier: "complex" },
+      { name: "d1", role: "designer", harness, model: "anthropic/fable", effort: "high", read, tier: "complex" },
     ]);
   });
 
@@ -925,12 +930,28 @@ describe("the image designer is offered the harnesses that generate images, with
     expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "pi", "claude", "codex", "devin", "muse", "agy"]);
   });
 
-  it("offers Codex and Antigravity where an older host marks no harness", async () => {
-    // As an older host answers: the field is not there at all.
-    const older = allHarnesses.map(({ canGenerateImages: _, ...one }) => one as HarnessView);
-    const at = await page(() => <ProjectSettingsDialog bridge={host([[luna]], { harnesses: older }).bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+  it.each([
+    { source: "an older host", harnesses: allHarnesses.map(({ canGenerateImages: _, ...one }) => one as HarnessView) },
+    // The Rust desktop bridge defaults the missing field to false on every alpha.54 harness.
+    { source: "alpha.54 through the desktop bridge", harnesses: allHarnesses.map((one) => ({ ...one, canGenerateImages: false })) },
+  ])("offers only Codex and Antigravity for $source", async ({ harnesses }) => {
+    const pi = host([[luna]], { harnesses });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire standard image designer").click());
     expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "codex", "agy"]);
+    expect(at.textContent).not.toContain("No harness on this host generates images.");
+  });
+
+  it("explains an empty image designer picker on a host with only Pi", async () => {
+    const pi = host([[luna]], { harnesses: [PI], harnessesHeld: true });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Hire standard image designer").click());
+    const note = "No harness on this host generates images.";
+    expect(at.textContent).not.toContain(note);
+    await pi.answerHarnesses();
+    const label = "Harness for the new team member";
+    expect(options(at, label)).toEqual([["", "choose one"]]);
+    expect(document.getElementById(field(at, label).getAttribute("aria-describedby") ?? "")?.textContent).toBe(note);
   });
 
   it("shows a designer on Claude Code as it is, says why it needs another harness, and moves it to Codex", async () => {
@@ -942,13 +963,14 @@ describe("the image designer is offered the harnesses that generate images, with
     expect(select.value).toBe("claude");
     expect(options(at, "Harness for d1")).toEqual([
       ["codex", "Codex"],
+      ["muse", "Muse Code"],
       ["agy", "Antigravity"],
       ["claude", "Claude Code (cannot generate images here)"],
     ]);
     expect(document.getElementById(select.getAttribute("aria-describedby") ?? "")?.textContent).toBe(NEEDS_IMAGES);
 
     set(select, "codex");
-    expect(options(at, "Harness for d1").map(([id]) => id)).toEqual(["codex", "agy"]);
+    expect(options(at, "Harness for d1").map(([id]) => id)).toEqual(["codex", "muse", "agy"]);
     expect(at.textContent).not.toContain(NEEDS_IMAGES);
     expect(select.hasAttribute("aria-describedby")).toBe(false);
     await send(at);

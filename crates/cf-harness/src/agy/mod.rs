@@ -492,218 +492,284 @@ pub fn deny_browser_hook_command(script_path: &std::path::Path, windows: bool) -
 }
 
 const DENY_BROWSER_HOOK_SH: &str = r#"#!/bin/sh
-# ConsensFlow 4: fail-closed deny hook for Antigravity's built-in browser subagent.
-FAIL_CLOSED='{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}'
-PAYLOAD=$(cat) || { printf '%s\n' "$FAIL_CLOSED"; exit 0; }
-if [ -z "$PAYLOAD" ]; then
-  printf '%s\n' "$FAIL_CLOSED"
-  exit 0
-fi
+# Read stdin directly in the interpreter. Shell variables cannot preserve NUL bytes.
 unset NODE_OPTIONS NODE_PATH
 if command -v node >/dev/null 2>&1; then
-  OUT=$(printf '%s' "$PAYLOAD" | node -e '
+  OUT=$(node -e '
 const fs = require("fs");
-const DENY = JSON.stringify({
-  decision: "deny",
-  reason: "Browser Use is managed by ConsensFlow on this host."
-});
-const FAIL_CLOSED = JSON.stringify({
-  decision: "deny",
-  reason: "Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."
-});
-try {
-  const raw = fs.readFileSync(0, "utf8");
-  const ev = JSON.parse(raw);
-  if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
-    process.stdout.write(FAIL_CLOSED + "\n");
-    process.exit(0);
+const { TextDecoder } = require("util");
+function invalid() { throw new Error("Invalid hook event"); }
+
+// Decode each key before inserting it. JSON.parse on an entire object drops duplicates.
+// Only objects and strings affect routing. Validate every other value and retain it as null.
+function parse(raw) {
+  const lexer = /[ \t\r\n]*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\],:]|$)/y;
+  let token;
+  function next() {
+    const match = lexer.exec(raw);
+    if (!match) invalid();
+    token = match[1];
   }
-  const toolRaw = ev.tool_name ?? ev.toolName ?? ev.tool ?? "";
-  if (toolRaw !== "" && typeof toolRaw !== "string") {
-    process.stdout.write(FAIL_CLOSED + "\n");
-    process.exit(0);
+  function take(expected) {
+    if (token !== expected) return false;
+    next();
+    return true;
   }
-  const tool = toolRaw.trim().toLowerCase();
-  if (tool && tool !== "invoke_subagent") {
-    process.stdout.write("ALLOW\n");
-    process.exit(0);
+  function string() {
+    if (token[0] !== "\"") invalid();
+    const text = JSON.parse(token);
+    next();
+    return text;
   }
-  const inp = ev.tool_input ?? ev.toolInput ?? ev.input ?? ev.args ?? ev;
-  if (!inp || typeof inp !== "object" || Array.isArray(inp)) {
-    process.stdout.write(FAIL_CLOSED + "\n");
-    process.exit(0);
-  }
-  const keys = ["TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type"];
-  let sawKind = false;
-  for (const k of keys) {
-    if (Object.prototype.hasOwnProperty.call(inp, k) && inp[k] != null) {
-      if (typeof inp[k] !== "string") {
-        process.stdout.write(FAIL_CLOSED + "\n");
-        process.exit(0);
-      }
-      sawKind = true;
-      if (inp[k].trim().toLowerCase() === "browser") {
-        process.stdout.write(DENY + "\n");
-        process.exit(0);
-      }
+  function value(depth) {
+    if (depth > 128 && (token === "{" || token === "[")) invalid();
+    if (take("{")) {
+      const obj = Object.create(null);
+      if (take("}")) return obj;
+      do {
+        const key = string();
+        if (key in obj || !take(":")) invalid();
+        obj[key] = value(depth + 1);
+      } while (take(","));
+      if (!take("}")) invalid();
+      return obj;
     }
+    if (take("[")) {
+      if (take("]")) return null;
+      do { value(depth + 1); } while (take(","));
+      if (!take("]")) invalid();
+      return null;
+    }
+    if (token[0] === "\"") return string();
+    if (!token || [",", ":", "}", "]"].includes(token)) invalid();
+    next();
+    return null;
   }
-  if (!sawKind) {
-    process.stdout.write(FAIL_CLOSED + "\n");
-    process.exit(0);
-  }
-  process.stdout.write("ALLOW\n");
-  process.exit(0);
-} catch (_) {
-  process.stdout.write(FAIL_CLOSED + "\n");
-  process.exit(0);
+  next();
+  const ev = value(1);
+  if (token !== "") invalid();
+  return ev;
 }
-' 2>/dev/null)
-  RC=$?
-  if [ "$RC" -eq 0 ]; then
-    case "$OUT" in
-      ALLOW)
-        exit 0
-        ;;
-      '{"decision":"deny"'*)
-        printf '%s\n' "$OUT"
-        exit 0
-        ;;
-    esac
-  fi
-  printf '%s\n' "$FAIL_CLOSED"
-  exit 0
-fi
-if command -v python3 >/dev/null 2>&1; then
-  OUT=$(printf '%s' "$PAYLOAD" | python3 -I -c '
+
+const names = ["name", "tool_name", "toolName", "tool"];
+const inputs = ["args", "tool_input", "toolInput", "input"];
+const kinds = ["TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type"];
+const isObject = x => x !== null && typeof x === "object";
+const present = (obj, keys) => keys.filter(k => k in obj);
+const normalize = x => typeof x === "string" ? x.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").toLowerCase() : "";
+function decision(ev) {
+  if (!isObject(ev)) invalid();
+  const calls = present(ev, ["toolCall", "tool_call"]);
+  if (calls.length > 1 || (calls.length && present(ev, [...names, ...inputs, ...kinds]).length)) invalid();
+  const tc = calls.length ? ev[calls[0]] : ev;
+  if (!isObject(tc)) invalid();
+  const nameKeys = present(tc, names);
+  const inputKeys = present(tc, inputs);
+  if (nameKeys.length > 1 || inputKeys.length > 1) invalid();
+  if ((calls.length || inputKeys.length) && present(tc, kinds).length) invalid();
+  const tool = nameKeys.length ? normalize(tc[nameKeys[0]]) : "";
+  if (!tool && (calls.length || nameKeys.length)) invalid();
+
+  const args = inputKeys.length ? tc[inputKeys[0]] : tc;
+  const targets = isObject(args) ? present(args, kinds).map(k => normalize(args[k])) : [];
+  if (targets.includes("browser")) return "DENY";
+  if (targets.length > 1) invalid();
+  if (tool && tool !== "invoke_subagent") return "ALLOW";
+  if (!targets[0]) invalid();
+  return "ALLOW";
+}
+const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(0));
+console.log(decision(parse(raw)));
+' 2>/dev/null) || OUT=
+elif command -v python3 >/dev/null 2>&1; then
+  OUT=$(python3 -I -c '
 import json, sys
-DENY = json.dumps({"decision": "deny", "reason": "Browser Use is managed by ConsensFlow on this host."}, separators=(",", ":"))
-FAIL_CLOSED = json.dumps({"decision": "deny", "reason": "Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}, separators=(",", ":"))
-try:
-    ev = json.load(sys.stdin)
+
+def invalid(*_):
+    raise ValueError("Invalid hook event")
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        invalid()
+    return obj
+
+def check_depth(value, depth=1):
+    if not isinstance(value, (list, dict)):
+        return
+    if depth > 128:
+        invalid()
+    for item in value.values() if isinstance(value, dict) else value:
+        check_depth(item, depth + 1)
+
+names = ("name", "tool_name", "toolName", "tool")
+inputs = ("args", "tool_input", "toolInput", "input")
+kinds = ("TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type")
+
+def present(obj, keys):
+    return [k for k in keys if k in obj]
+
+def normalize(x):
+    return x.strip(" \t\r\n").lower() if isinstance(x, str) else ""
+
+def decision(ev):
     if not isinstance(ev, dict):
-        print(FAIL_CLOSED)
-        sys.exit(0)
-    tool_raw = ""
-    for k in ("tool_name", "toolName", "tool"):
-        if k in ev and ev[k] is not None:
-            tool_raw = ev[k]
-            break
-    if not isinstance(tool_raw, str):
-        print(FAIL_CLOSED)
-        sys.exit(0)
-    tool = tool_raw.strip().lower()
+        invalid()
+    calls = present(ev, ("toolCall", "tool_call"))
+    if len(calls) > 1 or (calls and present(ev, names + inputs + kinds)):
+        invalid()
+    tc = ev[calls[0]] if calls else ev
+    if not isinstance(tc, dict):
+        invalid()
+    name_keys = present(tc, names)
+    input_keys = present(tc, inputs)
+    if len(name_keys) > 1 or len(input_keys) > 1:
+        invalid()
+    if (calls or input_keys) and present(tc, kinds):
+        invalid()
+    tool = normalize(tc[name_keys[0]]) if name_keys else ""
+    if not tool and (calls or name_keys):
+        invalid()
+
+    args = tc[input_keys[0]] if input_keys else tc
+    targets = [normalize(args[k]) for k in present(args, kinds)] if isinstance(args, dict) else []
+    if "browser" in targets:
+        return "DENY"
+    if len(targets) > 1:
+        invalid()
     if tool and tool != "invoke_subagent":
-        print("ALLOW")
-        sys.exit(0)
-    inp = ev
-    for k in ("tool_input", "toolInput", "input", "args"):
-        if k in ev and ev[k] is not None:
-            inp = ev[k]
-            break
-    if not isinstance(inp, dict):
-        print(FAIL_CLOSED)
-        sys.exit(0)
-    saw_kind = False
-    for k in ("TypeName", "typeName", "type_name", "subagent_type", "subagentType", "agent_type", "agentType", "type"):
-        if k in inp and inp[k] is not None:
-            if not isinstance(inp[k], str):
-                print(FAIL_CLOSED)
-                sys.exit(0)
-            saw_kind = True
-            if inp[k].strip().lower() == "browser":
-                print(DENY)
-                sys.exit(0)
-    if not saw_kind:
-        print(FAIL_CLOSED)
-        sys.exit(0)
-    print("ALLOW")
-    sys.exit(0)
-except Exception:
-    print(FAIL_CLOSED)
-    sys.exit(0)
-' 2>/dev/null)
-  RC=$?
-  if [ "$RC" -eq 0 ]; then
-    case "$OUT" in
-      ALLOW)
-        exit 0
-        ;;
-      '{"decision":"deny"'*)
-        printf '%s\n' "$OUT"
-        exit 0
-        ;;
-    esac
-  fi
-  printf '%s\n' "$FAIL_CLOSED"
-  exit 0
+        return "ALLOW"
+    if not targets or not targets[0]:
+        invalid()
+    return "ALLOW"
+
+raw = sys.stdin.buffer.read().decode("utf-8")
+event = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid,
+                   parse_int=lambda _: None, parse_float=lambda _: None)
+check_depth(event)
+print(decision(event))
+' 2>/dev/null) || OUT=
+else
+  OUT=
 fi
-printf '%s\n' "$FAIL_CLOSED"
+case "$OUT" in
+  ALLOW) ;;
+  DENY) printf '%s\n' '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host."}' ;;
+  *) printf '%s\n' '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}' ;;
+esac
 exit 0
 "#;
 
 const DENY_BROWSER_HOOK_PS1: &str = r#"$ErrorActionPreference = 'Stop'
 $deny = '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host."}'
 $failClosed = '{"decision":"deny","reason":"Browser Use is managed by ConsensFlow on this host (hook verification failed closed)."}'
-try {
-    $raw = [Console]::In.ReadToEnd()
-    if ([string]::IsNullOrWhiteSpace($raw)) {
-        Write-Output $failClosed
-        exit 0
+
+# Windows PowerShell 5.1 and pwsh must accept the same JSON. Match only at the
+# cursor, and validate escape sequences before unescaping a string.
+$lexer = [regex]::new('\G[ \t\r\n]*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\],:]|\z)')
+function Move-JsonToken {
+    $match = $lexer.Match($raw, $script:offset)
+    if (-not $match.Success) { throw 'Invalid JSON token' }
+    $script:token = $match.Groups[1].Value
+    $script:offset += $match.Length
+}
+function Take-JsonToken($expected) {
+    if (-not $token.Equals($expected)) { return $false }
+    Move-JsonToken
+    return $true
+}
+function Read-JsonString {
+    if ($token[0] -ne '"') { throw 'Expected JSON string' }
+    $text = [regex]::Unescape($token.Substring(1, $token.Length - 2))
+    Move-JsonToken
+    return $text
+}
+function Read-JsonValue([int]$depth) {
+    if ($depth -gt 128 -and $token -in @('{', '[')) { throw 'JSON too deep' }
+    if (Take-JsonToken '{') {
+        # Add rejects duplicate decoded keys, including inside arrays.
+        $obj = [hashtable]::new([StringComparer]::Ordinal)
+        if (Take-JsonToken '}') { return $obj }
+        do {
+            $key = Read-JsonString
+            if (-not (Take-JsonToken ':')) { throw 'Expected colon' }
+            $value = Read-JsonValue ($depth + 1)
+            $obj.Add($key, $value)
+        } while (Take-JsonToken ',')
+        if (-not (Take-JsonToken '}')) { throw 'Expected end of object' }
+        return $obj
     }
-    $ev = $raw | ConvertFrom-Json
-    if ($null -eq $ev -or $ev -isnot [PSCustomObject]) {
-        Write-Output $failClosed
-        exit 0
+    # Only objects and strings affect routing. Validate everything else as well.
+    if (Take-JsonToken '[') {
+        if (Take-JsonToken ']') { return $null }
+        do {
+            $null = Read-JsonValue ($depth + 1)
+        } while (Take-JsonToken ',')
+        if (-not (Take-JsonToken ']')) { throw 'Expected end of array' }
+        return $null
     }
+    if ($token[0] -eq '"') { return Read-JsonString }
+    if (-not $token.Length -or $token -in @(',', ':', '}', ']')) { throw 'Expected JSON value' }
+    Move-JsonToken
+    return $null
+}
+
+function Get-Fields($obj, $keys) {
+    foreach ($key in $keys) {
+        if ($obj.ContainsKey($key)) { $key }
+    }
+}
+function Normalize-Field($value) {
+    if ($value -isnot [string]) { return '' }
+    return $value.Trim([char[]]@(32, 9, 13, 10)).ToLowerInvariant()
+}
+function Get-Decision($ev) {
+    $names = @('name', 'tool_name', 'toolName', 'tool')
+    $inputs = @('args', 'tool_input', 'toolInput', 'input')
+    $kinds = @('TypeName', 'typeName', 'type_name', 'subagent_type', 'subagentType', 'agent_type', 'agentType', 'type')
+    if ($ev -isnot [hashtable]) { return $failClosed }
+    $calls = @(Get-Fields $ev @('toolCall', 'tool_call'))
+    $tc = $ev
+    if ($calls.Count) {
+        if ($calls.Count -gt 1 -or (Get-Fields $ev ($names + $inputs + $kinds))) { return $failClosed }
+        $tc = $ev[$calls[0]]
+    }
+    if ($tc -isnot [hashtable]) { return $failClosed }
+    $nameKeys = @(Get-Fields $tc $names)
+    $inputKeys = @(Get-Fields $tc $inputs)
+    if ($nameKeys.Count -gt 1 -or $inputKeys.Count -gt 1) { return $failClosed }
+    if (($calls.Count -or $inputKeys.Count) -and (Get-Fields $tc $kinds)) { return $failClosed }
     $tool = ''
-    foreach ($k in @('tool_name', 'toolName', 'tool')) {
-        if ($ev.PSObject.Properties.Name -contains $k -and $null -ne $ev.$k) {
-            if ($ev.$k -isnot [string]) {
-                Write-Output $failClosed
-                exit 0
-            }
-            $tool = $ev.$k.Trim().ToLowerInvariant()
-            break
-        }
+    if ($nameKeys.Count) { $tool = Normalize-Field $tc[$nameKeys[0]] }
+    if (-not $tool.Length -and ($calls.Count -or $nameKeys.Count)) { return $failClosed }
+    $payload = $tc
+    if ($inputKeys.Count) { $payload = $tc[$inputKeys[0]] }
+    $kindKeys = @()
+    if ($payload -is [hashtable]) { $kindKeys = @(Get-Fields $payload $kinds) }
+    foreach ($key in $kindKeys) {
+        $kind = Normalize-Field $payload[$key]
+        if ($kind.Equals('browser')) { return $deny }
     }
-    if ($tool -and $tool -ne 'invoke_subagent') {
-        exit 0
-    }
-    $inp = $ev
-    foreach ($k in @('tool_input', 'toolInput', 'input', 'args')) {
-        if ($ev.PSObject.Properties.Name -contains $k -and $null -ne $ev.$k) {
-            $inp = $ev.$k
-            break
-        }
-    }
-    if ($null -eq $inp -or $inp -isnot [PSCustomObject]) {
-        Write-Output $failClosed
-        exit 0
-    }
-    $sawKind = $false
-    foreach ($k in @('TypeName', 'typeName', 'type_name', 'subagent_type', 'subagentType', 'agent_type', 'agentType', 'type')) {
-        if ($inp.PSObject.Properties.Name -contains $k -and $null -ne $inp.$k) {
-            if ($inp.$k -isnot [string]) {
-                Write-Output $failClosed
-                exit 0
-            }
-            $sawKind = $true
-            if ($inp.$k.Trim().ToLowerInvariant() -eq 'browser') {
-                Write-Output $deny
-                exit 0
-            }
-        }
-    }
-    if (-not $sawKind) {
-        Write-Output $failClosed
-        exit 0
-    }
-    exit 0
+    if ($kindKeys.Count -gt 1) { return $failClosed }
+    if ($tool.Length -and -not $tool.Equals('invoke_subagent')) { return }
+    if ($kindKeys.Count -ne 1 -or -not $kind.Length) { return $failClosed }
+}
+
+try {
+    $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    # Decode the entire buffer so .NET Framework rejects a truncated final sequence.
+    $ms = [System.IO.MemoryStream]::new()
+    [Console]::OpenStandardInput().CopyTo($ms)
+    $raw = $utf8.GetString($ms.ToArray())
+    $offset = 0
+    Move-JsonToken
+    $ev = Read-JsonValue 1
+    if ($token.Length) { throw 'Unexpected trailing JSON' }
+    Get-Decision $ev
 } catch {
     Write-Output $failClosed
-    exit 0
 }
+exit 0
 "#;
 
 /// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch's runs `cf4 session-role
@@ -1525,59 +1591,192 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().contains(deny_browser_hook_filename(cfg!(windows))));
     }
 
+    fn run_deny_hook(program: &cf_process::Program, payload: impl AsRef<[u8]>) -> String {
+        use std::io::Write as _;
+
+        let mut child = program.spawn_piped_all().unwrap();
+        child.stdin.take().unwrap().write_all(payload.as_ref()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "hook must exit 0 cleanly: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn check_deny_hook(runtime: &str, program: cf_process::Program) {
+        use serde_json::json;
+
+        let check_bytes = |event: &[u8], reason: Option<&str>| {
+            let out = run_deny_hook(&program, event);
+            let event = String::from_utf8_lossy(event);
+            if let Some(reason) = reason {
+                let actual = serde_json::from_str::<serde_json::Value>(&out).ok();
+                assert_eq!(
+                    actual,
+                    Some(json!({"decision":"deny", "reason":reason})),
+                    "{runtime}: {event:?} -> {out:?}"
+                );
+            } else {
+                assert!(out.is_empty(), "{runtime}: {event:?} was denied: {out}");
+            }
+        };
+        let check_raw = |event: &str, reason| check_bytes(event.as_bytes(), reason);
+        let check = |event: serde_json::Value, reason| check_raw(&event.to_string(), reason);
+        let deny = Some(DENY_BROWSER_HOOK_REASON);
+        let fail = Some(DENY_BROWSER_HOOK_FAIL_CLOSED_REASON);
+
+        // Raw stdin preserves duplicate keys, escapes and syntax that serde_json::Value cannot.
+        check_bytes(b"{\"tool\":\"run_command\",\"other\":\"\xff\"}", fail);
+        check_bytes(b"{\"tool\":\"run_command\"}\xe2\x82", fail);
+        check_raw(&format!(r#"{{"tool":"run_command","other":{}}}"#, "9".repeat(4301)), None);
+        for (depth, reason) in [(128, None), (129, fail)] {
+            // Both the root object and the leaf container contribute one level.
+            let open = "[".repeat(depth - 2);
+            let close = "]".repeat(depth - 2);
+            for leaf in ["[]", "{}", "[0]", r#"{"n":0}"#] {
+                check_raw(&format!(r#"{{"tool":"run_command","other":{open}{leaf}{close}}}"#), reason);
+            }
+        }
+        for raw in [
+            r#"{"name":"invoke_subagent","toolCall":{"name":"run_command"}}"#,
+            r#"{"name":"invoke_subagent","tool_call":{"name":"run_command"}}"#,
+            r#"{"toolCall":{"name":"run_command"},"tool_name":"invoke_subagent","tool_input":{"TypeName":"browser"}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"self"}},"args":{"TypeName":"browser"}}"#,
+            r#"{"tool_call":{"name":"run_command"},"toolInput":null}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"self"},"input":{"TypeName":"browser"}}}"#,
+            r#"{"toolCall":{"name":"run_command","tool":"invoke_subagent","args":{"TypeName":"browser"}}}"#,
+            r#"{"name":"invoke_subagent","toolName":"run_command","args":{"TypeName":"browser"}}"#,
+            r#"{"tool":"run_command","input":{},"tool_input":null}"#,
+            r#"{"tool_input":{"TypeName":"self"},"TypeName":"browser"}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","TypeName":"research"}}"#,
+            r#"{"tool":"invoke_subagent","args":{"type":"self","TypeName":"self"}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","agentType":"self"}}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","TypeName":"self"}}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"browser","Type\u004eame":"self"}}}"#,
+            r#"{"tool_name":"invoke_subagent","tool_name":"run_command"}"#,
+            r#"{"toolCall":null,"tool\u0043all":{"name":"run_command"}}"#,
+            r#"{"tool":"run_command","other":[{"a":1,"\u0061":2}]}"#,
+            r#"{"tool":"run_command","other":{"🌊":0,"\ud83c\udf0a":1}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research",}}}"#,
+            r#"{"tool":"run_command","other":[null,]}"#,
+            r#"{'tool':'run_command'}"#,
+            r#"{/* comment */"tool":"run_command"}"#,
+            r#"{"tool":"run_command","other":NaN}"#,
+            r#"{"tool":"run_command","other":Infinity}"#,
+            r#"{"tool":"run_command","other":-Infinity}"#,
+            r#"{"tool":"run_command","other":01}"#,
+            r#"{"tool":"run_command","other":1.}"#,
+            r#"{"tool":"run_command","other":"\x20"}"#,
+            r#"{"tool":"run_command"}{}"#,
+            "{\"tool\":\"run_command\"}\0",
+            r#"[{"tool":"run_command"}]"#,
+            "",
+        ] {
+            check_raw(raw, fail);
+        }
+        for raw in [
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"self","typeName":"browser"}}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"agent_type":"browser"}}}"#,
+            r#"{"tool_input":{"TypeName":null,"subagentType":"browser"}}"#,
+            r#"{"tool":"\tINVOKE_SUBAGENT\r\n","args":{"Type\u004eame":" BROW\u0053ER\t"}}"#,
+        ] {
+            check_raw(raw, deny);
+        }
+        for raw in [
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"\u0085browser"}}}"#,
+            r#"{"toolCall":{"name":"invoke_subagent","args":{"TypeName":"\ufeffbrowser"}}}"#,
+            r#"{"toolCall":{"name":"\u0085invoke_subagent","args":{}}}"#,
+            r#"{"toolCall":{"name":"\ufeffinvoke_subagent","args":{}}}"#,
+            r#"{"tool_call":{"name":"invoke_subagent","args":{"type_name":"research"}}}"#,
+            r#"{"tool":"run_command","other":[null,true,false,-0.5e+02,{},[],{"a":0,"A":1}],"s":"\"\\\/\b\f\n\r\t"}"#,
+            r#"{"tool":"run_command","other":{"__proto__":{},"constructor":0,"a":1,"\\u0061":2}}"#,
+        ] {
+            check_raw(raw, None);
+        }
+
+        for key in ["toolCall", "tool_call"] {
+            let call = |kind: &str| {
+                json!({
+                    "stepIdx": 19,
+                    (key): {"id": "toolu_01", "name": "invoke_subagent", "args": {"TypeName": kind, "Prompt": "browser"}}
+                })
+            };
+            for kind in ["image-generator", "research", "self"] {
+                check(call(kind), None);
+            }
+            check(call(" Browser "), deny);
+            check(json!({(key): {"name":"run_command", "args":{"CommandLine":"npm test"}}}), None);
+
+            // A present envelope must be an object, even for single-element arrays.
+            for bad in [json!(null), json!([]), json!([{"name":"run_command"}]), json!(false), json!(1), json!("bad")] {
+                check(json!({(key): bad}), fail);
+            }
+        }
+        check(json!({"toolCall":{"tool_name":"invoke_subagent", "tool_input":{"TypeName":"research"}}}), None);
+        check(json!({"tool_call":{"toolName":"invoke_subagent", "toolInput":{"TypeName":"browser"}}}), deny);
+        check(json!({"toolCall":{"tool":"invoke_subagent", "input":{"TypeName":"self"}}}), None);
+        check(json!({"toolCall":{"name":"run_command"}, "tool_call":null}), fail);
+        check(json!({"toolCall":{"name":false, "args":{"TypeName":"research"}}}), fail);
+        check(json!({"toolCall":{"name":null, "tool":"run_command"}}), fail);
+        check(json!({"toolCall":{"args":{"TypeName":"research"}}}), fail);
+        check(json!({"toolCall":{"name":"invoke_subagent"}}), fail);
+        check(json!({"toolCall":{"name":"invoke_subagent", "args":null, "input":{"TypeName":"self"}}}), fail);
+        for bad in [
+            json!(null),
+            json!([{"TypeName":"self"}]),
+            json!("research"),
+            json!({}),
+            json!({"TypeName":42}),
+            json!({"TypeName":null}),
+            json!({"TypeName":"  "}),
+        ] {
+            check(json!({"toolCall":{"name":"invoke_subagent", "args":bad}}), fail);
+        }
+        check(json!({"tool_name":"invoke_subagent", "tool_input":{"TypeName":"browser"}}), deny);
+        check(json!({"toolName":"invoke_subagent", "toolInput":{"typeName":"research"}}), None);
+        check(json!({"tool":"invoke_subagent", "input":{"subagent_type":"browser"}}), deny);
+        check(json!({"tool_name":"invoke_subagent", "args":{"TypeName":"image-generator"}}), None);
+        check(json!({"TypeName":"self"}), None);
+        check(json!({"tool_name":"search_web", "tool_input":{"query":"browser"}}), None);
+        check(json!({"tool_name":"invoke_subagent", "tool_input":{"TypeName":""}}), fail);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn deny_browser_hook_script_denies_browser_subagent_and_allows_others() {
-        let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("cf4-deny-browser.sh");
-        // Write with mode 0o600 (non-executable, matching launch_files::write_file!).
-        std::fs::write(&script, deny_browser_hook_script(false)).unwrap();
-        let run = |payload: &str, stripped_path: bool| {
-            use std::io::Write as _;
-            let mut prog = cf_process::Program::new("/bin/sh").arg(&script);
-            if stripped_path {
-                prog = prog.env("PATH", "/usr/bin:/bin");
-            }
-            let mut child = prog.spawn_piped_all().unwrap();
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(payload.as_bytes()).unwrap();
-            }
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8(out.stdout).unwrap()
-        };
-        let browser_payload = serde_json::json!({
-            "hookEventName": "PreToolUse",
-            "tool_name": "invoke_subagent",
-            "tool_input": { "TypeName": "browser", "Prompt": "open https://example.com" }
-        })
-        .to_string();
-        let research_payload = serde_json::json!({
-            "hookEventName": "PreToolUse",
-            "tool_name": "invoke_subagent",
-            "tool_input": { "TypeName": "research", "Prompt": "check browser docs" }
-        })
-        .to_string();
-        let search_payload = serde_json::json!({
-            "hookEventName": "PreToolUse",
-            "tool_name": "search_web",
-            "tool_input": { "query": "browser" }
-        })
-        .to_string();
+    fn deny_browser_hook_checks_antigravity_events_with_node_and_python() {
+        use std::os::unix::fs::symlink;
 
-        for stripped in [false, true] {
-            let denied: serde_json::Value = serde_json::from_str(&run(&browser_payload, stripped)).unwrap();
-            assert_eq!(denied["decision"], "deny");
-            assert_eq!(denied["reason"], DENY_BROWSER_HOOK_REASON);
-            assert!(run(&research_payload, stripped).trim().is_empty(), "research subagent must be allowed");
-            assert!(run(&search_payload, stripped).trim().is_empty(), "search_web must be allowed");
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join(deny_browser_hook_filename(false));
+        std::fs::write(&script, deny_browser_hook_script(false)).unwrap();
+        // Expose only one interpreter at a time, even where /usr/bin has both.
+        for runtime in ["node", "python3"] {
+            let bin = tmp.path().join(runtime);
+            std::fs::create_dir(&bin).unwrap();
+            let found =
+                cf_process::Program::new("/bin/sh").args(["-c", r#"command -v "$1""#, "sh", runtime]).output().unwrap();
+            assert!(found.success(), "missing {runtime} for hook tests");
+            symlink(String::from_utf8(found.stdout).unwrap().trim(), bin.join(runtime)).unwrap();
+            check_deny_hook(runtime, cf_process::Program::new("/bin/sh").arg(&script).env("PATH", bin));
         }
+    }
+
+    #[test]
+    fn deny_browser_hook_checks_antigravity_events_with_powershell() {
+        let shell = if cfg!(windows) { "powershell.exe" } else { "pwsh" };
+        if !cfg!(windows) && cf_process::Program::new(shell).arg("-Version").output().is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join(deny_browser_hook_filename(true));
+        std::fs::write(&script, deny_browser_hook_script(true)).unwrap();
+        let program = cf_process::Program::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script);
+        check_deny_hook(shell, program);
     }
 
     #[cfg(unix)]
     #[test]
     fn deny_browser_hook_script_fails_closed_and_strips_node_options() {
-        use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt as _;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1589,13 +1788,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
             for &(k, v) in extra_env {
                 prog = prog.env(k, v);
             }
-            let mut child = prog.spawn_piped_all().unwrap();
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(payload.as_bytes()).unwrap();
-            }
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "hook must exit 0 cleanly: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8(out.stdout).unwrap()
+            run_deny_hook(&prog, payload)
         };
 
         let browser_payload = serde_json::json!({

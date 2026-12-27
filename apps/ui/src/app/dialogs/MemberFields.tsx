@@ -41,13 +41,17 @@ export function useHarnesses(bridge: Bridge): { harnesses: HarnessView[] | null;
   return { harnesses, problem };
 }
 
-/**
- * The harnesses an Image Designer can run on: those that generate images themselves. An older
- * host marks none, so the two known to are offered there.
- */
+/** The desktop bridge defaults missing alpha.54 capability flags to false. */
 function imageHarnesses(known: HarnessView[]): HarnessView[] {
   const marked = known.filter((one) => one.canGenerateImages);
   return marked.length > 0 ? marked : known.filter((one) => one.id === "codex" || one.id === "agy");
+}
+
+function imageHarnessNote(offered: HarnessView[]): string {
+  if (offered.length === 0) return "No harness on this host generates images.";
+  const names = offered.map((one) => harnessName(one.id, offered));
+  const choices = new Intl.ListFormat("en-GB", { type: "disjunction" }).format(names);
+  return `An image designer needs a harness that generates images itself: choose ${choices}.`;
 }
 
 /** Calls `onReset` whenever the dialog's target host changes (ignoring brief disconnects on the same host). */
@@ -134,7 +138,7 @@ export function MemberFields({
   // A member on a harness not offered is still shown as it is.
   const unoffered = draft.harness !== "" && !offered.some((one) => one.id === draft.harness);
   const cannotDraw = unoffered && known.some((one) => one.id === draft.harness);
-  const needsImages = imageOnly && unoffered && offered.length > 0;
+  const needsImages = imageOnly && harnesses !== null && (unoffered || offered.length === 0);
   const read = draft.harness === "" ? undefined : models.reads[draft.harness];
   const reading = draft.harness !== "" && (!read || read.state === "reading");
   const listing = read?.state === "read" ? read.listing : null;
@@ -274,7 +278,7 @@ export function MemberFields({
       )}
       {needsImages ? (
         <p id={`${idPrefix}-needs-images`} className="dialog-note model-read">
-          An image designer needs a harness that generates images itself: choose {offered.map((one) => harnessName(one.id, known)).join(" or ")}.
+          {imageHarnessNote(offered)}
         </p>
       ) : null}
       {filterable ? (

@@ -39,6 +39,7 @@ const bridge: Bridge = {
             { id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false },
             { id: "agy", displayName: "Antigravity", installed: true, supportsMcp: false, canGenerateImages: true },
             { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true },
+            { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true },
             { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false },
           ],
         },
@@ -168,7 +169,7 @@ describe("the New project form and hiring from a slot", () => {
 
     // Image designer uses the same tier table, model picker, and multi-instance count as any other taking role.
     act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex image designer']")!.click());
-    set(field(page, "Harness for image designer 1"), "codex");
+    set(field(page, "Harness for image designer 1"), "muse");
     const countBtns = page.querySelectorAll<HTMLButtonElement>('[aria-label="Instances for image designer 1"] .slot-count-btn');
     act(() => countBtns[1]!.click());
     expect(page.textContent).not.toMatch(/backup/i);
@@ -176,6 +177,7 @@ describe("the New project form and hiring from a slot", () => {
     press(page, "Start project");
     await act(async () => undefined);
     const started = calls.find((call) => call.call === "projectStart");
+    expect(started?.members.filter((m) => m.role === "designer").map((m) => m.harness)).toEqual(["muse", "muse"]);
     expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier]) : null).toEqual([
       ["chief", "chief", null],
       ...five.map((name) => [name, "counsel", null]),
@@ -329,6 +331,7 @@ describe("the New project form and each harness's models", () => {
       ["pi", false],
       ["agy", false],
       ["codex", false],
+      ["muse", false],
     ]);
     set(field(page, "directory"), "/work/p");
     // No field for the harness's own arguments.
@@ -375,6 +378,7 @@ describe("the New project form and each harness's models", () => {
       ["pi", false],
       ["agy", false],
       ["codex", false],
+      ["muse", false],
       ["pi", true],
     ]);
   });
@@ -438,7 +442,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" })),
+              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse" })),
             },
           };
         }
