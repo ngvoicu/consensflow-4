@@ -1,105 +1,20 @@
 use super::*;
 use crate::desktop::board_bridge::desktop_needs_peer_pid;
-use cf_proto::HostErrorCode as Code;
+use cf_proto::{AudienceCheck, BoardCallEffect, CallAudience, Callers, HostErrorCode as Code, ReceiptScope};
 use member_link::route;
 
-/// Whether a call is a pure SQLite board mutation (no pane spawn/kill I/O) so its
-/// `operation_receipts` row can commit inside the exact same SQLite transaction (`ARCH-08`).
-fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
-    matches!(
-        call,
-        // The terminals of a new thread are started once it is committed.
-        BoardCall::ProjectThreadStart { .. }
-            | BoardCall::ProjectRename { .. }
-            | BoardCall::ProjectDescribe { .. }
-            | BoardCall::ProjectAutoQuotaRecovery { .. }
-            | BoardCall::ProjectRetryQuota
-            | BoardCall::MemberRetry { .. }
-            | BoardCall::MemberRetrySchedule { .. }
-            | BoardCall::MemberRetryCancel { .. }
-            | BoardCall::MemberVerifyAccess { .. }
-            | BoardCall::ProjectArchive
-            | BoardCall::ProjectRestore
-            | BoardCall::SpecsSet { .. }
-            | BoardCall::ProjectSpecsSet { .. }
-            | BoardCall::GlobalRulesSet { .. }
-            | BoardCall::DefaultTeamSet { .. }
-            | BoardCall::DefaultCounselSet { .. }
-            | BoardCall::TeamApplyDefault { .. }
-            | BoardCall::MemberChange { .. }
-            | BoardCall::MemberTier { .. }
-            | BoardCall::MemberConsensusSet { .. }
-            | BoardCall::MemberAdd { .. }
-            | BoardCall::MembersAdd { .. }
-            | BoardCall::Say { .. }
-            | BoardCall::TaskNew { .. }
-            | BoardCall::TaskAssign { .. }
-            | BoardCall::TaskEdit { .. }
-            | BoardCall::TaskRework { .. }
-            | BoardCall::TaskFinish { .. }
-            | BoardCall::TaskDelete { .. }
-            | BoardCall::TasksDeleteFinished
-            | BoardCall::Inbox
-            | BoardCall::Ask { .. }
-            | BoardCall::Answer { .. }
-            | BoardCall::QuestionDismiss { .. }
-            | BoardCall::MessageApprove { .. }
-            | BoardCall::MessageRevise { .. }
-            | BoardCall::MessageDecline { .. }
-            | BoardCall::CounselCopy { .. }
-            | BoardCall::MemorySave { .. }
-            | BoardCall::MemoryWithdraw { .. }
-            | BoardCall::NativeSpecCreate { .. }
-            | BoardCall::NativeSpecUpdate { .. }
-            | BoardCall::NativeSpecSetStatus { .. }
-            | BoardCall::NativeSpecCriterionAccept { .. }
-            | BoardCall::NativeSpecLinkTask { .. }
-            | BoardCall::NativeSpecUnlinkTask { .. }
-            | BoardCall::NativeSpecLinkMemory { .. }
-            | BoardCall::NativeSpecUnlinkMemory { .. }
-            | BoardCall::ConsensusAsk { .. }
-            | BoardCall::ConsensusAmend { .. }
-            | BoardCall::ConsensusNote { .. }
-            | BoardCall::ConsensusClose { .. }
-            | BoardCall::ConsensusReply { .. }
-            | BoardCall::ConsensusClarify { .. }
-            | BoardCall::ConsensusSkip { .. }
-            | BoardCall::ConsensusSummarizeNow { .. }
-            | BoardCall::RoutineSave { .. }
-            | BoardCall::RoutineDraft { .. }
-            | BoardCall::RoutineSetEnabled { .. }
-            | BoardCall::RoutineRemove { .. }
-            | BoardCall::RoutineRunNow { .. }
-    )
-}
-
-fn is_incarnation_scoped_receipt(call: &BoardCall) -> bool {
-    matches!(
-        call,
-        BoardCall::Inbox
-            | BoardCall::MemorySave { .. }
-            // Asked of the thread it is made from: its receipt goes as that one is removed.
-            | BoardCall::ProjectThreadStart { .. }
-            | BoardCall::ProjectRetryQuota
-            | BoardCall::MemberRetry { .. }
-            | BoardCall::MemberRetrySchedule { .. }
-            | BoardCall::MemberRetryCancel { .. }
-            | BoardCall::MemberVerifyAccess { .. }
-            | BoardCall::MemoryWithdraw { .. }
-            | BoardCall::NativeSpecCreate { .. }
-            | BoardCall::NativeSpecUpdate { .. }
-            | BoardCall::NativeSpecSetStatus { .. }
-            | BoardCall::NativeSpecCriterionAccept { .. }
-            | BoardCall::NativeSpecLinkTask { .. }
-            | BoardCall::NativeSpecUnlinkTask { .. }
-            | BoardCall::NativeSpecLinkMemory { .. }
-            | BoardCall::NativeSpecUnlinkMemory { .. }
-            | BoardCall::RoutineSave { .. }
-            | BoardCall::RoutineDraft { .. }
-            | BoardCall::RoutineSetEnabled { .. }
-            | BoardCall::RoutineRemove { .. }
-            | BoardCall::RoutineRunNow { .. }
-    ) || matches!(call, BoardCall::TaskNew { specs: Some(specs), .. } if !specs.is_empty())
+/// Refuses a caller outside the audience of its call ([`BoardCall::policy`]), where that is looked at
+/// `now`.
+fn check_audience(audience: CallAudience, caller: &Caller, now: AudienceCheck) -> Result<(), BoardError> {
+    let CallAudience::Only { callers, checked, refusal } = audience else { return Ok(()) };
+    let allowed = match caller {
+        Caller::Person => callers != Callers::Counsel,
+        Caller::Member(member) => member.role.is_counsel() && callers != Callers::Person,
+    };
+    if allowed || checked != now {
+        return Ok(());
+    }
+    Err(BoardError::NotAllowed(refusal.to_owned()))
 }
 
 /// Resolves and authorizes `BoardCall::History`'s optional `participant` filter BEFORE reading,
@@ -406,10 +321,9 @@ impl BoardRuntime {
     }
 
     /// Computes the `(caller_scope, op_id, digest)` receipt key for `call`.
-    /// For incarnation-scoped calls (`MemorySave`, `MemoryWithdraw`, Native Specs), binds the
-    /// scope and digest to the resolved project incarnation `(project.id, project.created_at_ms)`
-    /// so deleting and recreating a project with the same slug can never replay an earlier
-    /// incarnation's receipt.
+    /// For [`ReceiptScope::ProjectIncarnation`], binds the scope and digest to the resolved project
+    /// incarnation `(project.id, project.created_at_ms)` so deleting and recreating a project with
+    /// the same slug can never replay an earlier incarnation's receipt.
     fn receipt_key_for(
         &self,
         caller: &Caller,
@@ -417,17 +331,17 @@ impl BoardRuntime {
         op_id: Option<&str>,
         call: &BoardCall,
     ) -> Option<(String, String, String)> {
-        if call.is_read_only() || matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. }) {
-            return None;
-        }
         let id = op_id.filter(|id| !id.is_empty())?;
-        if is_incarnation_scoped_receipt(call) {
-            let proj = self.project_for(caller, project).ok()?;
-            let scope = cf_ledger::project_incarnation_receipt_scope(&proj, &caller_scope(caller));
-            let digest = request_digest_with_incarnation(project, Some((proj.id, proj.created_at_ms)), call);
-            return Some((scope, id.to_owned(), digest));
-        }
-        Some((caller_scope(caller), id.to_owned(), request_digest(project, call)))
+        let (scope, digest) = match call.policy().receipt_scope {
+            ReceiptScope::None => return None,
+            ReceiptScope::Global => (caller_scope(caller), request_digest(project, call)),
+            ReceiptScope::ProjectIncarnation => {
+                let proj = self.project_for(caller, project).ok()?;
+                let scope = cf_ledger::project_incarnation_receipt_scope(&proj, &caller_scope(caller));
+                (scope, request_digest_with_incarnation(project, Some((proj.id, proj.created_at_ms)), call))
+            }
+        };
+        Some((scope, id.to_owned(), digest))
     }
 
     /// Host-enforced persisted `--blind` (`B2`) pre-lookup / pre-prefetch / pre-receipt gate.
@@ -878,34 +792,9 @@ impl BoardRuntime {
             self.board.caller_with_run_gen(pass)?
         };
         self.note_call_from(&caller, pass, &call);
+        let policy = call.policy();
         // Refuse owner-only reads before inspecting or recording a member's session.
-        if caller != Caller::Person {
-            match call {
-                BoardCall::Harnesses | BoardCall::Models { .. } => {
-                    return Err(BoardError::NotAllowed("only the user may list harnesses and models".into()));
-                }
-                BoardCall::NativeSpecExport { .. } => {
-                    return Err(BoardError::NotAllowed("only the user may export project specs".into()));
-                }
-                BoardCall::RoutineRuns { .. } | BoardCall::RoutinePreview { .. } => {
-                    return Err(BoardError::NotAllowed("only the user may read a routine's runs and times".into()));
-                }
-                _ => {}
-            }
-        }
-        // A Counsel lists the routines, as the user does, and drafts one for the user: refuse anyone
-        // else as early.
-        if !matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
-            match call {
-                BoardCall::RoutineList if caller != Caller::Person => {
-                    return Err(BoardError::NotAllowed("only the user and Counsels may list routines".into()));
-                }
-                BoardCall::RoutineDraft { .. } => {
-                    return Err(BoardError::NotAllowed("only a Counsel may draft a routine".into()));
-                }
-                _ => {}
-            }
-        }
+        check_audience(policy.audience, &caller, AudienceCheck::BeforeSession)?;
         if let (Caller::Member(member), Some(id)) = (&caller, session) {
             if member.standing()
                 && self.board.ledger().external_session_get(member.id)?.is_some_and(|bound| bound.session_id != id)
@@ -925,6 +814,8 @@ impl BoardRuntime {
         // Persisted `--blind` (`B2`): authorize from the authenticated terminal's persisted task
         // BEFORE receipt lookup/replay, model/conversation prefetch, or any task/message lookup.
         let _ = self.authorize_blind_call(&caller, &call)?;
+        // Refuse the rest before recording a session, and leave failed terminal starts alone.
+        check_audience(policy.audience, &caller, AudienceCheck::AfterBlindGate)?;
         let recovery = matches!(
             &call,
             BoardCall::MemberRetry { .. }
@@ -933,77 +824,10 @@ impl BoardRuntime {
                 | BoardCall::MemberVerifyAccess { .. }
                 | BoardCall::ProjectRetryQuota
         );
-        if caller != Caller::Person {
-            if matches!(call, BoardCall::TaskAssign { .. }) {
-                return Err(BoardError::NotAllowed("only the person may reassign tasks".into()));
-            }
-            if matches!(call, BoardCall::TaskNew { assignee: Some(_), .. }) {
-                return Err(BoardError::NotAllowed(
-                    "only the person may assign a task by name. Use role and tier".into(),
-                ));
-            }
-            if recovery
-                || matches!(
-                    call,
-                    BoardCall::MemberSwitch { .. }
-                        | BoardCall::MemberSwitchNow { .. }
-                        | BoardCall::MemberChange { .. }
-                        | BoardCall::MemberConsensusSet { .. }
-                        | BoardCall::MemberAdd { .. }
-                        | BoardCall::MembersAdd { .. }
-                        | BoardCall::DefaultTeamGet
-                        | BoardCall::DefaultTeamSet { .. }
-                        | BoardCall::DefaultCounselGet
-                        | BoardCall::DefaultCounselSet { .. }
-                        | BoardCall::TeamApplyDefault { .. }
-                        | BoardCall::ProjectStart { .. }
-                        | BoardCall::ProjectThreadStart { .. }
-                        | BoardCall::RoutineSave { .. }
-                        | BoardCall::RoutineSetEnabled { .. }
-                        | BoardCall::RoutineRemove { .. }
-                        | BoardCall::RoutineRunNow { .. }
-                )
-            {
-                let reason = match call {
-                    BoardCall::ProjectStart { .. } => "only the person may start a project",
-                    BoardCall::ProjectThreadStart { .. } => "only the person may start a thread",
-                    BoardCall::DefaultTeamGet
-                    | BoardCall::DefaultTeamSet { .. }
-                    | BoardCall::TeamApplyDefault { .. } => "only the person may use the Default Team",
-                    BoardCall::DefaultCounselGet | BoardCall::DefaultCounselSet { .. } => {
-                        "only the person may use the Default Counsel"
-                    }
-                    BoardCall::MemberConsensusSet { .. } => {
-                        "only the person may change who takes part in the Consensus Group"
-                    }
-                    BoardCall::RoutineSave { .. }
-                    | BoardCall::RoutineSetEnabled { .. }
-                    | BoardCall::RoutineRemove { .. }
-                    | BoardCall::RoutineRunNow { .. } => "only the person may change or run a routine",
-                    _ => "only the person may change or retry a team member",
-                };
-                return Err(BoardError::NotAllowed(reason.into()));
-            }
-        }
-        // A dismissal changes only the person's read receipt. Refuse a member before
-        // recording a session and leave failed terminal starts alone.
+        // A dismissal changes only the person's read receipt.
         let dismissing = matches!(call, BoardCall::QuestionDismiss { .. });
-        if dismissing && caller != Caller::Person {
-            return Err(BoardError::NotAllowed("only the person may dismiss a question".to_owned()));
-        }
-        // A Counsel's draft revised changes only its own text and revision (`T-606`): refuse anyone
-        // else before recording a session, and leave failed terminal starts alone.
+        // A Counsel's draft revised changes only its own text and revision (`T-606`).
         let revising = matches!(call, BoardCall::MessageRevise { .. });
-        if revising && !matches!(&caller, Caller::Member(member) if member.role.is_counsel()) {
-            return Err(BoardError::NotAllowed(
-                "only the Counsel that wrote a draft to the Chief may revise it".to_owned(),
-            ));
-        }
-        // Explicit user-initiated copy to Counsel is strictly the person's alone (`ITCS-01`/`ITCS-02`):
-        // refuse any member before checking terminal slots or recording a session.
-        if matches!(call, BoardCall::CounselCopy { .. }) && caller != Caller::Person {
-            return Err(BoardError::NotAllowed("only the user may send a copy to Counsel".to_owned()));
-        }
         let is_browser_call = matches!(call, BoardCall::BrowserRun { .. } | BoardCall::BrowserDiagnose { .. });
         if is_browser_call {
             if let Caller::Member(member) = &caller {
@@ -1149,7 +973,7 @@ impl BoardRuntime {
         if !looks {
             // Recompute incarnation-bound receipt key under `self.turn` so a project removed &
             // recreated while waiting on `self.turn` never matches a stale incarnation.
-            if is_incarnation_scoped_receipt(&call) {
+            if policy.receipt_scope == ReceiptScope::ProjectIncarnation {
                 receipt_key = self.receipt_key_for(&caller, project, op_id, &call);
             }
             if let Some(reply) = replay(&receipt_key)? {
@@ -1260,7 +1084,7 @@ impl BoardRuntime {
         }
         changes.held = held_ask.then(|| super::held_assignment::HeldAsk::new(receipt_key.clone()));
         changes.exhausted = exhausted_ask.then(|| super::exhausted_assignment::ExhaustedAsk::new(receipt_key.clone()));
-        let pure_ledger = is_pure_ledger_mutation(&call) && !held_ask && !exhausted_ask;
+        let pure_ledger = policy.effect == BoardCallEffect::PureLedger && !held_ask && !exhausted_ask;
         let task_given_step = matches!(
             &call,
             BoardCall::TaskNew { assignee: Some(_), tier: None, .. }

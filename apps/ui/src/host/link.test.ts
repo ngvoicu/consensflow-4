@@ -4,7 +4,7 @@ import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { RoutineSchedule } from "../bindings/RoutineSchedule";
-import { ShellLink, type ShellCalls } from "./link";
+import { isCase, ShellLink, type ShellCalls } from "./link";
 import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
@@ -1290,6 +1290,57 @@ describe("a board change cut off by a dropped connection", () => {
         expect(strict.sent).toHaveLength(1);
         link3.dispose();
       }
+    }
+  });
+
+  it("reads a payload as the host does: null is left out, and so is an empty list but for checks", () => {
+    const task = (given: object) => ({ call: "taskNew", title: "t", brief: "b", ...given }) as unknown as BoardCall;
+    const hire = (given: object) => ({ call: "memberAdd", name: "c", ...given }) as unknown as BoardCall;
+    const start = (given: object) => ({ call: "projectStart", dir: "/p", ...given }) as unknown as BoardCall;
+    const finish = (given: object) => ({ call: "taskFinish", result: "r", ...given }) as unknown as BoardCall;
+
+    for (const absent of [undefined, null]) {
+      expect(isCase(task({ specs: absent }), "specs")).toBe(false);
+      expect(isCase(task({ checks: absent }), "checks")).toBe(false);
+      expect(isCase(task({ blind: absent }), "blind")).toBe(false);
+      expect(isCase(hire({ session_id: absent }), "session_id")).toBe(false);
+      expect(isCase(start({ sessions: absent }), "sessions")).toBe(false);
+      expect(isCase(finish({ memory: absent }), "memory")).toBe(false);
+    }
+    expect(isCase(task({ specs: [] }), "specs")).toBe(false);
+    expect(isCase(start({ sessions: [] }), "sessions")).toBe(false);
+    expect(isCase(task({ blind: false }), "blind")).toBe(false);
+
+    expect(isCase(task({ specs: ["auth"] }), "specs")).toBe(true);
+    expect(isCase(task({ checks: ["T-1"] }), "checks")).toBe(true);
+    expect(isCase(task({ blind: true }), "blind")).toBe(true);
+    expect(isCase(hire({ session_id: "s" }), "session_id")).toBe(true);
+    expect(isCase(start({ sessions: [{ member: "chief", sessionId: "s" }] }), "sessions")).toBe(true);
+    expect(isCase(finish({ memory: { kind: "finding", topic: "gap" } }), "memory")).toBe(true);
+    // An empty list of checks clears them: a change to one host's task.
+    expect(isCase({ call: "taskEdit", task_id: "T-2", checks: [] }, "checks")).toBe(true);
+  });
+
+  it("sends a cleared list of checks again only to the same host", async () => {
+    const drop = new Error("host connection closed");
+    const clears: BoardCall = { call: "taskEdit", task_id: "T-2", checks: [] };
+    for (const [then, sent] of [["mac-a", 2], ["mac-b", 1]] as const) {
+      const fake = machine(["mac-a", then]);
+      const link = new ShellLink(fake.calls, 5);
+      await settle();
+      fake.answer(
+        () => {
+          fake.say({ kind: "gone" });
+          return Promise.reject(drop);
+        },
+        () => Promise.resolve({ kind: "ok" }),
+      );
+      expect(await outcome(link.request(board(clears)))).toEqual(
+        sent === 2 ? { answer: { kind: "ok" }, error: undefined } : { answer: undefined, error: drop },
+      );
+      await settle(30);
+      expect(fake.sent).toHaveLength(sent);
+      link.dispose();
     }
   });
 });

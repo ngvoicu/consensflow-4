@@ -16,6 +16,7 @@ pub use crate::memory::{
     MemoryWithdrawnAck,
 };
 use crate::osc7501::Osc7501Record;
+use crate::policy::BoardCallEffect;
 use crate::routines::{RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView};
 use crate::rules::{GlobalRulesView, RoleRules};
 use crate::specs::{
@@ -2177,239 +2178,15 @@ pub enum BoardCall {
 
 impl BoardCall {
     /// Whether the call changes the board, so that its caller sends an `op_id` with it and the
-    /// host keeps its receipt (`operation_receipts`): a call sent twice is done once. The one
-    /// list: `cf4` asks this, and a test holds `DURABLE_BOARD_MUTATIONS` in the app's
-    /// `apps/ui/src/host/link.ts` to it. A call added to [`BoardCall`] is decided here.
-    pub const fn is_durable_mutation(&self) -> bool {
-        match self {
-            Self::ProjectStart { .. }
-            | Self::ProjectClose
-            | Self::ProjectResume
-            | Self::ProjectRetryQuota
-            | Self::ProjectArchive
-            | Self::ProjectRestore
-            | Self::ProjectThreadStart { .. }
-            | Self::ProjectRename { .. }
-            | Self::ProjectDescribe { .. }
-            | Self::ProjectAutoQuotaRecovery { .. }
-            | Self::ProjectRemove
-            | Self::SpecsSet { .. }
-            | Self::ProjectSpecsSet { .. }
-            | Self::GlobalRulesSet { .. }
-            | Self::DefaultTeamSet { .. }
-            | Self::TeamApplyDefault { .. }
-            | Self::DefaultCounselSet { .. }
-            | Self::MemberAdd { .. }
-            | Self::MembersAdd { .. }
-            | Self::MemberChange { .. }
-            | Self::MemberSwitch { .. }
-            | Self::MemberRetry { .. }
-            | Self::MemberVerifyAccess { .. }
-            | Self::MemberRetrySchedule { .. }
-            | Self::MemberRetryCancel { .. }
-            | Self::MemberTier { .. }
-            | Self::MemberConsensusSet { .. }
-            | Self::MemberRemove { .. }
-            | Self::TaskNew { .. }
-            | Self::TaskAssign { .. }
-            | Self::TaskEdit { .. }
-            | Self::TaskAccept { .. }
-            | Self::TaskRework { .. }
-            | Self::TaskFinish { .. }
-            | Self::TaskCancel { .. }
-            | Self::TaskDelete { .. }
-            | Self::TasksDeleteFinished
-            | Self::Inbox
-            | Self::Say { .. }
-            | Self::Ask { .. }
-            | Self::Answer { .. }
-            | Self::QuestionDismiss { .. }
-            | Self::MessageApprove { .. }
-            | Self::MessageRevise { .. }
-            | Self::MessageDecline { .. }
-            | Self::CounselCopy { .. }
-            | Self::MemorySave { .. }
-            | Self::MemoryWithdraw { .. }
-            | Self::NativeSpecCreate { .. }
-            | Self::NativeSpecUpdate { .. }
-            | Self::NativeSpecSetStatus { .. }
-            | Self::NativeSpecCriterionAccept { .. }
-            | Self::NativeSpecLinkTask { .. }
-            | Self::NativeSpecUnlinkTask { .. }
-            | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. }
-            | Self::ConsensusAsk { .. }
-            | Self::ConsensusAmend { .. }
-            | Self::ConsensusNote { .. }
-            | Self::ConsensusClose { .. }
-            | Self::ConsensusReply { .. }
-            | Self::ConsensusClarify { .. }
-            | Self::ConsensusSkip { .. }
-            | Self::ConsensusSummarizeNow { .. }
-            | Self::RoutineSave { .. }
-            | Self::RoutineDraft { .. }
-            | Self::RoutineSetEnabled { .. }
-            | Self::RoutineRemove { .. }
-            | Self::RoutineRunNow { .. } => true,
-            // Repeating a stop, start or pending switch reports the current terminal state.
-            // Replaying a receipt could report stale state. Browser and desktop calls are
-            // live host actions and also keep no board receipts.
-            Self::MemberSwitchNow { .. }
-            | Self::MemberStop { .. }
-            | Self::MemberStart { .. }
-            | Self::BrowserRun { .. }
-            | Self::BrowserDiagnose { .. }
-            | Self::DesktopRun { .. }
-            | Self::DesktopDone => false,
-            // Only look.
-            Self::ProjectLookup { .. }
-            | Self::ProjectList
-            | Self::Harnesses
-            | Self::Models { .. }
-            | Self::History { .. }
-            | Self::Show { .. }
-            | Self::TaskShow { .. }
-            | Self::ForYou
-            | Self::Started
-            | Self::TeamNews { .. }
-            | Self::MidTurnCheck
-            | Self::LogPage { .. }
-            | Self::RoleBrief
-            | Self::SpecsGet
-            | Self::SpecsTree
-            | Self::SpecsFile { .. }
-            | Self::GlobalRulesGet
-            | Self::DefaultTeamGet
-            | Self::DefaultCounselGet
-            | Self::Screen { .. }
-            | Self::MemorySearch { .. }
-            | Self::DesktopStatus
-            | Self::NativeSpecList { .. }
-            | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. }
-            | Self::ConsensusList
-            | Self::ConsensusSearch { .. }
-            | Self::ConsensusShow { .. }
-            | Self::RoutineList
-            | Self::RoutineRuns { .. }
-            | Self::RoutinePreview { .. } => false,
-        }
+    /// host keeps its receipt (`operation_receipts`): a call sent twice is done once.
+    pub fn is_durable_mutation(&self) -> bool {
+        matches!(self.policy().effect, BoardCallEffect::PureLedger | BoardCallEffect::PaneIo)
     }
 
     /// Whether the call only looks: it changes nothing on the board and announces nothing, so it
-    /// carries no `op_id`, and the host may be asked it again as it is. The one list: the host
-    /// asks this, and `cf4` sends such a call once more on a connection closed under it. A call
-    /// added to [`BoardCall`] is decided here.
-    pub const fn is_read_only(&self) -> bool {
-        match self {
-            Self::Show { .. }
-            | Self::ProjectLookup { .. }
-            | Self::ProjectList
-            | Self::Harnesses
-            | Self::Models { .. }
-            | Self::TaskShow { .. }
-            | Self::ForYou
-            | Self::Started
-            | Self::TeamNews { .. }
-            | Self::MidTurnCheck
-            | Self::LogPage { .. }
-            | Self::History { .. }
-            | Self::RoleBrief
-            | Self::SpecsGet
-            | Self::SpecsTree
-            | Self::SpecsFile { .. }
-            | Self::GlobalRulesGet
-            | Self::DefaultTeamGet
-            | Self::DefaultCounselGet
-            | Self::Screen { .. }
-            | Self::MemorySearch { .. }
-            | Self::DesktopStatus
-            | Self::NativeSpecList { .. }
-            | Self::NativeSpecGet { .. }
-            | Self::NativeSpecExport { .. }
-            | Self::ConsensusList
-            | Self::ConsensusSearch { .. }
-            | Self::ConsensusShow { .. }
-            | Self::RoutineList
-            | Self::RoutineRuns { .. }
-            | Self::RoutinePreview { .. } => true,
-            Self::ProjectStart { .. }
-            | Self::ProjectClose
-            | Self::ProjectResume
-            | Self::ProjectRetryQuota
-            | Self::ProjectArchive
-            | Self::ProjectRestore
-            | Self::ProjectThreadStart { .. }
-            | Self::ProjectRename { .. }
-            | Self::ProjectDescribe { .. }
-            | Self::ProjectAutoQuotaRecovery { .. }
-            | Self::ProjectRemove
-            | Self::SpecsSet { .. }
-            | Self::ProjectSpecsSet { .. }
-            | Self::GlobalRulesSet { .. }
-            | Self::DefaultTeamSet { .. }
-            | Self::TeamApplyDefault { .. }
-            | Self::DefaultCounselSet { .. }
-            | Self::MemberAdd { .. }
-            | Self::MembersAdd { .. }
-            | Self::MemberChange { .. }
-            | Self::MemberSwitch { .. }
-            | Self::MemberSwitchNow { .. }
-            | Self::MemberRetry { .. }
-            | Self::MemberVerifyAccess { .. }
-            | Self::MemberRetrySchedule { .. }
-            | Self::MemberRetryCancel { .. }
-            | Self::MemberTier { .. }
-            | Self::MemberConsensusSet { .. }
-            | Self::MemberRemove { .. }
-            | Self::MemberStop { .. }
-            | Self::MemberStart { .. }
-            | Self::TaskNew { .. }
-            | Self::TaskAssign { .. }
-            | Self::TaskEdit { .. }
-            | Self::TaskAccept { .. }
-            | Self::TaskRework { .. }
-            | Self::TaskFinish { .. }
-            | Self::TaskCancel { .. }
-            | Self::TaskDelete { .. }
-            | Self::TasksDeleteFinished
-            | Self::Inbox
-            | Self::Say { .. }
-            | Self::Ask { .. }
-            | Self::Answer { .. }
-            | Self::QuestionDismiss { .. }
-            | Self::MessageApprove { .. }
-            | Self::MessageRevise { .. }
-            | Self::MessageDecline { .. }
-            | Self::CounselCopy { .. }
-            | Self::MemorySave { .. }
-            | Self::MemoryWithdraw { .. }
-            | Self::BrowserRun { .. }
-            | Self::BrowserDiagnose { .. }
-            | Self::DesktopRun { .. }
-            | Self::DesktopDone
-            | Self::NativeSpecCreate { .. }
-            | Self::NativeSpecUpdate { .. }
-            | Self::NativeSpecSetStatus { .. }
-            | Self::NativeSpecCriterionAccept { .. }
-            | Self::NativeSpecLinkTask { .. }
-            | Self::NativeSpecUnlinkTask { .. }
-            | Self::NativeSpecLinkMemory { .. }
-            | Self::NativeSpecUnlinkMemory { .. }
-            | Self::ConsensusAsk { .. }
-            | Self::ConsensusAmend { .. }
-            | Self::ConsensusNote { .. }
-            | Self::ConsensusClose { .. }
-            | Self::ConsensusReply { .. }
-            | Self::ConsensusClarify { .. }
-            | Self::ConsensusSkip { .. }
-            | Self::ConsensusSummarizeNow { .. }
-            | Self::RoutineSave { .. }
-            | Self::RoutineDraft { .. }
-            | Self::RoutineSetEnabled { .. }
-            | Self::RoutineRemove { .. }
-            | Self::RoutineRunNow { .. } => false,
-        }
+    /// carries no `op_id`, and the host may be asked it again as it is.
+    pub fn is_read_only(&self) -> bool {
+        self.policy().effect == BoardCallEffect::ReadOnly
     }
 }
 
@@ -2802,7 +2579,7 @@ pub fn parse_label(prefix: char, text: &str) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::routines::{RoutineRunState, RoutineWeekday};
 
@@ -2942,7 +2719,7 @@ mod tests {
     }
 
     /// One call of every kind [`BoardCall`] has; a test below fails when a kind is missing.
-    fn one_call_of_each_kind() -> Vec<BoardCall> {
+    pub(crate) fn one_call_of_each_kind() -> Vec<BoardCall> {
         let s = || "x".to_owned();
         vec![
             BoardCall::ProjectLookup { dir: s() },
@@ -3538,16 +3315,13 @@ mod tests {
     }
 
     /// The `"call"` tag a call goes by on the wire.
-    fn wire_tag(call: &BoardCall) -> String {
+    pub(crate) fn wire_tag(call: &BoardCall) -> String {
         let value = serde_json::to_value(call).unwrap();
         value["call"].as_str().unwrap_or_else(|| panic!("{call:?} has no call tag: {value}")).to_owned()
     }
 
-    /// The app's `DURABLE_BOARD_MUTATIONS` (`apps/ui/src/host/link.ts`) names the very calls
-    /// [`BoardCall::is_durable_mutation`] says change the board: the app and `cf4` send an
-    /// `op_id` with the same calls.
     #[test]
-    fn windows_durable_mutations_match_rust() {
+    fn one_call_of_each_kind_leaves_none_out() {
         use std::collections::BTreeSet;
 
         // Every kind of call the type has, as its own TypeScript says them (read from the type,
@@ -3561,43 +3335,6 @@ mod tests {
         let sampled: BTreeSet<String> = calls.iter().map(wire_tag).collect();
         assert_eq!(sampled.len(), calls.len(), "one call of each kind, each once");
         assert_eq!(sampled, declared, "one_call_of_each_kind must hold one call of every kind BoardCall has");
-
-        let durable: BTreeSet<String> = calls.iter().filter(|call| call.is_durable_mutation()).map(wire_tag).collect();
-
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/host/link.ts");
-        let text = std::fs::read_to_string(path).unwrap();
-        let start = "const DURABLE_BOARD_MUTATIONS = new Set([";
-        let set = text
-            .split_once(start)
-            .and_then(|(_, rest)| rest.split_once("]);"))
-            .map(|(set, _)| set)
-            .unwrap_or_else(|| panic!("no DURABLE_BOARD_MUTATIONS in {path}"));
-        let windows: BTreeSet<String> = set.split('"').skip(1).step_by(2).map(str::to_owned).collect();
-        assert_eq!(windows, durable, "DURABLE_BOARD_MUTATIONS in {path} differs from BoardCall::is_durable_mutation");
-    }
-
-    /// Only live terminal, browser and desktop actions change state without a board receipt.
-    #[test]
-    fn a_call_only_looks_or_changes_the_board_never_both() {
-        let calls = one_call_of_each_kind();
-        for call in &calls {
-            assert!(!(call.is_read_only() && call.is_durable_mutation()), "{call:?} is both");
-        }
-        let neither: Vec<String> =
-            calls.iter().filter(|call| !call.is_read_only() && !call.is_durable_mutation()).map(wire_tag).collect();
-        assert_eq!(
-            neither,
-            [
-                "memberSwitchNow",
-                "memberStop",
-                "memberStart",
-                "browserRun",
-                "browserDiagnose",
-                "desktopRun",
-                "desktopDone",
-            ]
-        );
-        assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 31);
     }
 
     #[test]

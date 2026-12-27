@@ -2,6 +2,15 @@
 // it is there, and when everything shown must be asked for again.
 
 import type { BoardCall } from "../bindings/BoardCall";
+import {
+  BOARD_CALL_NEEDS,
+  DURABLE_BOARD_MUTATIONS,
+  NON_REPLAYABLE_BOARD_CALLS,
+  PAYLOAD_CASES,
+  SAME_HOST_BOARD_CALLS,
+  type PayloadCase,
+} from "../bindings/BoardCallPolicy";
+import type { BoardCapability } from "../bindings/BoardCapability";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
@@ -66,83 +75,29 @@ export interface ShellCalls {
 const BACKOFF_STEPS_MS = [500, 1000, 2000, 5000, 15_000] as const;
 const MAX_BACKOFF_MS = 15_000;
 
-const DURABLE_BOARD_MUTATIONS = new Set([
-  "projectStart",
-  "projectThreadStart",
-  "projectClose",
-  "projectResume",
-  "projectRetryQuota",
-  "projectArchive",
-  "projectRestore",
-  "projectRename",
-  "projectDescribe",
-  "projectAutoQuotaRecovery",
-  "projectRemove",
-  "specsSet",
-  "projectSpecsSet",
-  "globalRulesSet",
-  "defaultTeamSet",
-  "teamApplyDefault",
-  "defaultCounselSet",
-  "memberAdd",
-  "membersAdd",
-  "memberSwitch",
-  "memberRetry",
-  "memberVerifyAccess",
-  "memberRetrySchedule",
-  "memberRetryCancel",
-  "memberRemove",
-  "memberChange",
-  "memberTier",
-  "memberConsensusSet",
-  "taskNew",
-  "taskAssign",
-  "taskEdit",
-  "taskAccept",
-  "taskRework",
-  "taskFinish",
-  "taskCancel",
-  "taskDelete",
-  "tasksDeleteFinished",
-  "say",
-  "ask",
-  "answer",
-  "questionDismiss",
-  "inbox",
-  "messageApprove",
-  "messageRevise",
-  "messageDecline",
-  "counselCopy",
-  "memorySave",
-  "memoryWithdraw",
-  "nativeSpecCreate",
-  "nativeSpecUpdate",
-  "nativeSpecSetStatus",
-  "nativeSpecCriterionAccept",
-  "nativeSpecLinkTask",
-  "nativeSpecUnlinkTask",
-  "nativeSpecLinkMemory",
-  "nativeSpecUnlinkMemory",
-  "consensusAsk",
-  "consensusAmend",
-  "consensusNote",
-  "consensusClose",
-  "consensusReply",
-  "consensusClarify",
-  "consensusSkip",
-  "consensusSummarizeNow",
-  "routineSave",
-  "routineDraft",
-  "routineSetEnabled",
-  "routineRemove",
-  "routineRunNow",
-]);
+/** Whether a routine has no schedule and runs only by hand (`RoutineSchedule::is_on_demand` in cf-proto). */
+export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean {
+  return days.length === 0 && times.length === 0 && timezone.trim() === "";
+}
 
 /**
- * Non-idempotent live browser and desktop side-effect calls: never auto-keyed, and never routed
- * through `requestKeyed` / reconnect replay even when a caller manually passes `op_id`.
+ * Whether `call` is of this case of its payload (`BoardCall::matches_case` in cf-proto). A field that
+ * is null is as one left out, and so is an empty list but where it says something: an empty `checks`
+ * clears a task's checks.
  */
-const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose", "desktopRun", "desktopDone"]);
+export function isCase(call: BoardCall, payload: PayloadCase): boolean {
+  const given = (call as Partial<Record<PayloadCase, unknown>>)[payload];
+  switch (PAYLOAD_CASES[payload]) {
+    case "IsTrue":
+      return given === true;
+    case "IsGiven":
+      return given !== undefined && given !== null;
+    case "HasItems":
+      return Array.isArray(given) && given.length > 0;
+    case "IsOnDemand":
+      return "routine" in call && isOnDemand(call.routine.schedule);
+  }
+}
 
 /**
  * Durable calls whose reconnect replay requires a strictly matching non-empty `hostId` on both
@@ -150,44 +105,14 @@ const NON_REPLAYABLE_BOARD_CALLS = new Set(["browserRun", "browserDiagnose", "de
  * and `A -> B` even when capabilities match.
  */
 function requiresStrictHostId(call: BoardCall): boolean {
-  switch (call.call) {
-    case "projectThreadStart":
-    case "memorySave":
-    case "memoryWithdraw":
-    case "nativeSpecCreate":
-    case "nativeSpecUpdate":
-    case "nativeSpecSetStatus":
-    case "nativeSpecCriterionAccept":
-    case "nativeSpecLinkTask":
-    case "nativeSpecUnlinkTask":
-    case "nativeSpecLinkMemory":
-    case "nativeSpecUnlinkMemory":
-    case "routineSave":
-    case "routineDraft":
-    case "routineSetEnabled":
-    case "routineRemove":
-    case "routineRunNow":
-      return true;
-    case "projectStart":
-      return !!call.sessions?.length;
-    case "memberAdd":
-      return call.session_id !== undefined;
-    case "taskNew":
-      return call.checks !== undefined || call.blind === true || !!call.specs?.length;
-    case "taskEdit":
-      return call.checks !== undefined;
-    case "taskFinish":
-      return call.memory !== undefined;
-    default:
-      return false;
-  }
+  const cases = SAME_HOST_BOARD_CALLS[call.call] ?? [];
+  return cases === "always" || cases.some((payload) => isCase(call, payload));
 }
 
 /**
- * What a request needs its host to advertise beyond its protocol (`needsOf` keeps only additive
- * Protocol 31 board capabilities, as every Protocol 31 host guarantees all pre-31 capabilities):
- * what the person is told when the host does not (`refused`, nothing sent), and when the same host
- * reconnected without it after the change may have reached it (`refusedAgain`).
+ * What a request needs its host to advertise beyond its protocol, and what the person is told: when
+ * the host does not (`refused`, nothing sent), and when the same host reconnected without it after
+ * the change may have reached it (`refusedAgain`).
  */
 interface Need {
   capability: string;
@@ -232,11 +157,6 @@ const ROUTINE_ON_DEMAND: Need = {
   refusedAgain:
     "The reconnected host does not support on-demand routines. It was not sent again; we could not confirm whether the routine was saved.",
 };
-
-/** Whether a routine has no schedule and runs only by hand (`RoutineSchedule::is_on_demand` in cf-proto). */
-export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean {
-  return days.length === 0 && times.length === 0 && timezone.trim() === "";
-}
 
 const BROWSER_USE_NEED: Need = {
   capability: "browser-use",
@@ -288,31 +208,25 @@ function hostNeedsOf(request: HostRequest): Need[] {
   }
 }
 
+/** What a board call needs its host to advertise (`BoardCall::policy` in cf-proto). */
 function needsOf(call: BoardCall): Need[] {
-  switch (call.call) {
-    case "projectThreadStart":
-      return [projectThreadsNeed("thread was started")];
-    case "projectRename":
-      // Any host gives a thread a name of its own.
-      return call.workspace === true ? [projectThreadsNeed("project was renamed")] : [];
-    case "consensusSearch":
-      return [CONSENSUS_SEARCH];
-    case "routineList":
-    case "routineRuns":
-    case "routinePreview":
-      return [ROUTINES_READ];
-    case "routineSetEnabled":
-    case "routineRemove":
-    case "routineRunNow":
-      return [ROUTINES_WRITE];
-    case "routineSave":
-    case "routineDraft": {
-      const needs = [call.call === "routineSave" ? ROUTINES_WRITE : ROUTINE_DRAFTS];
-      if (isOnDemand(call.routine.schedule)) needs.push(ROUTINE_ON_DEMAND);
-      return needs;
-    }
-    default:
-      return [];
+  return (BOARD_CALL_NEEDS[call.call] ?? [])
+    .filter(({ when }) => when === undefined || isCase(call, when))
+    .map(({ capability }) => needFor(capability, call));
+}
+
+function needFor(capability: BoardCapability, call: BoardCall): Need {
+  switch (capability) {
+    case "project-threads":
+      return projectThreadsNeed(call.call === "projectRename" ? "project was renamed" : "thread was started");
+    case "consensus-search":
+      return CONSENSUS_SEARCH;
+    case "routines":
+      return DURABLE_BOARD_MUTATIONS.has(call.call) ? ROUTINES_WRITE : ROUTINES_READ;
+    case "routine-draft":
+      return ROUTINE_DRAFTS;
+    case "routine-on-demand":
+      return ROUTINE_ON_DEMAND;
   }
 }
 

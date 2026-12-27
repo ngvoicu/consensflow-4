@@ -13,7 +13,7 @@ use std::rc::Rc;
 use cf_base::env::Env;
 use cf_engine::text::BriefRole;
 use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
-use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
+use cf_proto::{BoardCall, BoardCapability, BoardReply, HostEvent, HostIdRetry, HostRequest, HostResponse};
 
 mod args;
 mod browser_cmd;
@@ -298,78 +298,59 @@ struct Need {
     refused_again: &'static str,
 }
 
-/// What capabilities a call needs a host to advertise beyond its protocol: only what was added
-/// under Protocol 31, as every host of it has all that came before.
-///
-/// A call can require several: a routine drafted on demand needs `routine-draft` and
-/// `routine-on-demand`. Each is verified before sending (for both read-only and durable calls)
-/// and again after reconnect before replay. `by_member`: a team member calls, not the person.
+/// What capabilities a call needs a host to advertise beyond its protocol ([`BoardCall::policy`]).
+/// Each is verified before sending (for both read-only and durable calls) and again after reconnect
+/// before replay. `by_member`: a team member calls, not the person.
 fn needs_of(call: &BoardCall, by_member: bool) -> Vec<Need> {
-    let mut needs = Vec::new();
-    match call {
-        // Any host gives a thread a name of its own.
-        BoardCall::ProjectThreadStart { .. } | BoardCall::ProjectRename { workspace: true, .. } => needs.push(Need {
-            capability: cf_proto::PROJECT_THREADS_CAPABILITY,
-            refused: "this host does not support project threads (it is of a ConsensFlow from before them): nothing \
-                      was sent. Update ConsensFlow and restart its host, then try again",
-            refused_again: "it was reached again, but no longer supports project threads: nothing was sent again, \
-                            and whether the first try was done is not known (see cf4 project list). Update \
-                            ConsensFlow and restart its host before trying again",
-        }),
-        BoardCall::ConsensusSearch { .. } => needs.push(Need {
-            capability: cf_proto::CONSENSUS_SEARCH_CAPABILITY,
-            refused: "this host does not search Consensus rounds (it is of a ConsensFlow from before that search): \
-                      nothing was sent. List every round instead, or update ConsensFlow and restart its host",
-            refused_again: "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
-                            Update ConsensFlow and restart its host before trying again",
-        }),
-        // A host from before drafts lists the routines for the person alone.
-        BoardCall::RoutineList if by_member => needs.push(Need {
-            capability: cf_proto::ROUTINE_DRAFT_CAPABILITY,
-            refused: "this host does not list routines for a Counsel (it is of a ConsensFlow from before that): \
-                      nothing was sent. Update ConsensFlow and restart its host, then try again",
-            refused_again: "it was reached again, but no longer lists routines for a Counsel: nothing was sent again. \
-                            Update ConsensFlow and restart its host before trying again",
-        }),
-        BoardCall::RoutineDraft { .. } => needs.push(Need {
-            capability: cf_proto::ROUTINE_DRAFT_CAPABILITY,
-            refused: "this host does not take routine drafts (it is of a ConsensFlow from before them): nothing was \
-                      sent. Update ConsensFlow and restart its host, then try again",
-            refused_again: "it was reached again, but no longer takes routine drafts: nothing was sent again, and \
-                            whether the first try was done is not known. Update ConsensFlow and restart its host \
-                            before trying again",
-        }),
-        BoardCall::RoutineList
-        | BoardCall::RoutineRuns { .. }
-        | BoardCall::RoutinePreview { .. }
-        | BoardCall::RoutineSave { .. }
-        | BoardCall::RoutineSetEnabled { .. }
-        | BoardCall::RoutineRemove { .. }
-        | BoardCall::RoutineRunNow { .. } => needs.push(Need {
-            capability: cf_proto::ROUTINES_CAPABILITY,
-            refused: "this host does not support routines (it is of a ConsensFlow from before them): nothing was \
-                      sent. Update ConsensFlow and restart its host, then try again",
-            refused_again: "it was reached again, but no longer supports routines: nothing was sent again, and \
-                            whether the first try was done is not known. Update ConsensFlow and restart its host \
-                            before trying again",
-        }),
-        _ => {}
-    }
-    // An older host refuses it as a routine with no day to run on.
-    if let BoardCall::RoutineDraft { routine } | BoardCall::RoutineSave { routine, .. } = call {
-        if routine.schedule.is_on_demand() {
-            needs.push(Need {
-                capability: cf_proto::ROUTINE_ON_DEMAND_CAPABILITY,
-                refused: "this host does not take routines on demand (it is of a ConsensFlow from before them): \
-                          nothing was sent. Give it days, times and a timezone, or update ConsensFlow and restart \
-                          its host, then try again",
-                refused_again: "it was reached again, but no longer takes routines on demand: nothing was sent again, \
-                                and whether the first try was done is not known. Update ConsensFlow and restart its \
-                                host before trying again",
-            });
-        }
-    }
-    needs
+    call.policy().capabilities.of(by_member).iter().map(|capability| need_for(call, *capability)).collect()
+}
+
+/// What is said where the host on the line has not the `capability` that `call` needs.
+fn need_for(call: &BoardCall, capability: BoardCapability) -> Need {
+    let (refused, refused_again) = match capability {
+        BoardCapability::ProjectThreads => (
+            "this host does not support project threads (it is of a ConsensFlow from before them): nothing \
+             was sent. Update ConsensFlow and restart its host, then try again",
+            "it was reached again, but no longer supports project threads: nothing was sent again, \
+             and whether the first try was done is not known (see cf4 project list). Update \
+             ConsensFlow and restart its host before trying again",
+        ),
+        BoardCapability::ConsensusSearch => (
+            "this host does not search Consensus rounds (it is of a ConsensFlow from before that search): \
+             nothing was sent. List every round instead, or update ConsensFlow and restart its host",
+            "it was reached again, but no longer searches Consensus rounds: nothing was sent again. \
+             Update ConsensFlow and restart its host before trying again",
+        ),
+        BoardCapability::RoutineDraft if call.is_read_only() => (
+            "this host does not list routines for a Counsel (it is of a ConsensFlow from before that): \
+             nothing was sent. Update ConsensFlow and restart its host, then try again",
+            "it was reached again, but no longer lists routines for a Counsel: nothing was sent again. \
+             Update ConsensFlow and restart its host before trying again",
+        ),
+        BoardCapability::RoutineDraft => (
+            "this host does not take routine drafts (it is of a ConsensFlow from before them): nothing was \
+             sent. Update ConsensFlow and restart its host, then try again",
+            "it was reached again, but no longer takes routine drafts: nothing was sent again, and \
+             whether the first try was done is not known. Update ConsensFlow and restart its host \
+             before trying again",
+        ),
+        BoardCapability::Routines => (
+            "this host does not support routines (it is of a ConsensFlow from before them): nothing was \
+             sent. Update ConsensFlow and restart its host, then try again",
+            "it was reached again, but no longer supports routines: nothing was sent again, and \
+             whether the first try was done is not known. Update ConsensFlow and restart its host \
+             before trying again",
+        ),
+        BoardCapability::RoutineOnDemand => (
+            "this host does not take routines on demand (it is of a ConsensFlow from before them): \
+             nothing was sent. Give it days, times and a timezone, or update ConsensFlow and restart \
+             its host, then try again",
+            "it was reached again, but no longer takes routines on demand: nothing was sent again, \
+             and whether the first try was done is not known. Update ConsensFlow and restart its \
+             host before trying again",
+        ),
+    };
+    Need { capability: capability.word(), refused, refused_again }
 }
 
 /// Refuse owner-only operations before sending them to the host on either channel.
@@ -398,80 +379,56 @@ fn host_id(client: &HostClient) -> Option<&str> {
     client.hello_info().map(|info| info.host_id.as_str()).filter(|id| !id.trim().is_empty())
 }
 
+/// The label (`m-<n>`) of the draft that `call` approves, declines or revises.
+fn draft_label(call: &BoardCall) -> Option<String> {
+    let (BoardCall::MessageApprove { message_id, .. }
+    | BoardCall::MessageDecline { message_id, .. }
+    | BoardCall::MessageRevise { message_id, .. }) = call
+    else {
+        return None;
+    };
+    cf_proto::board::parse_label('m', message_id).map(cf_proto::board::message_label)
+}
+
 /// Draft ids, W2B memory/task-check/blind calls, and operation receipts belong to one host.
 /// Its socket or saved machine can reach another host after a disconnect, while its own boot id
 /// can change on restart. Require matching non-empty `host_id` on both connections before
-/// retrying (`RM-04` / `T-1500`).
+/// retrying (`RM-04` / `T-1500`), where [`BoardCall::policy`] says so.
 fn check_host_identity_retry(
     request: &HostRequest,
     original: &HostClient,
     fresh: &HostClient,
 ) -> Result<(), CallError> {
     let HostRequest::Board { call, .. } = request else { return Ok(()) };
-    enum Kind<'a> {
-        Draft(&'a str),
-        MemoryRead,
-        W2bWrite,
-        NativeSpecRead,
-        NativeSpecWrite,
-    }
-    let kind = match call {
-        BoardCall::MessageApprove { message_id, .. }
-        | BoardCall::MessageDecline { message_id, .. }
-        | BoardCall::MessageRevise { message_id, .. } => Kind::Draft(message_id),
-        BoardCall::MemorySearch { .. } => Kind::MemoryRead,
-        BoardCall::MemorySave { .. }
-        | BoardCall::MemoryWithdraw { .. }
-        | BoardCall::TaskFinish { memory: Some(_), .. }
-        | BoardCall::TaskNew { checks: Some(_), .. }
-        | BoardCall::TaskNew { specs: Some(_), .. }
-        | BoardCall::TaskNew { blind: true, .. }
-        | BoardCall::TaskEdit { checks: Some(_), .. }
-        | BoardCall::ProjectThreadStart { .. }
-        | BoardCall::RoutineDraft { .. } => Kind::W2bWrite,
-        BoardCall::NativeSpecList { .. } | BoardCall::NativeSpecGet { .. } | BoardCall::NativeSpecExport { .. } => {
-            Kind::NativeSpecRead
-        }
-        BoardCall::NativeSpecCreate { .. }
-        | BoardCall::NativeSpecUpdate { .. }
-        | BoardCall::NativeSpecSetStatus { .. }
-        | BoardCall::NativeSpecCriterionAccept { .. }
-        | BoardCall::NativeSpecLinkTask { .. }
-        | BoardCall::NativeSpecUnlinkTask { .. }
-        | BoardCall::NativeSpecLinkMemory { .. }
-        | BoardCall::NativeSpecUnlinkMemory { .. } => Kind::NativeSpecWrite,
-        _ => return Ok(()),
-    };
     let why = match (host_id(original), host_id(fresh)) {
         (Some(first), Some(next)) if first == next => return Ok(()),
         (Some(_), Some(_)) => "the new connection reached a different host",
         _ => "the host identity could not be verified",
     };
-    let message = match kind {
-        Kind::Draft(message_id) => {
-            let label = cf_proto::board::parse_label('m', message_id)
-                .map(cf_proto::board::message_label)
-                .unwrap_or_else(|| "<m-n>".to_owned());
+    let message = match call.policy().host_id_retry {
+        HostIdRetry::AnyHost | HostIdRetry::SameHostFromWindow => return Ok(()),
+        HostIdRetry::Draft => {
+            let label = draft_label(call).unwrap_or_else(|| "<m-n>".to_owned());
             format!(
                 "the connection closed before a reply and {why}. The request was not repeated. \
                  Its outcome is not known. Before trying again, run cf4 history --message {label} \
                  on the original host in the same project."
             )
         }
-        Kind::MemoryRead => format!(
+        HostIdRetry::MemoryRead => format!(
             "the connection closed before a reply and {why}. The memory search was not repeated. \
              Verify you are connected to the original host and try again."
         ),
-        Kind::W2bWrite => format!(
+        HostIdRetry::W2bWrite => format!(
             "the connection closed before a reply and {why}. The request was not repeated. \
              Its outcome is not known. Verify you are connected to the original host and inspect \
              the original board before trying again."
         ),
-        Kind::NativeSpecRead => format!(
+        HostIdRetry::NativeSpecRead => format!(
             "the connection closed before a reply and {why}. The spec request was not repeated. \
              Verify you are connected to the original host and try again."
         ),
-        Kind::NativeSpecWrite => format!(
+        HostIdRetry::NativeSpecWrite => format!(
             "the connection closed before a reply and {why}. The spec update was not repeated. \
              Its outcome is not known. Verify you are connected to the original host and inspect \
              project specs before trying again."

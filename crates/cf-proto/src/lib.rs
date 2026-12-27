@@ -8,6 +8,7 @@ pub mod lease;
 pub mod memory;
 pub mod models;
 pub mod osc7501;
+pub mod policy;
 pub mod quota;
 pub mod routines;
 pub mod rules;
@@ -63,6 +64,10 @@ pub use memory::{
 };
 pub use models::{Freshness, ModelChoice, ModelListing};
 pub use osc7501::{BlockedKind, Osc7501Record, ProgramState};
+pub use policy::{
+    AudienceCheck, BoardCallEffect, BoardCallPolicy, BoardCapability, CallAudience, CallCapabilities, Callers,
+    CaseReading, HostIdRetry, PayloadCase, ReceiptScope,
+};
 pub use quota::{
     validate_quota_threshold, QuotaCapabilityView, QuotaFreshness, QuotaReadingStatus, QuotaSourceView,
     QuotaStatusView, QuotaSupportKind, QuotaThresholdRule, QuotaWindowView,
