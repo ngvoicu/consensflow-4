@@ -3282,7 +3282,7 @@ impl BoardRuntime {
         telling.reminder_unresolved(reminder_standing);
         if boot_launched {
             telling.role_boot_launched(self.uptime_ms().as_u64());
-        } else if !spec.briefed && (took_up.is_none() || imported.is_some()) {
+        } else if standing_terminal && !spec.briefed && (took_up.is_none() || imported.is_some()) {
             telling.ask_for_role_boot();
         }
         let launched_at_ms = self.wall_now();

@@ -25,11 +25,7 @@ pub struct LedgerHealth {
 
 /// Inspects an existing ledger file strictly read-only (never creates or migrates the database).
 pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
-    let conn = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.pragma_update(None, "busy_timeout", 2000);
+    let conn = open_readonly(path)?;
     let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let integrity_detail: String =
         conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).unwrap_or_else(|e| e.to_string());
@@ -50,6 +46,18 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
         pending_handoffs,
     })
 }
+
+fn open_readonly(path: &Path) -> Result<Connection, LedgerError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.pragma_update(None, "busy_timeout", 2000);
+    Ok(conn)
+}
+
+/// The oldest layout a store is brought up from.
+const OLDEST_UPGRADED_LAYOUT: i64 = 46;
 
 /// What brings a store up to each layout from the one before it, the oldest first.
 const UPGRADES: [(i64, &str); 8] = [
@@ -460,9 +468,10 @@ fn create_pre_upgrade_backup(conn: &Connection, db_path: &Path) -> Result<PathBu
 /// How many of the copies upgrades made are kept beside the store.
 const PRE_UPGRADE_BACKUPS_KEPT: usize = 2;
 
-/// Once an upgrade that made the copy `made` is committed, deletes the copies older than the
-/// [`PRE_UPGRADE_BACKUPS_KEPT`] newest sound ones; while there are fewer sound ones, none. The
-/// upgrade stands whatever comes of this: what cannot be done is logged.
+/// Once an upgrade that made the copy `made` is committed, deletes the sound copies older than the
+/// [`PRE_UPGRADE_BACKUPS_KEPT`] newest ones. A file that is not a sound copy of a board
+/// ([`is_sound_backup`]), whatever its name, neither counts as one nor is deleted. The upgrade
+/// stands whatever comes of this: what cannot be done is logged.
 fn prune_pre_upgrade_backups(db_path: &Path, made: &Path) {
     // An older copy goes only once the new one is on the disk.
     if let Err(err) = std::fs::OpenOptions::new().write(true).open(made).and_then(|file| file.sync_all()) {
@@ -478,8 +487,11 @@ fn prune_pre_upgrade_backups(db_path: &Path, made: &Path) {
     };
     let mut sound = usize::from(is_sound_backup(made, SCHEMA_VERSION));
     for (_, layout, backup) in older {
+        if !is_sound_backup(&backup, layout) {
+            continue;
+        }
         if sound < PRE_UPGRADE_BACKUPS_KEPT {
-            sound += usize::from(is_sound_backup(&backup, layout));
+            sound += 1;
         } else if let Err(err) = std::fs::remove_file(&backup) {
             tracing::warn!(backup = %backup.display(), error = %err, "an old pre-upgrade backup could not be deleted");
         }
@@ -518,9 +530,29 @@ fn plain_number(digits: &str) -> Option<i64> {
     plain.then(|| digits.parse().ok()).flatten()
 }
 
-/// Whether `backup`, made before an upgrade to `layout`, reads back whole as a store of an earlier one.
+/// Whether `backup`, made before an upgrade to `layout`, is a whole board of an earlier layout, fit to
+/// be upgraded again: it is held to what a store is before its own upgrade.
 fn is_sound_backup(backup: &Path, layout: i64) -> bool {
-    inspect_readonly(backup).is_ok_and(|health| health.integrity_ok && (1..layout).contains(&health.schema_version))
+    let fit_to_upgrade = || -> Result<bool, LedgerError> {
+        let conn = open_readonly(backup)?;
+        let found = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if !(OLDEST_UPGRADED_LAYOUT..layout).contains(&found) || !matches_layout(&conn, found)? {
+            return Ok(false);
+        }
+        let quick_check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        host_open(&conn)?;
+        Ok(quick_check.eq_ignore_ascii_case("ok") && !breaks_a_foreign_key(&conn)?)
+    };
+    fit_to_upgrade().unwrap_or(false)
+}
+
+/// The host generation the board at `conn` was last opened as: an error where its one row is gone.
+fn host_open(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
+}
+
+fn breaks_a_foreign_key(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare("PRAGMA foreign_key_check")?.exists([])
 }
 
 /// Brings a layout 46–53 store up to [`SCHEMA_VERSION`] in one transaction, after
@@ -530,17 +562,15 @@ fn is_sound_backup(backup: &Path, layout: i64) -> bool {
 /// across this call so any preflight, backup, or transaction error leaves the original DB and
 /// WAL untouched.
 fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>) -> Result<(), LedgerError> {
-    let host_open: i64 = conn
-        .query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
-        .map_err(|_| {
-            LedgerError::Unknown(format!("cannot upgrade layout {from} board: missing host_generation singleton row"))
-        })?;
-    if host_open == i64::MAX {
+    let last_open = host_open(conn).map_err(|_| {
+        LedgerError::Unknown(format!("cannot upgrade layout {from} board: missing host_generation singleton row"))
+    })?;
+    if last_open == i64::MAX {
         return Err(LedgerError::Unknown(format!(
             "cannot upgrade layout {from} board: host_generation counter cannot advance"
         )));
     }
-    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+    if breaks_a_foreign_key(conn)? {
         return Err(LedgerError::Unknown(format!(
             "cannot upgrade layout {from} board: pre-existing foreign key violation"
         )));
@@ -564,7 +594,7 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
         for (_, upgrade) in UPGRADES.iter().filter(|(layout, _)| *layout > from) {
             tx.execute_batch(upgrade)?;
         }
-        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        if breaks_a_foreign_key(&tx)? {
             return Err(LedgerError::Unknown(format!(
                 "foreign key violation after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"
             )));
@@ -574,8 +604,7 @@ fn upgrade_to_current(conn: &mut Connection, from: i64, backup_of: Option<&Path>
                 "schema verification failed after upgrading the board from layout {from} to layout {SCHEMA_VERSION}"
             )));
         }
-        let post_host_open: i64 = tx
-            .query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))
+        let post_host_open = host_open(&tx)
             .map_err(|_| LedgerError::Unknown("missing host_generation singleton after upgrade".into()))?;
         if post_host_open == i64::MAX {
             return Err(LedgerError::Unknown("host_generation counter cannot advance after upgrade".into()));
@@ -603,7 +632,7 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     let mut found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if allow_create && (46..SCHEMA_VERSION).contains(&found) && matches_layout(conn, found)? {
+    if allow_create && (OLDEST_UPGRADED_LAYOUT..SCHEMA_VERSION).contains(&found) && matches_layout(conn, found)? {
         upgrade_to_current(conn, found, backup_of)?;
         found = SCHEMA_VERSION;
     }
@@ -629,7 +658,7 @@ fn prepare_connection(conn: &mut Connection, allow_create: bool, backup_of: Opti
     if found == 0 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
-        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        if breaks_a_foreign_key(&tx)? {
             return Err(LedgerError::Unknown("foreign key violation in the new board database".into()));
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -664,8 +693,7 @@ impl Ledger {
         flags.remove(rusqlite::OpenFlags::SQLITE_OPEN_CREATE);
         let mut conn = Connection::open_with_flags(path, flags)?;
         prepare_connection(&mut conn, false, None)?;
-        let host_open =
-            conn.query_row("SELECT host_open FROM host_generation WHERE singleton = 1", [], |row| row.get(0))?;
+        let host_open = host_open(&conn)?;
         Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
     }
 

@@ -640,11 +640,6 @@ fn every_layout_from_46_gives_each_thread_a_copy_of_the_hosts_rules() {
 fn upgrades_keep_the_two_newest_sound_backups_and_touch_no_other_file() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    let store_at = |path: &std::path::Path, layout: i64| {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(layout_sql(layout)).unwrap();
-        conn.pragma_update(None, "user_version", layout).unwrap();
-    };
     let names = || -> BTreeSet<String> {
         let files = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name());
         files.map(|name| name.into_string().unwrap()).filter(|name| !name.starts_with("board.sqlite3-")).collect()
@@ -703,6 +698,59 @@ fn upgrades_keep_the_two_newest_sound_backups_and_touch_no_other_file() {
     assert!(names().is_superset(&others));
     for name in unrelated {
         assert_eq!(std::fs::read_to_string(tmp.path().join(name)).unwrap(), name);
+    }
+}
+
+/// A file named just as a copy of the store is, but that is none, or one no upgrade would take: older
+/// or newer than the copies kept, it is not counted as one of them, and stays as it was.
+#[test]
+fn upgrades_neither_count_nor_delete_what_is_no_sound_board_though_named_as_a_backup() {
+    let board = layout_sql(47);
+    let databases = [
+        (
+            "a member of no project",
+            board,
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms, roles)
+                VALUES (1, 99, 'w1', 'worker', 'pi', '[]', 'p-1', 1, '[\"worker\"]');",
+        ),
+        ("no host generation", board, "DELETE FROM host_generation;"),
+        ("a table gone", board, "DROP TABLE task_checks;"),
+        ("a layout too old to upgrade", board, "PRAGMA user_version = 45;"),
+        ("another program's", "", "CREATE TABLE projects (id INTEGER PRIMARY KEY, title TEXT);"),
+        (
+            "another program's with tables named as a board's",
+            "",
+            "CREATE TABLE host_generation (id INTEGER); CREATE TABLE projects (title TEXT);
+             CREATE TABLE members (email TEXT); CREATE TABLE tasks (due TEXT); CREATE TABLE messages (subject TEXT);",
+        ),
+    ];
+    let databases = databases.map(|(what, schema, change)| (what, Some((schema, change))));
+    for (what, database) in databases.into_iter().chain([("no database", None)]) {
+        let make = |path: &std::path::Path| {
+            let Some((schema, change)) = database else { return std::fs::write(path, "not a store").unwrap() };
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.pragma_update(None, "user_version", 47).unwrap();
+            conn.execute_batch(change).unwrap();
+            assert!(inspect_readonly(path).unwrap().integrity_ok, "{what}");
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| tmp.path().join(name);
+        let [oldest, older, newest] = [1_000, 2_000, 3_000].map(|at| file(&format!("board.sqlite3.pre-48-{at}")));
+        for copy in [&oldest, &older, &newest] {
+            store_at(copy, 47);
+        }
+        let named_alike = [500, 2_500, 4_000].map(|at| file(&format!("board.sqlite3.pre-48-{at}")));
+        named_alike.iter().for_each(|path| make(path));
+        let before = named_alike.each_ref().map(|path| std::fs::read(path).unwrap());
+
+        let path = file("board.sqlite3");
+        store_at(&path, 47);
+        drop(Ledger::open(&path).unwrap());
+        assert_eq!(backups_in(tmp.path()).len(), 1, "{what}");
+        assert_eq!([&oldest, &older, &newest].map(|copy| copy.exists()), [false, false, true], "{what}");
+        assert_eq!(named_alike.each_ref().map(|path| std::fs::read(path).unwrap()), before, "{what}");
     }
 }
 
@@ -1454,6 +1502,13 @@ fn layout_sql(layout: i64) -> &'static str {
         53 => include_str!("../tests/fixtures/layout-53.sql"),
         _ => unreachable!("no fixture of layout {layout}"),
     }
+}
+
+/// An empty store at `path`, as the build of `layout` made it.
+fn store_at(path: &std::path::Path, layout: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(layout_sql(layout)).unwrap();
+    conn.pragma_update(None, "user_version", layout).unwrap();
 }
 
 /// The copies an upgrade to the current layout made beside `board.sqlite3` in `dir`.

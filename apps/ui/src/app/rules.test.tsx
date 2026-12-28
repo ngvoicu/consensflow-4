@@ -55,11 +55,12 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   return page;
 }
 
-/** The preview's host, with every call it is sent. A call in `refuse` is refused with those words. */
+/** The preview's host, with every call it is sent. A call in `refuse` is refused with those words, as they stand once it is answered. */
 async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } = {}) {
   const link = fixtureLink();
   const calls: Array<{ thread: string | null; call: BoardCall }> = [];
   const refuse = new Map<BoardCall["call"], string>();
+  const holds = new Map<BoardCall["call"], Promise<void>>();
   /** Whom a save of a thread's rules reaches, as the host names them. */
   const notified: string[] = [];
   const bridge: Bridge = {
@@ -67,6 +68,11 @@ async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } 
     request: async (req): Promise<HostResponse> => {
       if (req.op === "board") {
         calls.push({ thread: req.project, call: req.call });
+        const held = holds.get(req.call.call);
+        if (held) {
+          holds.delete(req.call.call);
+          await held;
+        }
         const why = refuse.get(req.call.call);
         if (why !== undefined) return { kind: "error", code: "refused", message: why };
       }
@@ -97,6 +103,15 @@ async function makeHost(rules: { defaults?: GlobalRules; pantry?: GlobalRules } 
   return {
     bridge,
     refuse,
+    /** Holds back the answer to the next such call, until what this returns is called. */
+    holdNext: (kind: BoardCall["call"]) => {
+      let release = () => {};
+      holds.set(kind, new Promise((done) => (release = done)));
+      return async () => {
+        release();
+        await settle();
+      };
+    },
     notified,
     put,
     projects,
@@ -377,6 +392,93 @@ describe("Thread settings → Rules", () => {
     await press(button(page, "Apply default"));
     expect(page.querySelector('.rules-presets-state [role="alert"]')?.textContent).toBe("The Default rules could not be read: the ledger is read-only");
     expect(edited(page)).toEqual([]);
+  });
+
+  it("offers no preset while the Default rules are read, so that one review alone can open", async () => {
+    const host = await makeHost({ defaults: software, pantry: MINE });
+    const page = await threadSettings(host);
+    const answer = host.holdNext("globalRulesGet");
+    await press(button(page, "Apply default"));
+    expect(button(page, "Reading…")?.disabled).toBe(true);
+    expect(presetPick(page)?.disabled).toBe(true);
+    expect(button(page, "Apply preset")?.disabled).toBe(true);
+    await press(button(page, "Apply preset"));
+    expect(review(page)).toBeNull();
+
+    await answer();
+    expect(review(page)?.querySelector("h3")?.textContent).toBe("Apply Default rules?");
+    await press(button(page, "Cancel"));
+    expect(button(page, "Apply default")?.disabled).toBe(false);
+    expect(presetPick(page)?.disabled).toBe(false);
+    expect(button(page, "Apply preset")?.disabled).toBe(false);
+  });
+
+  it.each([
+    ["read", undefined],
+    ["refused", "the ledger is read-only"],
+  ])("leaves an open review as it is when Default rules called off by an edit are %s late", async (_, why) => {
+    const host = await makeHost({ defaults: software, pantry: MINE });
+    const page = await threadSettings(host);
+    const late = host.holdNext("globalRulesGet");
+    await press(button(page, "Apply default"));
+    await write(page, "chief", "Typed since.");
+    expect(button(page, "Apply default")?.disabled).toBe(false);
+    await set(presetPick(page), "marketing");
+    await press(button(page, "Apply preset"));
+
+    if (why) host.refuse.set("globalRulesGet", why);
+    await late();
+    expect(review(page)?.querySelector("h3")?.textContent).toBe("Apply Marketing?");
+    await press(button(page, "Cancel"));
+    expect(review(page)).toBeNull();
+    expect(page.querySelector('.rules-presets-state [role="alert"]')).toBeNull();
+    expect(edited(page)).toEqual(["chief"]);
+  });
+
+  it("answers to the newest read of the Default rules alone", async () => {
+    const host = await makeHost({ defaults: software, pantry: MINE });
+    const page = await threadSettings(host);
+    const first = host.holdNext("globalRulesGet");
+    await press(button(page, "Apply default"));
+    await write(page, "chief", "Typed since.");
+    const second = host.holdNext("globalRulesGet");
+    await press(button(page, "Apply default"));
+
+    await first();
+    expect(review(page)).toBeNull();
+    expect(button(page, "Reading…")?.disabled).toBe(true);
+    await second();
+    expect(review(page)?.querySelector("h3")?.textContent).toBe("Apply Default rules?");
+  });
+
+  it("opens no review over a save begun while the Default rules were read", async () => {
+    const host = await makeHost({ defaults: software, pantry: MINE });
+    const page = await threadSettings(host);
+    await write(page, "chief", "Typed.");
+    const late = host.holdNext("globalRulesGet");
+    await press(button(page, "Apply default"));
+    const saved = host.holdNext("threadRulesSet");
+    await press(button(page, "Save"));
+    await late();
+    await saved();
+    expect(review(page)).toBeNull();
+    expect(foot(page)).toContain("Saved 1 block.");
+    expect(edited(page)).toEqual([]);
+  });
+
+  it("lets Default rules read after the dialog closed do nothing to the one opened next", async () => {
+    const host = await makeHost({ defaults: software, pantry: MINE });
+    const late = host.holdNext("globalRulesGet");
+    await press(button(await threadSettings(host), "Apply default"));
+    act(() => root?.unmount());
+    document.body.replaceChildren();
+
+    const page = await threadSettings(host);
+    await late();
+    expect(review(page)).toBeNull();
+    expect(presetPick(page)?.disabled).toBe(false);
+    expect(edited(page)).toEqual([]);
+    expect(host.sent("threadRulesSet")).toEqual([]);
   });
 
   it("puts a preset on this thread, saved whole", async () => {

@@ -192,13 +192,17 @@ impl BoardRuntime {
 
     /// Writes down, with the conversation `key`'s terminal is in, what its session is confirmed to
     /// hold, for a start on it again ([`held_at_start`]). One not written down yet takes it along as it
-    /// is ([`NewConversation`]). Never with `slots()` held.
+    /// is ([`NewConversation`]); one its harness's record has still to name ([`HookSession`]) is given
+    /// it once it does. Never with `slots()` held.
     pub(super) fn acked_kept(&self, key: PaneKey) {
         let kept = self
             .slots()
             .get(&key)
             .and_then(|slot| slot.live.as_ref())
-            .filter(|live| live.session_slot.is_some() && live.to_keep.is_none())
+            .filter(|live| {
+                let named_by_its_record = live.named_by_its_record.is_some() && !live.hook_session.not_in_record;
+                (live.session_slot.is_some() || named_by_its_record) && live.to_keep.is_none()
+            })
             .map(|live| live.acked);
         if let Some(acked) = kept {
             warn_err("conversation_acked_set", self.board.ledger().conversation_acked_set(key.member, key.task, acked));

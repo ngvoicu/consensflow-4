@@ -662,3 +662,95 @@ async fn a_session_begun_anew_is_written_down_with_what_the_launch_brings_into_i
     seat.is_started_again_by_the_board();
     assert_eq!([seat.reads(), seat.reads()], [rules("GREEN"), Nothing]);
 }
+
+/// Devin's conversation, which its own record names, is written down with what it was given too, once
+/// the record names it. What a session begun anew was given is not taken for given to the one it left,
+/// which stays the one written down until the record names the new one.
+#[tokio::test]
+async fn what_devins_conversation_was_given_is_written_down_with_the_one_its_record_names() {
+    for (role, coordinates) in ROLES {
+        let seat = Seat::launched(role, coordinates, Arc::new(cf_harness::Devin));
+        let ledger = seat.rt.board.ledger();
+        let record_names = |name: &str| ledger.conversation_set(seat.key.member, seat.key.task, "devin", name, 1);
+        seat.starts();
+        assert_eq!(seat.written_down(), None, "{role:?}");
+        record_names("s-1").unwrap();
+        seat.rt.told_kept(seat.key);
+        let first = Some(("s-1".to_owned(), seat.brief_now()));
+        assert!(seat.brief_now().role.is_some() && seat.brief_now().rules.is_some());
+        assert_eq!(seat.written_down(), first, "{role:?}");
+
+        seat.begins_anew();
+        seat.asks(false, true);
+        assert!(seat.live(|live| live.hook_session.not_in_record && live.acked == AckedRevisions::default()));
+        seat.rt.acked_kept(seat.key);
+        assert_eq!(seat.written_down(), first, "{role:?}: the record still names the one it left");
+
+        assert_eq!(seat.reads(), Given::Role("BLUE".to_owned()), "{role:?}");
+        record_names("s-1+").unwrap();
+        assert_eq!(seat.written_down(), Some(("s-1+".to_owned(), AckedRevisions::default())), "{role:?}");
+        seat.rt.on_session_switched(seat.key, "s-1+");
+        assert_eq!(seat.written_down(), Some(("s-1+".to_owned(), seat.brief_now())), "{role:?}");
+    }
+}
+
+/// Its launch can give no role, as Devin's where the person's own config cannot be carried, and its
+/// program stays open.
+#[cfg(unix)]
+struct Unbriefed;
+
+#[cfg(unix)]
+impl Harness for Unbriefed {
+    fn id(&self) -> &'static str {
+        "unbriefed"
+    }
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        LaunchSpec {
+            program: "/bin/cat".to_owned(),
+            status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
+            briefed: false,
+            conversation: Named::AsAsked,
+            ..MockHarness("unbriefed").launch(member)
+        }
+    }
+}
+
+/// Where a launch gives no role, a seat that outlives tasks is typed the request to read it and wait.
+/// A task's terminal never is, not even on a new conversation with its assignment read already: it is
+/// to work, not to wait.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_without_a_role_has_no_task_asked_to_confirm_it_and_wait() {
+    for (role, coordinates) in ROLES {
+        let seat = Seat::new(role, coordinates, Arc::new(Unbriefed));
+        let ledger = seat.rt.board.ledger();
+        if let Some(task) = seat.key.task {
+            let assignment = cf_ledger::NewMessage {
+                project_id: seat.project.id,
+                to: cf_ledger::Party::Member(seat.member.id),
+                from: cf_ledger::Party::Board,
+                task_id: Some(task),
+                kind: cf_proto::MessageKind::Note,
+                body: "Build it.",
+                reply_to: None,
+                subject_member_id: None,
+            };
+            let assignment = ledger.message_add(&assignment, 1).unwrap();
+            ledger.mark_read(&[assignment.id], 2).unwrap();
+        }
+        seat.rt.start_pane(&seat.member, seat.key);
+        let pane = seat.live(|live| {
+            assert!(live.took_up.is_none() && live.acked.role.is_none());
+            live.pane_id.clone()
+        });
+        seat.rt.record_report(seat.key, &pane, Some((ProgramState::Idle, None)));
+        assert!(ledger.unread_for_member(seat.member.id).unwrap().is_empty());
+        seat.rt.deliver();
+        let asked = seat.live(|live| live.telling.role_boot_in_prompt());
+        assert_eq!(asked, seat.member.standing(), "{role:?} (coordinates: {coordinates})");
+        assert!(asked || seat.live(|live| !live.telling.line_waits_for_enter() && !live.wants_role_boot()));
+    }
+}

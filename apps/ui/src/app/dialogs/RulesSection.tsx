@@ -98,7 +98,7 @@ export function RulesSection({
       rules.stage(set);
     }
   };
-  // Offered over the rules as they are once the Default rules are read, not as they were at the press.
+  // By the newest render, as the answer comes after the one the press was made in.
   const offerDefault = useLatest((defaults: GlobalRules, from: HTMLButtonElement) => {
     const set = { name: "Default rules", rules: rulesByKey(defaults) };
     if (rules.changesBy(set).length === 0) {
@@ -107,10 +107,16 @@ export function RulesSection({
       offer(set, from);
     }
   });
+  /** Counts the reads of the Default rules asked for or called off: only the newest is answered to. */
+  const latestRead = useRef(0);
   const applyDefault = async (from: HTMLButtonElement) => {
+    const turn = ++latestRead.current;
     setReading(true);
     setNotApplied(null);
     const answer = await readRules(bridge, null);
+    if (turn !== latestRead.current) {
+      return;
+    }
     setReading(false);
     if (answer.ok) {
       offerDefault.current(answer.settings.rules, from);
@@ -131,9 +137,18 @@ export function RulesSection({
       afterReview.current = null;
     }
   }, [reviewing]);
-  // Said until the rules next change.
-  useEffect(() => setNotApplied(null), [rules.states]);
+  // Said until the rules next change or a save begins. A read still out is called off by the same, and
+  // by closing: its review would take the place of what the person has gone on to.
+  useEffect(() => {
+    setNotApplied(null);
+    return () => {
+      latestRead.current += 1;
+      setReading(false);
+    };
+  }, [rules.states, busy]);
 
+  /** Nothing may be put over the rules now. */
+  const held = !ready || busy || reading;
   const canSave = ready && connected && !busy && dirty.length > 0 && over.length === 0;
   const applied = notice?.did === "applied" ? notice : null;
 
@@ -169,14 +184,14 @@ export function RulesSection({
             Rules now <strong>{ready ? rulesWords(now) : "…"}</strong>
           </p>
           <div className="rules-presets-offer">
-            <select aria-label="Preset" value={preset.id} disabled={!ready || busy} onChange={(event) => setChosen(event.target.value)}>
+            <select aria-label="Preset" value={preset.id} disabled={held} onChange={(event) => setChosen(event.target.value)}>
               {RULE_PRESETS.map((one) => (
                 <option key={one.id} value={one.id}>
                   {one.name}
                 </option>
               ))}
             </select>
-            <button type="button" className="quiet-button" disabled={!ready || busy || offered.length === 0} onClick={(event) => offer(preset, event.currentTarget)}>
+            <button type="button" className="quiet-button" disabled={held || offered.length === 0} onClick={(event) => offer(preset, event.currentTarget)}>
               Apply preset
             </button>
             {thread !== null ? (
@@ -184,7 +199,7 @@ export function RulesSection({
                 type="button"
                 className="quiet-button"
                 title="Put this host's Default rules, set in App settings, over this thread's"
-                disabled={!ready || busy || reading || !connected}
+                disabled={held || !connected}
                 onClick={(event) => void applyDefault(event.currentTarget)}
               >
                 {reading ? "Reading…" : "Apply default"}

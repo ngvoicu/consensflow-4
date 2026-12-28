@@ -133,6 +133,7 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .rules-presets-now strong { margin-left: 6px; font-size: 13.5px; font-weight: 600; letter-spacing: -.005em; color: var(--text); }
 .rules-presets-offer { display: flex; flex-wrap: wrap; gap: 8px; }
 .rules-presets-offer > select { width: 180px; height: 31px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--ink); color: var(--text); }
+.rules-presets-offer > select:disabled { opacity: .45; }
 .rules-presets-offer > .quiet-button { padding: 5px 12px; }
 .rules-presets-state { grid-column: 1 / -1; min-height: 18px; }
 .rules-presets-state > p { line-height: 1.5; }
