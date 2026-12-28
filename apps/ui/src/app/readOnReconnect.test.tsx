@@ -130,9 +130,14 @@ const flag = (section: SettingsSection) => find(`#settings-tab-${section} .setti
 const SETTINGS: Case[] = [
   {
     section: "rules",
-    read: "globalRulesGet",
-    failed: "The Default rules could not be read",
-    change: () => type(".rules-text", "Typed, and not saved."),
+    read: "ruleSetsList",
+    failed: "The rule sets could not be read",
+    // What comes with ConsensFlow is only read: typed is in a copy of it.
+    change: async () => {
+      await press(button("Duplicate"));
+      await press(button("Create"));
+      await type(".rules-text", "Typed, and not saved.");
+    },
     changed: () => [find<HTMLTextAreaElement>(".rules-text").value, flag("rules")],
   },
   {

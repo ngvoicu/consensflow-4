@@ -121,24 +121,28 @@ fn a_removed_coordinator_leaves_the_counsels_as_they_were() {
 }
 
 #[test]
-fn the_coordinators_rules_are_changed_apart_from_the_counsels() {
+fn the_coordinators_rules_are_apart_from_the_counsels() {
     let demo = demo();
-    let counsel = cf_proto::RoleRules { role: MemberRole::Counsel, text: "Name the risk.".to_owned() };
-    let set = |all: Option<&str>, roles: &[cf_proto::RoleRules], coordinator: Option<&str>| {
-        demo.board.global_rules_set_state(&YOU, all, roles, coordinator).map(|state| state.rules)
+    let rules = |coordinator: &str| cf_proto::GlobalRules {
+        all: "Be brief.".to_owned(),
+        roles: vec![cf_proto::RoleRules { role: MemberRole::Counsel, text: "Name the risk.".to_owned() }],
+        consensus_coordinator: coordinator.to_owned(),
     };
-    let saved = set(Some("Be brief."), &[counsel], Some("  Say who agreed.\r\n")).unwrap();
-    assert_eq!(saved.for_consensus_coordinator(), ("Be brief.", "Say who agreed."));
-    assert_eq!(saved.for_role(MemberRole::Counsel), ("Be brief.", "Name the risk."));
+    let set = |expected: Option<&str>, coordinator: &str| {
+        demo.board.thread_rules_set(&YOU, &demo.project, expected, &rules(coordinator)).map(|(_, state)| state)
+    };
+    let saved = set(None, "  Say who agreed.\r\n").unwrap();
+    assert_eq!(saved.rules.for_consensus_coordinator(), ("Be brief.", "Say who agreed."));
+    assert_eq!(saved.rules.for_role(MemberRole::Counsel), ("Be brief.", "Name the risk."));
 
+    let revision = saved.revision();
     let over = "a".repeat(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES + 1);
-    let why = refusal(set(Some("Changed."), &[], Some(&over)));
+    let why = refusal(set(revision.as_deref(), &over));
     assert!(why.starts_with("Rules for consensus-coordinator: "), "{why}");
-    // Left out, it stays; empty, it goes. The Counsel's own stays either way.
-    assert_eq!(set(None, &[], None).unwrap(), saved);
-    let cleared = set(None, &[], Some(" ")).unwrap();
-    assert_eq!(cleared.for_consensus_coordinator(), ("Be brief.", ""));
-    assert_eq!(cleared.for_role(MemberRole::Counsel), ("Be brief.", "Name the risk."));
+    assert_eq!(demo.board.thread_rules(&YOU, &demo.project).unwrap(), saved);
+    let cleared = set(revision.as_deref(), " ").unwrap();
+    assert_eq!(cleared.rules.for_consensus_coordinator(), ("Be brief.", ""));
+    assert_eq!(cleared.rules.for_role(MemberRole::Counsel), ("Be brief.", "Name the risk."));
 }
 
 #[test]

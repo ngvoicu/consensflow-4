@@ -39,7 +39,7 @@ mod tool_args;
 mod usage;
 
 use args::{Command, Invocation, SessionRoleMode, TextSource};
-use rules_cmd::RulesOf;
+use rules_cmd::RulesCommand;
 
 /// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
 const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;
@@ -85,8 +85,8 @@ fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn Bu
     };
     // The one block it sets, normalized and checked here as inline text is, so that only that goes to
     // the host.
-    if let Command::RulesSet { of, block, text: rules } = &mut invocation.command {
-        *rules = block.checked_text(*of, &text)?;
+    if let Command::Rules(RulesCommand::Set { of, block, text: rules }) = &mut invocation.command {
+        *rules = block.checked_text(of, &text)?;
     }
     if let Command::Call(call) = &mut invocation.command {
         match call {
@@ -623,40 +623,51 @@ struct ProjectAddArgs {
     model: Option<String>,
     effort: Option<String>,
     chief_name: Option<String>,
+    rules: Option<String>,
     chief_args: Vec<String>,
 }
 
 /// Runs `cf4 project add` against `ask`, implementing the locked SC-05 contract:
-/// - Existing-folder lookup (no `--new`, no Chief creation options): read-only `ProjectLookup`.
-/// - Chief creation options without `--new` on a folder that already has a project: refused before
+/// - Existing-folder lookup (no `--new`, no Chief or rules given): read-only `ProjectLookup`.
+/// - Chief options or `--rules` without `--new` on a folder that already has a project: refused before
 ///   any DB write (`project already exists in <dir>; ...`).
 /// - Ambiguous folder (no `--new`, >1 projects): refused by `ProjectLookup` listing slugs.
 /// - Empty folder (without `--new`) or `--new` on any folder: requires `--harness` before any DB
-///   write, then calls atomic `BoardCall::ProjectStart` with the 1 Chief `MemberSpec`.
+///   write, then calls atomic `BoardCall::ProjectStart` with the 1 Chief `MemberSpec` and the rules
+///   of the set `--rules` names, which is found first.
 fn run_project_add(
     req: ProjectAddArgs,
     mut ask: impl FnMut(BoardCall) -> Result<BoardReply, CallError>,
 ) -> Result<(BoardCall, BoardReply), CallError> {
-    let ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, chief_args } = req;
-    let has_chief_flags =
-        harness.is_some() || model.is_some() || effort.is_some() || chief_name.is_some() || !chief_args.is_empty();
-    let start_call = |harness: String| BoardCall::ProjectStart {
-        sessions: Vec::new(),
-        dir: dir.clone(),
-        name,
-        members: vec![cf_proto::board::MemberSpec {
-            name: chief_name.unwrap_or_else(|| "chief".to_owned()),
-            role: cf_proto::MemberRole::Chief,
-            tier: None,
-            harness,
-            model,
-            effort,
-            read: None,
-            args: chief_args,
-            is_consensus_coordinator: false,
-            in_consensus: false,
-        }],
-        rules: None,
+    let ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, rules, chief_args } = req;
+    let for_a_new_one = harness.is_some()
+        || model.is_some()
+        || effort.is_some()
+        || chief_name.is_some()
+        || rules.is_some()
+        || !chief_args.is_empty();
+    let lookup = BoardCall::ProjectLookup { dir: dir.clone() };
+    let start = |harness: String, ask: rules_cmd::Ask<'_>| {
+        let call = BoardCall::ProjectStart {
+            sessions: Vec::new(),
+            dir,
+            name,
+            members: vec![cf_proto::board::MemberSpec {
+                name: chief_name.unwrap_or_else(|| "chief".to_owned()),
+                role: cf_proto::MemberRole::Chief,
+                tier: None,
+                harness,
+                model,
+                effort,
+                read: None,
+                args: chief_args,
+                is_consensus_coordinator: false,
+                in_consensus: false,
+            }],
+            rules: rules.map(|set| rules_cmd::rules_of_set(ask, &set)).transpose()?,
+        };
+        let reply = ask(call.clone())?;
+        Ok((call, reply))
     };
     if new_project {
         let Some(harness) = harness else {
@@ -665,29 +676,22 @@ fn run_project_add(
                 "a new project requires a Chief: pass --harness <harness>",
             ));
         };
-        let call = start_call(harness);
-        let reply = ask(call.clone())?;
-        return Ok((call, reply));
+        return start(harness, &mut ask);
     }
-    let lookup = BoardCall::ProjectLookup { dir: dir.clone() };
     match ask(lookup.clone()) {
-        Ok(BoardReply::Project { project }) if has_chief_flags => Err(CallError::local(
+        Ok(BoardReply::Project { project }) if for_a_new_one => Err(CallError::local(
             catalog::CatalogError::BOARD_REFUSED,
             format!(
-                "project already exists in {}; pass --new to create another project here, or omit Chief options to \
-                 look it up",
+                "project already exists in {}; pass --new to create another project here, or omit the Chief options \
+                 and --rules to look it up",
                 project.dir
             ),
         )),
         Ok(reply) => Ok((lookup, reply)),
-        Err(why) if why.host_code() == Some("not-found") => {
-            let Some(harness) = harness else {
-                return Err(why);
-            };
-            let call = start_call(harness);
-            let reply = ask(call.clone())?;
-            Ok((call, reply))
-        }
+        Err(why) if why.host_code() == Some("not-found") => match harness {
+            Some(harness) => start(harness, &mut ask),
+            None => Err(why),
+        },
         Err(why) => Err(why),
     }
 }
@@ -1657,33 +1661,16 @@ fn carry_out(
                 }
             }
         }
-        // Every block, or the one named: the host gives them all; one is shown here.
-        Command::RulesShow { of, block } => {
-            let call = of.read();
-            let said = ask(call.clone(), None).map(|reply| match (&reply, block) {
-                (BoardReply::GlobalRules { settings, .. }, Some(block)) if invocation.json => {
-                    render::rules_block_json(settings, block)
-                }
-                (BoardReply::GlobalRules { settings, .. }, _) if !invocation.json => render::rules(settings, of, block),
-                _ => show(&call, &reply),
-            });
+        Command::Rules(command) => {
+            let said = rules_cmd::run(command, invocation.json, &mut |call| ask(call, None), &show);
             written(said.map_err(|why| failed(&why)), out, err)
         }
-        Command::RulesSet { of, block, ref text } => {
-            let call = match of {
-                RulesOf::Default => Ok(block.set_default(text.clone())),
-                RulesOf::Thread => ask(of.read(), None).and_then(|now| match now {
-                    BoardReply::GlobalRules { settings, .. } => Ok(block.set_in_thread(settings, text.clone())),
-                    _ => Err(CallError::transport(TransportKind::Protocol, "the host's answer could not be read")),
-                }),
-            };
-            let said = call.and_then(|call| {
-                ask(call.clone(), None).map(|reply| match &reply {
-                    BoardReply::GlobalRules { settings, notified } if !invocation.json => {
-                        render::rules_set(settings, of, block, notified)
-                    }
-                    _ => show(&call, &reply),
-                })
+        Command::ProjectThread { name, description, fork, rules } => {
+            let mut ask = |call| ask(call, None);
+            let rules = rules.map(|set| rules_cmd::rules_of_set(&mut ask, &set)).transpose();
+            let said = rules.and_then(|rules| {
+                let call = BoardCall::ProjectThreadStart { name, description, fork, rules };
+                ask(call.clone()).map(|reply| show(&call, &reply))
             });
             written(said.map_err(|why| failed(&why)), out, err)
         }
@@ -1722,8 +1709,8 @@ fn carry_out(
                 }
             }
         }
-        Command::ProjectAdd { dir, name, new_project, harness, model, effort, chief_name, chief_args } => {
-            let req = ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, chief_args };
+        Command::ProjectAdd { dir, name, new_project, harness, model, effort, chief_name, rules, chief_args } => {
+            let req = ProjectAddArgs { dir, name, new_project, harness, model, effort, chief_name, rules, chief_args };
             match run_project_add(req, |call| ask(call, None)) {
                 Ok((call, reply)) if not_done(&reply) => {
                     let _ = write!(err, "{}", show(&call, &reply));

@@ -233,11 +233,13 @@ You only, from a terminal of your own
                                       here at once; never starts a host or reaches a remote machine
   cf4 project add [<folder>] [--name <name>] [--new]
                   [--harness <harness>] [--model <model>] [--effort <effort>]
-                  [--chief-name <name>] [-- <chief-args...>]
+                  [--chief-name <name>] [--rules <set>|none] [-- <chief-args...>]
                                       look up the project in <folder> (default: the one you
                                       are in), or create a new project there with its Chief
                                       (pass --harness; --chief-name defaults to chief) and
-                                      start the Chief's terminal. With --new, create another
+                                      start the Chief's terminal. Its thread begins with a copy
+                                      of the rule set --rules names (cf4 rules sets), or with no
+                                      rules. With --new, create another
                                       project in that same folder: a board and team of its
                                       own, the folder's files shared
   cf4 project list                    each project's short name, its name, its folder;
@@ -250,31 +252,43 @@ You only, from a terminal of your own
                                       is started until it is restored
   cf4 project restore                 bring an archived project back, closed; resume it to
                                       start its team
-  cf4 project thread \"<name>\" [--fork] [--description \"<text>\"]
+  cf4 project thread \"<name>\" [--fork] [--description \"<text>\"] [--rules <set>|none]
                                       another thread of the project: a board, team and
                                       conversations of its own in the same folder, on the same
-                                      settings, with a copy of the Default rules. With --fork, it
-                                      begins with a copy of this one's rules instead, and with its
-                                      memory, specs and routines, and each Chief and Counsel is
-                                      told what was said here
+                                      settings, with a copy of this one's rules, or of those of
+                                      the rule set --rules names. With --fork, it always has this
+                                      one's rules, and begins with its memory, specs and routines,
+                                      and each Chief and Counsel is told what was said here
   cf4 project rename \"<name>\"         rename this thread; its short name and the parent
                                       project's name stay (rename the project in the app)
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 project remove                  remove the project from ConsensFlow (keeps folder on disk)
   cf4 specs tree                      list files inside this project's specs folder
-  cf4 rules (--project <slug>|--default) [show [<all|role>]]
-                                      your rules for one project or thread, or the Default ones a
-                                      new one begins with a copy of: one block for all roles, one
-                                      for each role and one for the Consensus Coordinator
-                                      (consensus-coordinator), each at most 2500 bytes; each team
-                                      member reads its two with its role brief
-  cf4 rules (--project <slug>|--default) set <all|role> (\"<text>\"|-|--file <path>)
-                                      set one block. In a thread, its running Chief and Counsel
-                                      are given it with their next turn, and a task under way goes
-                                      on with the rules it began with; the Default rules change no
-                                      thread there is. Keep secrets and tokens out of it
-  cf4 rules (--project <slug>|--default) clear <all|role>
+  cf4 rules --project <slug> [show [<all|role>]]
+                                      your rules for one project or thread: one block for all
+                                      roles, one for each role and one for the Consensus
+                                      Coordinator (consensus-coordinator), each at most 2500
+                                      bytes; each team member reads its two with its role brief
+  cf4 rules --project <slug> set <all|role> (\"<text>\"|-|--file <path>)
+                                      set one block: the running Chief and Counsel are given it
+                                      with their next turn, and a task under way goes on with the
+                                      rules it began with. Keep secrets and tokens out of it
+  cf4 rules --project <slug> clear <all|role>
                                       take one block away
+  cf4 rules --project <slug> apply <set>|none
+                                      put a copy of a rule set in place of all the rules it has
+  cf4 rules sets                      the rule sets on this host, each a whole set of rules under
+                                      a name: those ConsensFlow offers, and your own. A thread is
+                                      given a copy, so no change of a set reaches a thread
+  cf4 rules --set <set> [show [<all|role>]]
+                                      the rules of one set, named by its name or id
+  cf4 rules --set <set> set <all|role> (\"<text>\"|-|--file <path>)
+  cf4 rules --set <set> clear <all|role>
+                                      change one block of a set of your own
+  cf4 rules create \"<name>\" [--from <set>]
+                                      a set of your own, empty or a copy of another
+  cf4 rules rename <set> \"<name>\"     rename a set of your own
+  cf4 rules delete <set>              delete one; the threads given a copy of it keep their rules
   cf4 task delete <T-n>               delete one finished or cancelled task from the board
   cf4 task delete-finished            delete all finished or cancelled tasks from the board
   cf4 message approve <m-n> [--reviewed <revision>] [\"<edited text>\"|-|--file <path>]

@@ -47,9 +47,9 @@ fn trusted_for(id: &str, project: &Path) -> Vec<String> {
     }
 }
 
-fn add_live_project_with_chief(scene: &Scene, harness: &str, model: Option<&str>, extra: &[&str]) {
+fn add_live_project_with_chief(scene: &Scene, harness: &str, model: Option<&str>, rules: &str, extra: &[&str]) {
     let trusted = trusted_for(harness, &scene.project);
-    let mut args = vec!["project", "add", "--harness", harness];
+    let mut args = vec!["project", "add", "--harness", harness, "--rules", rules];
     if let Some(m) = model {
         args.extend(["--model", m]);
     }
@@ -275,10 +275,11 @@ fn run_chief_and_counsel_role_awareness(
     for at_once in [true, false] {
         let _ = writeln!(std::io::stdout(), "== {id}, typed at once: {at_once}");
         let scene = Scene::make(repo.as_deref(), |root| Host::start_with(root, Arc::clone(harness), live_env(root)));
+        scene.cf4(&["rules", "create", "House"]);
         for whose in rules.iter().flat_map(|_| ["all", "chief", "counsel"]) {
-            scene.cf4(&["rules", "--default", "set", whose, rules.unwrap()]);
+            scene.cf4(&["rules", "--set", "House", "set", whose, rules.unwrap()]);
         }
-        add_live_project_with_chief(&scene, id, model, extra);
+        add_live_project_with_chief(&scene, id, model, "House", extra);
         if at_once {
             ask_as_soon_as_idle(&scene, "chief", ROLE_QUESTION);
         }
@@ -357,7 +358,7 @@ fn run_chief_and_worker_browser_and_computer_use(harness: Arc<dyn Harness>, mode
              browser or desktop action."
         )
     };
-    add_live_project_with_chief(&scene, id, model, &[]);
+    add_live_project_with_chief(&scene, id, model, "none", &[]);
     add_live_member(&scene, "w1", "worker", id, model, &[]);
     let brief = format!("{} Finish the task with the codeword and that line.", checks("worker"));
     scene.cf4(&["task", "new", "Check the tools", "--brief", &brief, "--to", "w1"]);
@@ -458,7 +459,7 @@ fn live_codex_chief_works_directly_when_alone_and_delegates_when_staffed() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     let extra = ["-c", "model_reasoning_effort=\"low\""];
     let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Codex), Env::from_process()));
-    add_live_project_with_chief(&scene, "codex", Some(&model), &extra);
+    add_live_project_with_chief(&scene, "codex", Some(&model), "none", &extra);
 
     scene.cf4(&[
         "say",
@@ -643,7 +644,7 @@ fn live_devin_chief_and_worker_browser_and_computer_use() {
 fn live_devin_chief_knows_its_role_and_team_in_a_session_begun_anew() {
     let model = devin_model();
     let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Devin), live_env(root)));
-    add_live_project_with_chief(&scene, "devin", Some(&model), &[]);
+    add_live_project_with_chief(&scene, "devin", Some(&model), "none", &[]);
     add_live_member(&scene, "w1", "worker", "devin", Some(&model), &[]);
     let asks = |question: &str| {
         ask_as_soon_as_idle(&scene, "chief", question);
@@ -671,7 +672,7 @@ fn live_devin_chief_knows_its_role_and_team_in_a_session_begun_anew() {
 fn live_devin_chief_knows_its_role_and_team_after_a_compaction() {
     let model = devin_model();
     let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Devin), live_env(root)));
-    add_live_project_with_chief(&scene, "devin", Some(&model), &[]);
+    add_live_project_with_chief(&scene, "devin", Some(&model), "none", &[]);
     add_live_member(&scene, "w1", "worker", "devin", Some(&model), &[]);
     let asks = |question: &str| {
         ask_as_soon_as_idle(&scene, "chief", question);

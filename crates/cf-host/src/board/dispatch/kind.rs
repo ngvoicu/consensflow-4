@@ -42,6 +42,10 @@ impl Rearms {
             | BoardCall::Inbox
             // A thread's rules change what its members read, not what runs.
             | BoardCall::ThreadRulesSet { .. }
+            // A rule set is no thread's: none reads or runs anything new for it.
+            | BoardCall::RuleSetsList
+            | BoardCall::RuleSetSave { .. }
+            | BoardCall::RuleSetDelete { .. }
             // A dismissal changes only the person's read receipt.
             | BoardCall::QuestionDismiss { .. } => Self::Never,
             call if is_recovery(call) || call.is_read_only() => Self::Never,
@@ -76,7 +80,11 @@ impl Announces {
             BoardCall::QuestionDismiss { .. } | BoardCall::MessageRevise { .. } | BoardCall::ThreadRulesSet { .. } => {
                 Self::OnceSaved
             }
-            BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => Self::Never,
+            BoardCall::MemorySave { .. }
+            | BoardCall::MemoryWithdraw { .. }
+            | BoardCall::RuleSetsList
+            | BoardCall::RuleSetSave { .. }
+            | BoardCall::RuleSetDelete { .. } => Self::Never,
             call if is_guarded(call) || is_recovery(call) => Self::OnceSaved,
             call if call.is_read_only() => Self::Never,
             _ => Self::Now,
@@ -137,6 +145,31 @@ impl CallKind {
             },
             rearms: Rearms::of(call),
             announces: Announces::of(call),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every other call that changes something rearms and announces, a new one too: those on the rule
+    /// sets are named among the ones that do neither (`M-302`).
+    #[test]
+    fn the_calls_on_the_rule_sets_rearm_and_announce_nothing() {
+        let calls = [
+            BoardCall::RuleSetsList,
+            BoardCall::RuleSetSave {
+                id: None,
+                expected_revision: None,
+                name: "House".to_owned(),
+                rules: cf_proto::GlobalRules::default(),
+            },
+            BoardCall::RuleSetDelete { id: "a1".to_owned(), expected_revision: "r1".to_owned() },
+        ];
+        for call in calls {
+            assert!(matches!(Rearms::of(&call), Rearms::Never), "{call:?}");
+            assert!(matches!(Announces::of(&call), Announces::Never), "{call:?}");
         }
     }
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { Bridge } from "../../host/bridge";
+import { blocksWords } from "../globalRules";
 import { Dialog } from "../parts";
 import { listed } from "../projectForms";
 import type { QuotaStatusState } from "../useQuotaStatus";
@@ -9,14 +10,14 @@ import { CapabilitiesSection, type SaveState } from "./CapabilitiesSection";
 import { DefaultCounselSection } from "./DefaultCounselSection";
 import { DefaultTeamSection } from "./DefaultTeamSection";
 import { QuotaSection } from "./QuotaSection";
-import { RulesSection } from "./RulesSection";
+import { RuleSetsSection } from "./RuleSetsSection";
 import { LeaveStrip, SettingsTabs, useLeaving } from "./settingsParts";
 
 /** A section of the app's settings. */
 export type SettingsSection = "rules" | "defaultTeam" | "defaultCounsel" | "capabilities" | "quota";
 
 const SECTIONS: ReadonlyArray<{ id: SettingsSection; title: string }> = [
-  { id: "rules", title: "Default rules" },
+  { id: "rules", title: "Rules" },
   { id: "defaultTeam", title: "Default team" },
   { id: "defaultCounsel", title: "Default Counsel & Consensus" },
   { id: "capabilities", title: "Capabilities" },
@@ -121,7 +122,7 @@ export function AppSettingsDialog({
           edited.length > 1
             ? `${listed(edited.map(({ id, title }) => `${title} (${unsent[id]})`))} have unsaved changes.`
             : rulesUnsaved > 0
-              ? `${rulesUnsaved} Default rules ${rulesUnsaved === 1 ? "block is" : "blocks are"} edited and not saved.`
+              ? `${blocksWords(rulesUnsaved)} of a rule set ${rulesUnsaved === 1 ? "is" : "are"} edited and not saved.`
               : defaultTeamUnsaved > 0
                 ? `Default team has ${defaultTeamUnsaved} unsaved ${defaultTeamUnsaved === 1 ? "slot change" : "slot changes"}.`
                 : `Default Counsel & Consensus has ${defaultCounselUnsaved} unsaved ${defaultCounselUnsaved === 1 ? "change" : "changes"}.`
@@ -143,7 +144,7 @@ export function AppSettingsDialog({
 
       <div className="settings-tabpanel" role="tabpanel" id="settings-panel-rules" aria-labelledby="settings-tab-rules" hidden={section !== "rules"}>
         {shown.has("rules") ? (
-          <RulesSection bridge={bridge} thread={null} connected={connected} onDirtyCount={setRulesUnsaved} onSaveState={setRulesSave} />
+          <RuleSetsSection bridge={bridge} connected={connected} onDirtyCount={setRulesUnsaved} onSaveState={setRulesSave} />
         ) : null}
       </div>
       <div

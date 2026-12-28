@@ -240,6 +240,7 @@ macro_rules! rules_by_kind {
 
 const CHANGES_A_MEMBER: &str = "only the person may change or retry a team member";
 const THREAD_RULES: &str = "only the person may read or change a thread's rules";
+const RULE_SETS: &str = "only the person may use the rule sets";
 const DEFAULT_TEAM: &str = "only the person may use the Default Team";
 const DEFAULT_COUNSEL: &str = "only the person may use the Default Counsel";
 const LISTS_HARNESSES: &str = "only the user may list harnesses and models";
@@ -248,7 +249,7 @@ const CHANGES_A_ROUTINE: &str = "only the person may change or run a routine";
 
 rules_by_kind! {
     // Projects and the settings of the app.
-    ProjectLookup | ProjectList | SpecsTree | SpecsFile | GlobalRulesGet => R::LOOKS,
+    ProjectLookup | ProjectList | SpecsTree | SpecsFile => R::LOOKS,
     ProjectStart => R::PANES
         .only(Person, "only the person may start a project")
         .when(&[(Sessions, Retry(SameHostFromWindow))]),
@@ -258,7 +259,8 @@ rules_by_kind! {
         .retry(W2bWrite),
     ProjectResume | ProjectClose | ProjectRemove => R::PANES,
     ProjectRename | ProjectArchive | ProjectRestore | ProjectDescribe | ProjectAutoQuotaRecovery => R::LEDGER,
-    GlobalRulesSet => R::LEDGER,
+    RuleSetsList => R::LOOKS.only(Person, RULE_SETS),
+    RuleSetSave | RuleSetDelete => R::LEDGER.only(Person, RULE_SETS),
     ThreadRulesGet => R::LOOKS.only(Person, THREAD_RULES),
     ThreadRulesSet => R::LEDGER.only(Person, THREAD_RULES),
     DefaultTeamGet => R::LOOKS.only(Person, DEFAULT_TEAM),

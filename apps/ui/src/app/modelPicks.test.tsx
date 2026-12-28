@@ -13,6 +13,7 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { ModelChoice } from "../bindings/ModelChoice";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { NewProjectDialog, ProjectSettingsDialog, SwitchDialog } from "./ProjectDialogs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -52,6 +53,9 @@ function host(
         return { kind: "ok" };
       }
       calls.push(request.call);
+      if (request.call.call === "ruleSetsList") {
+        return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
+      }
       if (request.call.call === "harnesses") {
         if (harnessesHeld) {
           await new Promise<void>((go) => harnessesWaiting.push(go));

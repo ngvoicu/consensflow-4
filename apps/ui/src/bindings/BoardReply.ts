@@ -8,6 +8,7 @@ import type { DefaultCounsel } from "./DefaultCounsel";
 import type { DesktopAvailability } from "./DesktopAvailability";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { DesktopReply } from "./DesktopReply";
+import type { GlobalRules } from "./GlobalRules";
 import type { GlobalRulesView } from "./GlobalRulesView";
 import type { HarnessView } from "./HarnessView";
 import type { HistoryItemView } from "./HistoryItemView";
@@ -25,6 +26,7 @@ import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { RoutineRunView } from "./RoutineRunView";
 import type { RoutineView } from "./RoutineView";
+import type { RuleSetView } from "./RuleSetView";
 import type { SpecExportBundle } from "./SpecExportBundle";
 import type { SpecsFileView } from "./SpecsFileView";
 import type { SpecsTreeView } from "./SpecsTreeView";
@@ -88,12 +90,20 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "globalRules", settings: GlobalRulesView, 
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, } | { "reply": "tasksDeleted", deleted: Array<string>, kept: Array<KeptTask>, } | { "reply": "specsTree", tree: SpecsTreeView, } | { "reply": "specsFile", file: SpecsFileView, } | { "reply": "threadRules", settings: GlobalRulesView, 
 /**
  * Each standing member running now whose session is given the changed rules with its next
  * turn or inbox read (`<project-slug>/@<member>`).
  */
-notified?: Array<string>, } | { "reply": "defaultTeam", members: Array<MemberSpec> | null, revision: string | null, } | { "reply": "defaultTeamSaved", members: Array<MemberSpec>, revision: string, updated_projects: Array<string>, } | { "reply": "defaultCounsel", config: DefaultCounsel | null, } | { "reply": "members", members: Array<MemberView>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, } | { "reply": "consensusRounds", rounds: Array<ConsensusRoundView>, } | { "reply": "consensusSearch", rounds: Array<ConsensusRoundSummary>, 
+notified?: Array<string>, } | { "reply": "ruleSets", sets: Array<RuleSetView>, 
+/**
+ * The most one block may hold.
+ */
+block_max_bytes: number, 
+/**
+ * As [`GlobalRulesView::built_in`].
+ */
+built_in?: GlobalRules, } | { "reply": "ruleSetSaved", set: RuleSetView, sets: Array<RuleSetView>, block_max_bytes: number, built_in?: GlobalRules, } | { "reply": "ruleSetDeleted", id: string, sets: Array<RuleSetView>, block_max_bytes: number, built_in?: GlobalRules, } | { "reply": "defaultTeam", members: Array<MemberSpec> | null, revision: string | null, } | { "reply": "defaultTeamSaved", members: Array<MemberSpec>, revision: string, updated_projects: Array<string>, } | { "reply": "defaultCounsel", config: DefaultCounsel | null, } | { "reply": "members", members: Array<MemberView>, } | { "reply": "screen", member: string, task?: string, text: string, } | { "reply": "memorySearch", hits: Array<MemorySearchHit>, total_matched: number, truncated: boolean, } | { "reply": "memorySaved", saved: MemorySavedAck, } | { "reply": "memoryWithdrawn", withdrawn: MemoryWithdrawnAck, } | { "reply": "browserAction", result: BrowserActionResult, } | { "reply": "browserDiagnostic", result: BrowserDiagnosticResult, } | { "reply": "desktopRun", result: DesktopReply, } | { "reply": "desktopStatus", snapshot: DesktopLeaseSnapshot, availability?: DesktopAvailability, } | { "reply": "desktopDone", snapshot: DesktopLeaseSnapshot, } | { "reply": "nativeSpecs", specs: Array<NativeSpecSummary>, } | { "reply": "nativeSpec", spec: NativeSpecView, } | { "reply": "nativeSpecExport", bundle: SpecExportBundle, } | { "reply": "quotaRetries", requested: number, } | { "reply": "consensusRounds", rounds: Array<ConsensusRoundView>, } | { "reply": "consensusSearch", rounds: Array<ConsensusRoundSummary>, 
 /**
  * How many match in all, on the pages before this one as well.
  */

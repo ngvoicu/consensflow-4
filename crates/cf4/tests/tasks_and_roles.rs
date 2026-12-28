@@ -761,7 +761,7 @@ fn work_is_given_by_role_and_tier_to_the_member_of_each_slot() {
         &["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "advisor"][..],
         &["task", "new", "X", "--brief", "x", "--to", "ar1", "--role", "advisor"],
         &["team", "add", "ad2", "--role", "advisor", "--harness", "scripted"],
-        &["rules", "--default", "set", "advisor", "Stay read-only."],
+        &["rules", "--project", "demo", "set", "advisor", "Stay read-only."],
     ] {
         let refused = scene.cf4_fails(line);
         assert!(

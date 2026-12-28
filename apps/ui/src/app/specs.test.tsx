@@ -13,6 +13,7 @@ import type { NativeSpecSummary } from "../bindings/NativeSpecSummary";
 import type { NativeSpecView } from "../bindings/NativeSpecView";
 import type { SpecsTreeView } from "../bindings/SpecsTreeView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { NewProjectDialog } from "./dialogs/NewProjectDialog";
 import { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";
@@ -62,15 +63,15 @@ const EMPTY_BOARD: BoardView = {
 };
 
 describe("Retired Specmint settings controls ([NS-05])", () => {
-  it("AppSettingsDialog has Default rules, Default team, Default Counsel & Consensus, Capabilities, and Quota tabs, with no Specmint controls", async () => {
+  it("AppSettingsDialog has Rules, Default team, Default Counsel & Consensus, Capabilities, and Quota tabs, with no Specmint controls", async () => {
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req): Promise<HostResponse> => {
         if (req.op === "board") {
           calls.push(req.call);
-          if (req.call.call === "globalRulesGet") {
-            return { kind: "board", reply: { reply: "globalRules", settings: { rules: { all: "", roles: [] }, blockMaxBytes: 2500 } } };
+          if (req.call.call === "ruleSetsList") {
+            return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
           }
         }
         return { kind: "ok" };
@@ -79,7 +80,7 @@ describe("Retired Specmint settings controls ([NS-05])", () => {
     const page = await mount(<AppSettingsDialog bridge={bridge} hostLabel="Local" onClose={() => undefined} />);
 
     const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((tab) => tab.textContent?.trim());
-    expect(tabs).toEqual(["Default rules", "Default team", "Default Counsel & Consensus", "Capabilities", "Quota"]);
+    expect(tabs).toEqual(["Rules", "Default team", "Default Counsel & Consensus", "Capabilities", "Quota"]);
     expect(page.querySelector("#settings-tab-specs")).toBeNull();
     expect(page.querySelector("#settings-panel-specs")).toBeNull();
     expect(page.querySelector('input[name="appSpecsFolder"]')).toBeNull();

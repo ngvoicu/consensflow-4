@@ -30,8 +30,8 @@ import { RulesPicker } from "./RulesPicker";
 import { type DraftSlot, expandDraftSlots, TeamSlotsEditor } from "./TeamSlotsEditor";
 
 /**
- * New project dialog: folder, name, the rules its Main begins with (the Default rules, unless
- * others are picked), Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
+ * New project dialog: folder, name, the rule set its Main begins with a copy of (Software engineering,
+ * unless another is picked), Leadership (mandatory Chief, up to `COUNSEL_CAP` Counsels and
  * an optional Consensus Coordinator), and Team slots (`1×–5×` per role and tier across all seven
  * task-taking roles). It starts filled in from the host's Default Team and Default Counsel, each on
  * its own: what the person touched first stays as they left it.

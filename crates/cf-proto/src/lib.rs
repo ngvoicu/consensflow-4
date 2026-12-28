@@ -73,7 +73,7 @@ pub use routines::{
     ROUTINE_TIMEOUT_MIN_MINUTES,
 };
 pub use rules::{
-    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, CONSENSUS_COORDINATOR,
+    check_rules_block, GlobalRules, GlobalRulesView, RoleRules, RoleRulesArchive, RuleSetView, CONSENSUS_COORDINATOR,
     GLOBAL_RULES_BLOCK_MAX_BYTES,
 };
 pub use specs::{

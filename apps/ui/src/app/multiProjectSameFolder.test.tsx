@@ -11,6 +11,7 @@ import type { HostEvent } from "../bindings/HostEvent";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import { NewProjectDialog, ProjectSettingsDialog, RemoveProjectDialog } from "./ProjectDialogs";
@@ -126,6 +127,8 @@ function host(listed: ProjectView[]) {
             },
             read: "r.1",
           });
+        case "ruleSetsList":
+          return board(ruleSetsReply(OFFERED_SETS));
         case "projectStart":
           return board({ reply: "projectStarted", project: project("started", { dir: call.dir }), chief_failed: null, not_started: [] });
         case "nativeSpecList":

@@ -3,7 +3,7 @@ import type { GlobalRules } from "./GlobalRules";
 import type { RoleRulesArchive } from "./RoleRulesArchive";
 
 /**
- * A thread's rules, or the Default rules, as the host holds them, with the most one block may hold.
+ * A thread's rules as the host holds them, with the most one block may hold.
  */
 export type GlobalRulesView = { rules: GlobalRules, 
 /**

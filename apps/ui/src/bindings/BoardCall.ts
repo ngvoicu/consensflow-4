@@ -34,13 +34,12 @@ import type { Tier } from "./Tier";
  */
 export type BoardCall = { "call": "projectLookup", dir: string, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectArchive" } | { "call": "projectRestore" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, sessions?: Array<MemberSessionSpec>, 
 /**
- * The rules its thread begins with, in place before any terminal starts; left out, a copy of
- * the Default rules ([`BoardCall::GlobalRulesGet`]).
+ * The rules its thread begins with, in place before any terminal starts; left out, none.
  */
 rules?: GlobalRules, } | { "call": "projectThreadStart", name: string, description?: string, fork: boolean, 
 /**
- * The rules it begins with, as [`BoardCall::ProjectStart`]'s. A fork has those of the thread it
- * is made from: given any, it is refused.
+ * The rules it begins with; left out, a copy of those of the thread it is made from, as they are
+ * now. A fork has those always: given any, it is refused.
  */
 rules?: GlobalRules, } | { "call": "projectRename", name: string, workspace?: boolean, } | { "call": "projectDescribe", description: string, } | { "call": "projectAutoQuotaRecovery", enabled: boolean, } | { "call": "projectRemove" } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
@@ -167,19 +166,7 @@ compact?: boolean,
 /**
  * Fetch one specific message in full under the same log authorization scope (`ITCS-01`).
  */
-message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "globalRulesGet" } | { "call": "globalRulesSet", 
-/**
- * The block for all roles: left out, it stays as it is; empty, it is cleared.
- */
-all?: string, 
-/**
- * Blocks for single roles, each role at most once; a role left out stays as it is.
- */
-roles?: Array<RoleRules>, 
-/**
- * The Consensus Coordinator's block: left out, it stays as it is; empty, it is cleared.
- */
-consensus_coordinator?: string, } | { "call": "threadRulesGet" } | { "call": "threadRulesSet", expected_revision: string | null, all: string, roles: Array<RoleRules>, consensus_coordinator: string, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "defaultCounselGet" } | { "call": "defaultCounselSet", config: DefaultCounsel, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
+message_id?: string, } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" } | { "call": "taskDelete", task_id: string, } | { "call": "tasksDeleteFinished" } | { "call": "specsTree" } | { "call": "specsFile", path: string, } | { "call": "ruleSetsList" } | { "call": "ruleSetSave", id: string | null, expected_revision: string | null, name: string, rules: GlobalRules, } | { "call": "ruleSetDelete", id: string, expected_revision: string, } | { "call": "threadRulesGet" } | { "call": "threadRulesSet", expected_revision: string | null, all: string, roles: Array<RoleRules>, consensus_coordinator: string, } | { "call": "defaultTeamGet" } | { "call": "defaultTeamSet", expected_revision: string | null, members: Array<MemberSpec>, } | { "call": "teamApplyDefault", slots: Array<TeamSlot> | null, } | { "call": "defaultCounselGet" } | { "call": "defaultCounselSet", config: DefaultCounsel, } | { "call": "questionDismiss", message_id: string, } | { "call": "messageApprove", message_id: string, body?: string, 
 /**
  * The revision of the draft the person reviewed ([`MessageView::revision`]); left out,
  * the draft as first written. Approval of any other revision is refused, and nothing is

@@ -1,27 +1,28 @@
-//! What the person sets for every project on this host: the Default rules, the Default Team and the
+//! What the person sets for every project on this host: the rule sets, the Default Team and the
 //! Default Counsel, with the harnesses and the models they choose from.
 
 use super::*;
 use crate::board::team::default_specs;
 
-/// The Default rules, or a thread's, as the window and `cf4 rules` are given them, with what names
-/// them, the cap on each block, the board's own built-in prompts, and any read-only Architect / Advisor
-/// rules backup.
+/// The most one block of rules may hold, as the window and `cf4 rules` are told it.
+fn block_max_bytes() -> u32 {
+    u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX)
+}
+
+/// A thread's rules as the window and `cf4 rules` are given them, with what names them, the cap on
+/// each block, the board's own built-in prompts, and any read-only Architect / Advisor rules backup.
 pub(super) fn rules_view(state: cf_ledger::GlobalRulesState) -> cf_proto::GlobalRulesView {
-    let block_max_bytes = u32::try_from(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES).unwrap_or(u32::MAX);
-    let built_in = Some(cf_engine::text::built_in_role_prompts());
     cf_proto::GlobalRulesView {
         revision: state.revision(),
         rules: state.rules,
-        block_max_bytes,
-        built_in,
+        block_max_bytes: block_max_bytes(),
+        built_in: Some(text::built_in_role_prompts()),
         architect_archive: state.architect_archive,
     }
 }
 
 impl BoardRuntime {
-    /// `Harnesses`, `Models`, and the calls on the Default rules, the Default Team and the Default
-    /// Counsel.
+    /// `Harnesses`, `Models`, and the calls on the rule sets, the Default Team and the Default Counsel.
     pub(super) fn settings_call(
         &self,
         running: &Running<'_>,
@@ -58,21 +59,30 @@ impl BoardRuntime {
                 let (listing, read) = self.models_of(&harness, refresh);
                 Ok(BoardReply::Models { harness, listing, read })
             }
-            // Project-less, like the specs defaults: the person's alone (the board refuses
-            // any member), for every project on this host.
-            BoardCall::GlobalRulesGet => {
-                let state = self.board.global_rules_state(caller)?;
-                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
+            BoardCall::RuleSetsList => Ok(BoardReply::RuleSets {
+                sets: self.board.rule_sets(caller)?,
+                block_max_bytes: block_max_bytes(),
+                built_in: Some(text::built_in_role_prompts()),
+            }),
+            // No thread there is holds a set, only a copy of one: nobody is told.
+            BoardCall::RuleSetSave { id, expected_revision, name, rules } => {
+                let (set, sets) =
+                    self.board.rule_set_save(caller, id.as_deref(), expected_revision.as_deref(), &name, &rules)?;
+                Ok(BoardReply::RuleSetSaved {
+                    set,
+                    sets,
+                    block_max_bytes: block_max_bytes(),
+                    built_in: Some(text::built_in_role_prompts()),
+                })
             }
-            BoardCall::GlobalRulesSet { all, roles, consensus_coordinator } => {
-                // Only what a new thread begins with: no brief there is holds them, and nobody is told.
-                let state = self.board.global_rules_set_state(
-                    caller,
-                    all.as_deref(),
-                    &roles,
-                    consensus_coordinator.as_deref(),
-                )?;
-                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
+            BoardCall::RuleSetDelete { id, expected_revision } => {
+                let sets = self.board.rule_set_delete(caller, &id, &expected_revision)?;
+                Ok(BoardReply::RuleSetDeleted {
+                    id,
+                    sets,
+                    block_max_bytes: block_max_bytes(),
+                    built_in: Some(text::built_in_role_prompts()),
+                })
             }
             BoardCall::DefaultTeamGet => {
                 let team = self.board.default_team(caller)?;

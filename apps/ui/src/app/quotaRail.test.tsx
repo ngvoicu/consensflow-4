@@ -20,6 +20,7 @@ import type { QuotaSourceView } from "../bindings/QuotaSourceView";
 import type { QuotaStatusView } from "../bindings/QuotaStatusView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
@@ -471,8 +472,8 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
         if (req.op === "quotaRefresh") {
           return { kind: "quotaStatus", view: structuredClone(view) };
         }
-        if (req.op === "board" && req.call.call === "globalRulesGet") {
-          return { kind: "board", reply: { reply: "globalRules", settings: { rules: { all: "", roles: [] }, blockMaxBytes: 2500 } } };
+        if (req.op === "board" && req.call.call === "ruleSetsList") {
+          return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
         }
         return { kind: "ok" };
       },

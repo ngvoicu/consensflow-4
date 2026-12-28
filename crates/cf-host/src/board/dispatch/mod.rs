@@ -439,8 +439,9 @@ impl BoardRuntime {
             | BoardCall::ProjectList => self.host_project_call(running, call, changes),
             BoardCall::Harnesses
             | BoardCall::Models { .. }
-            | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::RuleSetsList
+            | BoardCall::RuleSetSave { .. }
+            | BoardCall::RuleSetDelete { .. }
             | BoardCall::DefaultTeamGet
             | BoardCall::DefaultTeamSet { .. }
             | BoardCall::DefaultCounselGet
@@ -498,8 +499,9 @@ impl BoardRuntime {
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::Models { .. }
-            | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::RuleSetsList
+            | BoardCall::RuleSetSave { .. }
+            | BoardCall::RuleSetDelete { .. }
             | BoardCall::DefaultTeamGet
             | BoardCall::DefaultTeamSet { .. }
             | BoardCall::DefaultCounselGet

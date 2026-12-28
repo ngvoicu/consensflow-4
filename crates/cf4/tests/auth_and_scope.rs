@@ -629,23 +629,29 @@ fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     // Whose rules is always said: bare, it is refused before any host is asked.
     for args in [&["rules"][..], &["rules", "set", "worker", "Write tests first."]] {
         let refused = scene.cf4_fails(args);
-        assert!(refused.contains("--project <slug>") && refused.contains("--default"), "{refused}");
+        assert!(refused.contains("--project <slug>") && refused.contains("--set"), "{refused}");
     }
     let rules = |args: &[&str]| scene.cf4(&[&["--project", "demo", "rules"], args].concat());
     assert!(rules(&[]).starts_with(none));
     // The Chief, its terminal running (a member's change is carried out only from one), is
     // refused each: reading them, setting and clearing a block.
     scene.cf4_as_chief(&["board"]);
-    for args in [&[][..], &["show", "worker"], &["set", "worker", "Sneaky."], &["clear", "all"]] {
-        for whose in [&["--project", "demo", "rules"][..], &["rules", "--default"]] {
-            let args = [whose, args].concat();
-            let (ok, out, err) = scene.cf4_as_raw("chief", &args);
-            assert!(!ok && out.is_empty(), "{args:?}: {out}");
-            assert!(err.contains("only the person may"), "{args:?}: {err}");
-        }
+    scene.cf4(&["rules", "create", "House"]);
+    let of_a_set = [&["sets"][..], &["create", "Mine"], &["rename", "House", "Mine"], &["delete", "House"]];
+    for args in [&[][..], &["show", "worker"], &["set", "worker", "Sneaky."], &["clear", "all"]]
+        .into_iter()
+        .flat_map(|args| {
+            [&["--project", "demo", "rules"][..], &["rules", "--set", "House"]].map(|w| [w, args].concat())
+        })
+        .chain(of_a_set.map(|args| [&["rules"], args].concat()))
+        .chain([vec!["--project", "demo", "rules", "apply", "Marketing"]])
+    {
+        let (ok, out, err) = scene.cf4_as_raw("chief", &args);
+        assert!(!ok && out.is_empty(), "{args:?}: {out}");
+        assert!(err.contains("only the person may"), "{args:?}: {err}");
     }
-    let (ok, _, err) = scene.cf4_as_raw("w1", &["rules", "--default"]);
-    assert!(!ok && err.contains("only the person may read the Default rules"), "{err}");
+    let (ok, _, err) = scene.cf4_as_raw("w1", &["rules", "sets"]);
+    assert!(!ok && err.contains("only the person may use the rule sets"), "{err}");
     assert!(rules(&[]).starts_with(none), "a member's call changed nothing");
 
     // Set inline, and shown back as it was set.
@@ -663,7 +669,7 @@ fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     let piped = with_input(from_stdin, b"Delegate first.\n");
     assert!(piped.success(), "{piped:?}");
     let json: serde_json::Value = serde_json::from_str(&rules(&["--json"])).unwrap();
-    assert_eq!(json["reply"], "globalRules");
+    assert_eq!(json["reply"], "threadRules");
     assert_eq!(json["settings"]["rules"]["all"], "Use British spelling.");
     assert_eq!(
         json["settings"]["rules"]["roles"][0],
@@ -725,12 +731,12 @@ fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     assert_eq!(brief.matches(shared_rule).count(), 1, "{brief}");
     assert!(!brief.contains("User's rules") && !brief.contains("<user_rules>"), "{brief}");
     assert!(rules(&[]).starts_with(none));
-    // The Default rules are another matter: set, they change nothing of this thread.
-    let set = scene.cf4(&["rules", "--default", "set", "worker", "Ask first."]);
+    // A rule set is another matter: changed, it changes nothing of this thread.
+    let set = scene.cf4(&["rules", "--set", "House", "set", "worker", "Ask first."]);
     assert_eq!(
         set,
-        "Default rules for worker set · 10 of 2500 bytes\nAsk first.\n\
-         Only a project or thread started from now on begins with them.\n"
+        "Rules of the set \"House\" for worker set · 10 of 2500 bytes\nAsk first.\n\
+         No thread changes with it. Give it to a thread with: cf4 rules --project <slug> apply \"House\"\n"
     );
     assert!(rules(&[]).starts_with(none));
     assert_eq!(role(), brief);
@@ -738,6 +744,76 @@ fn a_threads_rules_are_the_persons_alone_and_reach_its_members_role_briefs() {
     let refused = scene.cf4_fails(&["--project", "demo", "rules", "set", "all", &"x".repeat(2501)]);
     assert!(refused.contains("at most 2500 bytes"), "{refused}");
     assert!(rules(&[]).starts_with(none));
+}
+
+/// The rule sets through `cf4`: listed, copied, changed, given to a thread there is and to new ones, each
+/// a copy of its own, renamed and deleted.
+#[test]
+fn rule_sets_are_kept_by_name_and_given_to_threads_as_copies() {
+    let scene = Scene::new(Door::TypedLine);
+    let listed = scene.cf4(&["rules", "sets"]);
+    assert!(listed.contains("Software engineering  [software]") && listed.contains("Marketing  [marketing]"));
+    assert_eq!(scene.cf4(&["rules", "list"]), listed);
+    let rules_of = |whose: &[&str]| -> serde_json::Value {
+        let json: serde_json::Value =
+            serde_json::from_str(&scene.cf4(&[&["--json", "rules"], whose].concat())).unwrap();
+        json.get("rules").or_else(|| json["settings"].get("rules")).unwrap().clone()
+    };
+
+    // One that comes with ConsensFlow is read and copied, never changed.
+    let software = rules_of(&["--set", "software"]);
+    assert!(software["all"].as_str().unwrap().starts_with("- Prefer the simplest solution"), "{software}");
+    for args in [
+        &["--set", "Marketing", "set", "all", "Mine."][..],
+        &["--set", "marketing", "clear", "all"],
+        &["rename", "Marketing", "Mine"],
+        &["delete", "Marketing"],
+    ] {
+        let refused = scene.cf4_fails(&[&["rules"], args].concat());
+        assert!(refused.contains("Marketing comes with ConsensFlow"), "{args:?}: {refused}");
+    }
+    scene.cf4(&["rules", "create", "My House", "--from", "Software engineering"]);
+    assert_eq!(rules_of(&["--set", "my house"]), software);
+    let refused = scene.cf4_fails(&["rules", "create", "MY HOUSE"]);
+    assert!(refused.contains("there is a rule set called \"MY HOUSE\" already"), "{refused}");
+    scene.cf4(&["rules", "--set", "My House", "set", "worker", "Test first."]);
+    let shown = scene.cf4(&["rules", "--set", "My House", "show", "worker"]);
+    assert_eq!(shown, "Rules of the set \"My House\" for worker · 11 of 2500 bytes\nTest first.\n");
+    let mine = rules_of(&["--set", "My House"]);
+
+    // Given to the thread in place of all it had; a thread beside it begins with a copy of those, or with
+    // the set named, or with none.
+    scene.cf4(&["--project", "demo", "rules", "set", "consensus-coordinator", "Say who agreed."]);
+    let applied = scene.cf4(&["--project", "demo", "rules", "apply", "My House"]);
+    assert!(applied.starts_with("The thread has a copy of the rule set \"My House\" now"), "{applied}");
+    assert_eq!(rules_of(&["--project", "demo"]), mine);
+    for (name, rules) in [("Same", &[][..]), ("Told", &["--rules", "marketing"]), ("Bare", &["--rules", "none"])] {
+        scene.cf4(&[&["--project", "demo", "project", "thread", name], rules].concat());
+    }
+    let marketing = rules_of(&["--set", "Marketing"]);
+    assert_eq!(rules_of(&["--project", "demo-same"]), mine);
+    assert_eq!(rules_of(&["--project", "demo-told"]), marketing);
+    assert!(scene.cf4(&["--project", "demo-bare", "rules"]).starts_with("No rules set"));
+    let add = |name: &str, rules: &[&str]| {
+        let args = ["project", "add", "--new", "--name", name, "--harness", "scripted"];
+        scene.cf4_raw(&[&args, rules].concat())
+    };
+    assert!(add("Shop", &["--rules", "Marketing"]).0);
+    assert!(add("Plain", &[]).0);
+    assert_eq!(rules_of(&["--project", "shop"]), marketing);
+    assert!(scene.cf4(&["--project", "plain", "rules"]).starts_with("No rules set"));
+    let (ok, _, why) = add("Other", &["--rules", "Nobody's"]);
+    assert!(!ok && why.contains("there is no rule set \"Nobody's\""), "{why}");
+    assert!(!scene.cf4(&["project", "list"]).contains("Other"), "nothing was started");
+
+    // Renamed and deleted, it leaves the threads that were given it as they are.
+    scene.cf4(&["rules", "rename", "My House", "Home"]);
+    assert_eq!(rules_of(&["--set", "Home"]), mine);
+    scene.cf4(&["rules", "delete", "Home"]);
+    assert_eq!(scene.cf4(&["rules", "sets"]), listed);
+    assert_eq!(rules_of(&["--project", "demo"]), mine);
+    scene.cf4(&["--project", "demo", "rules", "apply", "none"]);
+    assert!(scene.cf4(&["--project", "demo", "rules"]).starts_with("No rules set"));
 }
 
 #[test]
@@ -748,10 +824,10 @@ fn shared_built_in_rule_reaches_every_role_via_cli_and_mcp_with_no_rules() {
                        correct mistakes explicitly.";
     assert!(scene.cf4(&["--project", "demo", "rules"]).starts_with("No rules set"));
 
-    // Settings JSON (`cf4 --json rules --default`): the shared rule appears once in `builtIn.all` and
-    // in none of the role blocks.
-    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "--default"])).unwrap();
-    let built_in = &json["settings"]["builtIn"];
+    // As JSON (`cf4 --json rules sets`): the shared rule appears once in `built_in.all` and in none of the
+    // role blocks.
+    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "sets"])).unwrap();
+    let built_in = &json["built_in"];
     assert_eq!(built_in["all"].as_str().map(|s| s.matches(shared_rule).count()), Some(1), "{built_in}");
     let role_entries = built_in["roles"].as_array().unwrap();
     assert_eq!(role_entries.len(), cf_proto::MemberRole::ALL.len());
@@ -833,10 +909,10 @@ fn a_running_chief_is_given_its_new_rules_with_its_next_read_and_is_not_written_
 fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json() {
     let scene = Scene::new(Door::TypedLine);
     let cf4 = env!("CARGO_BIN_EXE_cf4");
-    // `cf4 rules --default set <block> -` with stdin from `file`, to `socket`.
+    // `cf4 rules --project demo set <block> -` with stdin from `file`, to `socket`.
     let piped = |block: &str, file: &std::path::Path, socket: &std::path::Path| {
         let from_stdin = without_inherited_cf4(Program::new(cf4))
-            .args(["rules", "--default", "set", block, "-"])
+            .args(["rules", "--project", "demo", "set", block, "-"])
             .env("CF4_SOCKET", socket)
             .cwd(&scene.project);
         with_input(from_stdin, &std::fs::read(file).unwrap())
@@ -851,22 +927,22 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     let padded = scene.root.join("padded.md");
     std::fs::write(&padded, format!("{}x", " ".repeat(2 * 1024 * 1024 - 1))).unwrap();
     assert_eq!(std::fs::metadata(&padded).unwrap().len(), 2 * 1024 * 1024);
-    let set = scene.cf4(&["rules", "--default", "set", "all", "--file", &padded.to_string_lossy()]);
-    assert!(set.starts_with("Default rules for all (every role) set · 1 of 2500 bytes\nx\n"), "{set}");
+    let set = scene.cf4(&["rules", "--project", "demo", "set", "all", "--file", &padded.to_string_lossy()]);
+    assert!(set.starts_with("Rules for all (every role) set · 1 of 2500 bytes\nx\n"), "{set}");
     let done = piped("designer", &padded, &scene.host.socket);
     assert!(done.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    scene.cf4(&["rules", "--default", "set", "worker", "Write tests first."]);
+    scene.cf4(&["rules", "--project", "demo", "set", "worker", "Write tests first."]);
 
     // One block as JSON is that block alone; every block keeps the host's whole reply.
     let one: serde_json::Value =
-        serde_json::from_str(&scene.cf4(&["--json", "rules", "--default", "show", "worker"])).unwrap();
+        serde_json::from_str(&scene.cf4(&["--json", "rules", "--project", "demo", "show", "worker"])).unwrap();
     assert_eq!(one, serde_json::json!({ "block": "worker", "text": "Write tests first.", "blockMaxBytes": 2500 }));
     let designer: serde_json::Value =
-        serde_json::from_str(&scene.cf4(&["--json", "rules", "--default", "show", "designer"])).unwrap();
+        serde_json::from_str(&scene.cf4(&["--json", "rules", "--project", "demo", "show", "designer"])).unwrap();
     assert_eq!(designer["text"], "x");
-    for every in [&["--json", "rules", "--default"][..], &["--json", "rules", "--default", "show"]] {
+    for every in [&["--json", "rules", "--project", "demo"][..], &["--json", "rules", "--project", "demo", "show"]] {
         let every: serde_json::Value = serde_json::from_str(&scene.cf4(every)).unwrap();
-        assert_eq!(every["reply"], "globalRules");
+        assert_eq!(every["reply"], "threadRules");
         assert_eq!(every["settings"]["rules"]["all"], "x");
         assert_eq!(every["settings"]["rules"]["roles"].as_array().map(Vec::len), Some(2), "{every}");
     }
@@ -878,7 +954,7 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     let nowhere = scene.root.join("no-host.sock");
     let too_long = "Rules for all roles: A rules block may hold at most 2500 bytes (UTF-8); this one holds 2501.";
     let from_file = without_inherited_cf4(Program::new(cf4))
-        .args(["rules", "--default", "set", "all", "--file", &over.to_string_lossy()])
+        .args(["rules", "--project", "demo", "set", "all", "--file", &over.to_string_lossy()])
         .env("CF4_SOCKET", &nowhere)
         .cwd(&scene.project)
         .output()
@@ -889,9 +965,10 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     // Only whitespace, written, piped or from a file: one refusal, with how to empty a block.
     let blank = scene.root.join("blank.md");
     std::fs::write(&blank, " \r\n\t\n ").unwrap();
-    let empty = "the rules' text is empty after trimming; to remove the block use: cf4 rules --default clear worker";
+    let empty =
+        "the rules' text is empty after trimming; to remove the block use: cf4 rules --project <slug> clear worker";
     let written = without_inherited_cf4(Program::new(cf4))
-        .args(["rules", "--default", "set", "worker", "  "])
+        .args(["rules", "--project", "demo", "set", "worker", "  "])
         .env("CF4_SOCKET", &scene.host.socket)
         .cwd(&scene.project)
         .output()
@@ -899,7 +976,7 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     refused_with(&written, empty);
     refused_with(&piped("worker", &blank, &scene.host.socket), empty);
     let from_file = without_inherited_cf4(Program::new(cf4))
-        .args(["rules", "--default", "set", "worker", "--file", &blank.to_string_lossy()])
+        .args(["rules", "--project", "demo", "set", "worker", "--file", &blank.to_string_lossy()])
         .env("CF4_SOCKET", &scene.host.socket)
         .cwd(&scene.project)
         .output()
@@ -907,12 +984,12 @@ fn rules_text_is_checked_before_it_is_sent_and_one_block_is_shown_alone_as_json(
     refused_with(&from_file, empty);
     // Nothing was changed by any of them.
     assert_eq!(
-        scene.cf4(&["rules", "--default", "show", "worker"]),
-        "Default rules for worker · 18 of 2500 bytes\nWrite tests first.\n"
+        scene.cf4(&["rules", "--project", "demo", "show", "worker"]),
+        "Rules for worker · 18 of 2500 bytes\nWrite tests first.\n"
     );
     assert_eq!(
-        scene.cf4(&["rules", "--default", "show", "all"]),
-        "Default rules for all (every role) · 1 of 2500 bytes\nx\n"
+        scene.cf4(&["rules", "--project", "demo", "show", "all"]),
+        "Rules for all (every role) · 1 of 2500 bytes\nx\n"
     );
 }
 
@@ -1684,66 +1761,4 @@ fn member_mcp_never_person() {
     assert_eq!((exit, said.as_str()), (2, ""), "{err}");
     assert!(err.contains("cf4 mcp member takes no --project"), "{err}");
     assert_eq!(scene.board().tasks.len(), 1);
-}
-
-#[test]
-fn the_architect_advisor_legacy_rules_transition_and_backup_work_through_cf4() {
-    // `[OE-09]` end to end: legacy `architect` + `advisor` rules transition once on host open so
-    // active `architect` starts empty, both originals remain readable as a read-only backup via
-    // `cf4 rules --default`, as text and as JSON (never readable by members), setting and clearing `architect`
-    // works immediately like any other role, and `cf4 rules resolve` is gone.
-    use cf_proto::{MemberRole, RoleRules};
-
-    let mut scene = Scene::new(Door::TypedLine);
-    scene.member_tiered("ar1", "architect", "standard", &[]);
-    let block = |role, text: &str| RoleRules { role, text: text.to_owned() };
-    store_of(&scene)
-        .global_rules_patch_state(
-            None,
-            &[block(MemberRole::Architect, "Design first."), block(MemberRole::Advisor, "Advise only.")],
-            None,
-        )
-        .unwrap();
-
-    // Restart host so `Ledger::prepared` runs the one-time legacy transition atomically.
-    scene.host.stop();
-    scene.host = Host::start(
-        &scene.root,
-        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
-    );
-
-    let shown = scene.cf4(&["rules", "--default"]);
-    assert!(shown.starts_with("No Default rules set"), "{shown}");
-    for said in
-        ["Saved backup of previous Architect / Advisor rules (read-only, inactive):", "Design first.", "Advise only."]
-    {
-        assert!(shown.contains(said), "{said}: {shown}");
-    }
-    assert!(!shown.contains("conflict") && !shown.contains("cf4 rules resolve"), "{shown}");
-
-    let json: serde_json::Value = serde_json::from_str(&scene.cf4(&["--json", "rules", "--default"])).unwrap();
-    assert_eq!(json["settings"]["architectArchive"]["architect"], "Design first.");
-    assert_eq!(json["settings"]["architectArchive"]["advisor"], "Advise only.");
-
-    // Members cannot read the Default rules and receive zero leaked archive text.
-    let (ok, out, err) = scene.cf4_as_raw("ar1", &["rules", "--default"]);
-    assert!(!ok && out.is_empty() && !err.contains("Design first.") && !err.contains("Advise only."), "{err}");
-
-    // Setting and clearing `architect` work immediately while preserving backup.
-    let saved = scene.cf4(&["rules", "--default", "set", "architect", "Unified architect guidance."]);
-    assert!(saved.contains("Default rules for architect (Architect / Advisor) set"), "{saved}");
-    let after_set = scene.cf4(&["rules", "--default", "show", "architect"]);
-    assert!(after_set.contains("Unified architect guidance."), "{after_set}");
-    assert!(after_set.contains("Saved backup of previous Architect / Advisor rules (read-only, inactive):"));
-    assert!(after_set.contains("Design first.") && after_set.contains("Advise only."));
-
-    let cleared = scene.cf4(&["rules", "--default", "clear", "architect"]);
-    assert!(cleared.contains("Default rules for architect (Architect / Advisor) cleared."), "{cleared}");
-    let after_clear = scene.cf4(&["rules", "--default", "show", "architect"]);
-    assert!(after_clear.contains("No Default rules set for architect"), "{after_clear}");
-    assert!(after_clear.contains("Design first.") && after_clear.contains("Advise only."));
-
-    // Removed subcommand is rejected cleanly.
-    let gone = scene.cf4_fails(&["rules", "--default", "resolve", "--keep-architect", "--token", "tok"]);
-    assert!(!gone.is_empty());
 }

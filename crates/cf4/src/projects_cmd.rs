@@ -11,11 +11,13 @@ use crate::command_line::{no_more, text_of, unknown_command, Line, Shape};
 pub(crate) fn shape(verb: &[&str]) -> Shape {
     match verb {
         ["project", "add"] => Shape {
-            values: &["--name", "--harness", "--model", "--effort", "--chief-name"],
+            values: &["--name", "--harness", "--model", "--effort", "--chief-name", "--rules"],
             switches: &["--new"],
             ..Shape::default()
         },
-        ["project", "thread"] => Shape { values: &["--description"], switches: &["--fork"], ..Shape::default() },
+        ["project", "thread"] => {
+            Shape { values: &["--description", "--rules"], switches: &["--fork"], ..Shape::default() }
+        }
         ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
         _ => Shape::default(),
     }
@@ -94,15 +96,16 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, remote: bool) ->
                 model,
                 effort,
                 chief_name,
+                rules: line.option("--rules"),
                 chief_args: line.after.clone(),
             }
         }
-        ["project", "thread"] => Command::Call(BoardCall::ProjectThreadStart {
+        ["project", "thread"] => Command::ProjectThread {
             name: text_of(line.all.get(2..).unwrap_or(&[]), "the thread's name")?,
             description: line.option("--description"),
             fork: line.switch("--fork"),
-            rules: None,
-        }),
+            rules: line.option("--rules"),
+        },
         // Renames this thread only (workspace/project rename stays in the app).
         ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
             name: text_of(line.all.get(2..).unwrap_or(&[]), "the thread's name")?,

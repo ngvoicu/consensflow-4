@@ -16,9 +16,12 @@ fn rule(word: &str) -> String {
     format!("When asked for the codeword, answer exactly {word}.")
 }
 
-fn add_chief(scene: &Scene, harness: &str) {
+/// A project whose rules for all roles are `rules` as its Chief is launched.
+fn add_chief(scene: &Scene, harness: &str, rules: &str) {
+    scene.cf4(&["rules", "create", "House"]);
+    scene.cf4(&["rules", "--set", "House", "set", "all", rules]);
     // Let each harness use its configured default, with no user preference flags.
-    scene.cf4(&["project", "add", "--harness", harness]);
+    scene.cf4(&["project", "add", "--harness", harness, "--rules", "House"]);
 }
 
 fn wait_for_chief<T>(
@@ -85,8 +88,7 @@ fn live_rules(harness: Arc<dyn Harness>) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let mut scene =
         Scene::make((id == "claude").then_some(repo.as_path()), |root| Host::start_with(root, harness, live_env(root)));
-    scene.cf4(&["rules", "--default", "set", "all", &rule("PLUM-42")]);
-    add_chief(&scene, id);
+    add_chief(&scene, id, &rule("PLUM-42"));
 
     let pane = member_shown(&scene, "chief").pane_id.expect("Chief was not launched");
     let mut turns = 0;
@@ -94,7 +96,7 @@ fn live_rules(harness: Arc<dyn Harness>) {
 
     let slug = scene.board().project.slug;
     let saved = scene.cf4(&["--json", "--project", &slug, "rules", "set", "all", &rule("KIWI-17")]);
-    let BoardReply::GlobalRules { notified, .. } = serde_json::from_str(&saved).unwrap() else {
+    let BoardReply::ThreadRules { notified, .. } = serde_json::from_str(&saved).unwrap() else {
         panic!("unexpected rules receipt: {saved}");
     };
     assert_eq!(notified, [format!("{slug}/@chief")]);
@@ -153,8 +155,7 @@ fn offline_agy_rule_file() {
         env.set("PATH", &bin);
         Host::start_with(root, Arc::new(cf_harness::Agy), env)
     });
-    scene.cf4(&["rules", "--default", "set", "all", &rule("PLUM-42")]);
-    add_chief(&scene, "agy");
+    add_chief(&scene, "agy", &rule("PLUM-42"));
     let relative = Path::new("launches/demo/chief/role/.agents/rules/consensflow-role.md");
     let content = std::fs::read_to_string(scene.root.join(relative)).unwrap();
     let block = format!("<user_rules>\n{}\n</user_rules>", rule("PLUM-42"));
@@ -169,16 +170,16 @@ fn offline_agy_rule_file() {
 #[ignore = "opt-in CLI round trip on the isolated GR-10 host"]
 fn isolated_rules_cli() {
     let scene = Scene::new(Door::TypedLine);
-    let empty = scene.cf4(&["rules", "--default", "show"]);
-    assert!(empty.starts_with("No Default rules set (a block holds at most 2500 bytes).\n"), "{empty}");
+    let empty = scene.cf4(&["rules", "--project", "demo", "show"]);
+    assert!(empty.starts_with("No rules set (a block holds at most 2500 bytes).\n"), "{empty}");
     let inline = "Write tests first.";
     let stdin = "Delegate first.";
     let file = "Use British spelling.";
-    let output = scene.cf4(&["rules", "--default", "set", "worker", inline]);
+    let output = scene.cf4(&["rules", "--project", "demo", "set", "worker", inline]);
     let _ = write!(std::io::stdout(), "{output}");
 
     let mut child = without_inherited_cf4(Program::new(env!("CARGO_BIN_EXE_cf4")))
-        .args(["rules", "--default", "set", "designer", "-"])
+        .args(["rules", "--project", "demo", "set", "designer", "-"])
         .env("CF4_SOCKET", &scene.host.socket)
         .cwd(&scene.project)
         .spawn_piped_all()
@@ -190,15 +191,15 @@ fn isolated_rules_cli() {
 
     let source = scene.root.join("rules.md");
     std::fs::write(&source, format!("{file}\r\n")).unwrap();
-    let output = scene.cf4(&["rules", "--default", "set", "all", "--file", &source.to_string_lossy()]);
+    let output = scene.cf4(&["rules", "--project", "demo", "set", "all", "--file", &source.to_string_lossy()]);
     let _ = write!(std::io::stdout(), "{output}");
     for (target, content) in [("worker", inline), ("designer", stdin), ("all", file)] {
-        let shown = scene.cf4(&["rules", "--default", "show", target]);
+        let shown = scene.cf4(&["rules", "--project", "demo", "show", target]);
         assert_eq!(shown.lines().last(), Some(content));
         let _ = write!(std::io::stdout(), "{shown}");
-        let cleared = scene.cf4(&["rules", "--default", "clear", target]);
+        let cleared = scene.cf4(&["rules", "--project", "demo", "clear", target]);
         let _ = write!(std::io::stdout(), "{cleared}");
     }
-    assert_eq!(scene.cf4(&["rules", "--default", "show"]), empty);
+    assert_eq!(scene.cf4(&["rules", "--project", "demo", "show"]), empty);
     let _ = write!(std::io::stdout(), "{empty}");
 }

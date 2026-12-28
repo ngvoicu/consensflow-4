@@ -234,7 +234,13 @@ fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_n
         BoardCall::ProjectRename { name: name(), workspace: false },
         BoardCall::ProjectDescribe { description: "Mine".to_owned() },
         BoardCall::ProjectRemove,
-        BoardCall::GlobalRulesSet { all: Some(String::new()), roles: Vec::new(), consensus_coordinator: None },
+        BoardCall::RuleSetSave {
+            id: None,
+            expected_revision: None,
+            name: name(),
+            rules: cf_proto::GlobalRules::default(),
+        },
+        BoardCall::RuleSetDelete { id: name(), expected_revision: String::new() },
         BoardCall::ThreadRulesSet {
             expected_revision: None,
             all: String::new(),
@@ -284,7 +290,7 @@ fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_n
         },
         BoardCall::ForYou,
         BoardCall::ProjectList,
-        BoardCall::GlobalRulesGet,
+        BoardCall::RuleSetsList,
         BoardCall::ThreadRulesGet,
     ];
     for call in &looks {
@@ -2078,6 +2084,7 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         model: None,
         effort: None,
         chief_name: None,
+        rules: None,
         chief_args: Vec::new(),
     };
 
@@ -2099,6 +2106,7 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         ProjectAddArgs { effort: Some("low".to_owned()), ..req() },
         ProjectAddArgs { chief_name: Some("boss".to_owned()), ..req() },
         ProjectAddArgs { chief_args: vec!["--flag".to_owned()], ..req() },
+        ProjectAddArgs { rules: Some("Marketing".to_owned()), ..req() },
     ] {
         let mut calls = Vec::new();
         let err = run_project_add(bad, |call| {
@@ -2109,8 +2117,8 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         assert_eq!(calls, [BoardCall::ProjectLookup { dir: "/work/demo".to_owned() }]);
         assert_eq!(
             err.message(),
-            "project already exists in /work/demo; pass --new to create another project here, or omit Chief \
-                 options to look it up"
+            "project already exists in /work/demo; pass --new to create another project here, or omit the Chief \
+                 options and --rules to look it up"
         );
     }
 
@@ -2199,6 +2207,48 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         .unwrap();
     assert_eq!(calls.len(), 1);
     assert!(matches!(call, BoardCall::ProjectStart { ref members, .. } if members[0].name == "chief"));
+
+    // 7. --rules is found before anything is started: with a set there is not, nothing is.
+    let marketing = cf_proto::GlobalRules { all: "Be warm.".to_owned(), ..Default::default() };
+    let add = |rules: &str, calls: &mut Vec<BoardCall>| {
+        let req = ProjectAddArgs {
+            new_project: true,
+            harness: Some("pi".to_owned()),
+            rules: Some(rules.to_owned()),
+            ..req()
+        };
+        run_project_add(req, |call| {
+            calls.push(call.clone());
+            Ok(match call {
+                BoardCall::RuleSetsList => BoardReply::RuleSets {
+                    sets: vec![cf_proto::RuleSetView {
+                        id: "marketing".to_owned(),
+                        name: "Marketing".to_owned(),
+                        about: None,
+                        built_in: true,
+                        revision: None,
+                        rules: marketing.clone(),
+                    }],
+                    block_max_bytes: 2_500,
+                    built_in: None,
+                },
+                _ => BoardReply::ProjectStarted {
+                    project: project("demo-2"),
+                    chief_failed: None,
+                    not_started: Vec::new(),
+                },
+            })
+        })
+    };
+    let none = cf_proto::GlobalRules::default();
+    for (named, given) in [("MARKETING", &marketing), ("marketing", &marketing), ("none", &none)] {
+        let (call, _) = add(named, &mut Vec::new()).unwrap();
+        assert!(matches!(&call, BoardCall::ProjectStart { rules: Some(rules), .. } if rules == given), "{call:?}");
+    }
+    let mut calls = Vec::new();
+    let err = add("House", &mut calls).unwrap_err();
+    assert_eq!(calls, [BoardCall::RuleSetsList]);
+    assert_eq!(err.message(), "there is no rule set \"House\". There are: \"Marketing\"");
 }
 
 #[tokio::test]

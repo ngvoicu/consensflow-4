@@ -1,8 +1,8 @@
 import { useId, useState } from "react";
-import type { RuleKey } from "../globalRules";
-import { capitalize } from "../projectForms";
-import type { RulesChoice, RulesPick } from "../useRules";
+import { NO_RULES, type RuleKey } from "../globalRules";
+import { type RulesChoice, SAME } from "../useRules";
 import { OverLimit, RulesEditor } from "./RulesEditor";
+import { RuleSetOptions, RuleSetsUnread } from "./rulesParts";
 
 /** The rules a thread about to be started begins with: one pick, and all of them to read and edit where asked. */
 export function RulesPicker({ rules, disabled = false }: { rules: RulesChoice; disabled?: boolean | undefined }) {
@@ -15,16 +15,15 @@ export function RulesPicker({ rules, disabled = false }: { rules: RulesChoice; d
         <select
           id={`${id}-pick`}
           name="rules"
-          value={rules.picked}
+          value={rules.picked ?? ""}
           disabled={disabled}
           aria-describedby={`${id}-about`}
-          onChange={(event) => rules.pick(event.target.value as RulesPick)}
+          onChange={(event) => rules.pick(event.target.value)}
         >
-          {rules.options.map(({ pick, label }) => (
-            <option key={pick} value={pick}>
-              {label}
-            </option>
-          ))}
+          {rules.picked === null ? <option value="">{rules.setsRead.phase === "failed" ? "Pick one" : "Reading…"}</option> : null}
+          {rules.source ? <option value={SAME}>Same as {rules.source.label}</option> : null}
+          <RuleSetOptions sets={rules.sets} />
+          <option value={NO_RULES.id}>{NO_RULES.name}</option>
         </select>
         <button
           type="button"
@@ -39,17 +38,8 @@ export function RulesPicker({ rules, disabled = false }: { rules: RulesChoice; d
           {rules.about}
         </p>
       </div>
-      {/* The editor says it itself, where it is open. */}
-      {!rules.open && rules.read.phase === "failed" && !rules.ready ? (
-        <div className="rules-refusal">
-          <p className="dialog-refusal" role="alert">
-            {capitalize(rules.what)} could not be read: {rules.read.problem}
-          </p>
-          <button type="button" className="link-button" onClick={rules.read.reload}>
-            Try again
-          </button>
-        </div>
-      ) : null}
+      {/* The editor says it itself, where it is open and has nothing else to show. */}
+      {rules.setsRead.phase === "failed" && !(rules.open && rules.picked === null) ? <RuleSetsUnread {...rules.setsRead} /> : null}
       {rules.over.length > 0 ? (
         <OverLimit
           over={rules.over}

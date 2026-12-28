@@ -180,7 +180,7 @@ impl BoardRuntime {
             }),
             BoardCall::ThreadRulesGet => {
                 let state = board.thread_rules(caller, project)?;
-                Ok(BoardReply::GlobalRules { settings: rules_view(state), notified: Vec::new() })
+                Ok(BoardReply::ThreadRules { settings: rules_view(state), notified: Vec::new() })
             }
             BoardCall::ThreadRulesSet { expected_revision, all, roles, consensus_coordinator } => {
                 let rules = cf_proto::GlobalRules { all, roles, consensus_coordinator };
@@ -206,7 +206,7 @@ impl BoardRuntime {
         let changed = |role: text::BriefRole| role.rules(&was.rules) != role.rules(&now.rules);
         let owed = self.owed_new_rules(project, changed, &mut changes.role_files)?;
         let notified = owed.into_iter().map(|name| format!("{}/@{name}", project.slug)).collect();
-        Ok(BoardReply::GlobalRules { settings: rules_view(now), notified })
+        Ok(BoardReply::ThreadRules { settings: rules_view(now), notified })
     }
 
     fn project_remove(&self, on: &OnProject<'_>, changes: &mut Changes) -> Result<BoardReply, BoardError> {

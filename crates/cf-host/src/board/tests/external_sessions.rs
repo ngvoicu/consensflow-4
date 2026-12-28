@@ -700,14 +700,14 @@ async fn imported_pi_launch_is_exact_and_never_retires_on_failure_or_force_new()
 exit 2"#,
     );
     let rt = runtime(&home);
-    rt.board
-        .ledger()
-        .global_rules_patch(
-            Some("Global marker"),
-            &[cf_proto::RoleRules { role: MemberRole::Chief, text: "Role marker".into() }],
-        )
-        .unwrap();
-    rt.handle(None, None, None, None, project_start(&home, "saved")).unwrap();
+    let mut start = project_start(&home, "saved");
+    let BoardCall::ProjectStart { rules, .. } = &mut start else { unreachable!() };
+    *rules = Some(cf_proto::GlobalRules {
+        all: "Global marker".into(),
+        roles: vec![cf_proto::RoleRules { role: MemberRole::Chief, text: "Role marker".into() }],
+        consensus_coordinator: String::new(),
+    });
+    rt.handle(None, None, None, None, start).unwrap();
     let ledger = rt.board.ledger();
     let member = ledger.member_by_name(1, "chief").unwrap().unwrap();
     let key = PaneKey::own(member.id);

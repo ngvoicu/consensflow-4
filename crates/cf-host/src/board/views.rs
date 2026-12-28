@@ -1015,7 +1015,16 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::TasksDeleted { deleted, kept } => BoardReply::TasksDeleted { deleted, kept },
         BoardReply::SpecsTree { tree } => BoardReply::SpecsTree { tree },
         BoardReply::SpecsFile { file } => BoardReply::SpecsFile { file },
-        BoardReply::GlobalRules { settings, notified } => BoardReply::GlobalRules { settings, notified },
+        BoardReply::ThreadRules { settings, notified } => BoardReply::ThreadRules { settings, notified },
+        BoardReply::RuleSets { sets, block_max_bytes, built_in } => {
+            BoardReply::RuleSets { sets, block_max_bytes, built_in }
+        }
+        BoardReply::RuleSetSaved { set, sets, block_max_bytes, built_in } => {
+            BoardReply::RuleSetSaved { set, sets, block_max_bytes, built_in }
+        }
+        BoardReply::RuleSetDeleted { id, sets, block_max_bytes, built_in } => {
+            BoardReply::RuleSetDeleted { id, sets, block_max_bytes, built_in }
+        }
         BoardReply::DefaultTeam { members, revision } => BoardReply::DefaultTeam { members, revision },
         BoardReply::DefaultTeamSaved { members, revision, updated_projects } => {
             BoardReply::DefaultTeamSaved { members, revision, updated_projects }

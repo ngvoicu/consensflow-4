@@ -1,4 +1,5 @@
 use super::*;
+use crate::rules_cmd::{RulesBlock, RulesOf};
 use crate::team_cmd::utc_ms_of;
 use cf_proto::{
     BrowserAction, BrowserScrollDirection, BrowserTarget, MemberRole, MemoryContribution, MemoryKind, MemoryTopic,
@@ -122,19 +123,24 @@ fn a_project_is_archived_and_restored_with_nothing_more() {
 
 #[test]
 fn a_thread_is_asked_for_by_name_and_forked_only_when_said() {
-    let thread = |name: &str, description: Option<&str>, fork| BoardCall::ProjectThreadStart {
+    let command = |line: &[&str]| parsed(line).unwrap().command;
+    let thread = |name: &str, description: Option<&str>, fork| Command::ProjectThread {
         name: name.to_owned(),
         description: description.map(str::to_owned),
         fork,
         rules: None,
     };
-    assert_eq!(call(&["project", "thread", "Billing"]), thread("Billing", None, false));
-    assert_eq!(call(&["project", "thread", "Billing", "page", "--fork"]), thread("Billing page", None, true));
+    assert_eq!(command(&["project", "thread", "Billing"]), thread("Billing", None, false));
+    assert_eq!(command(&["project", "thread", "Billing", "page", "--fork"]), thread("Billing page", None, true));
+    assert!(matches!(
+        command(&["project", "thread", "Billing", "--rules", "My House"]),
+        Command::ProjectThread { rules: Some(rules), fork: false, .. } if rules == "My House"
+    ));
     let named = ["project", "thread", "Billing", "--project", "site", "--description", "Invoices first"];
     let named = parsed(&named).unwrap();
     assert_eq!(
         (named.project.as_deref(), named.command),
-        (Some("site"), Command::Call(thread("Billing", Some("Invoices first"), false)))
+        (Some("site"), thread("Billing", Some("Invoices first"), false))
     );
     assert_eq!(parsed(&["project", "thread", "--fork"]).unwrap_err(), "the thread's name is missing");
     assert!(parsed(&["project", "thread", "Billing", "--workspace"]).is_err());
@@ -489,6 +495,7 @@ fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
             model: None,
             effort: None,
             chief_name: None,
+            rules: None,
             chief_args: Vec::new(),
         }
     );
@@ -502,6 +509,7 @@ fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
             model: None,
             effort: None,
             chief_name: None,
+            rules: None,
             chief_args: Vec::new(),
         }
     );
@@ -521,6 +529,8 @@ fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
             "gemini-4-neon-xhigh",
             "--effort",
             "high",
+            "--rules",
+            "Marketing",
             "--",
             "--flag",
             "v",
@@ -533,6 +543,7 @@ fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
             model: Some("gemini-4-neon-xhigh".to_owned()),
             effort: Some("high".to_owned()),
             chief_name: Some("boss".to_owned()),
+            rules: Some("Marketing".to_owned()),
             chief_args: vec!["--flag".to_owned(), "v".to_owned()],
         }
     );
@@ -1022,10 +1033,11 @@ fn where_and_how_are_said_anywhere_on_the_line() {
     assert!(parsed(&["board", "--project"]).is_err());
 }
 
-/// `cf4 rules` names whose rules they are, a thread's (`--project`) or the Default ones
-/// (`--default`): bare, or with both, it is refused with both ways, and nothing is sent.
+/// `cf4 rules` names whose rules they are, a thread's (`--project`) or a rule set's (`--set`): bare, or
+/// with both, it is refused with both ways, and nothing is sent. `--default`, which there was, says what
+/// stands in its place.
 #[test]
-fn rules_are_a_threads_or_the_default_ones_and_never_guessed() {
+fn rules_are_a_threads_or_a_sets_and_never_guessed() {
     for line in [
         &["rules"][..],
         &["rules", "show"],
@@ -1037,16 +1049,36 @@ fn rules_are_a_threads_or_the_default_ones_and_never_guessed() {
     ] {
         let refused = parsed(line).unwrap_err();
         assert!(
-            refused.contains("cf4 rules --project <slug>") && refused.contains("cf4 rules --default"),
+            refused.contains("cf4 rules --project <slug>") && refused.contains("cf4 rules --set"),
             "{line:?}: {refused}"
         );
-        let both = [&["--project", "demo", "--default"], line].concat();
+        let at = line.iter().position(|word| *word == "rules").unwrap() + 1;
+        let both = [&["--project", "demo"], &line[..at], &["--set", "House"], &line[at..]].concat();
         assert!(parsed(&both).unwrap_err().contains("not both"), "{line:?}");
     }
+    for line in [
+        &["rules", "--default"][..],
+        &["--default", "rules", "show"],
+        &["--project", "demo", "rules", "--default"],
+        &["rules", "--default", "set", "all", "Be brief."],
+        &["rules", "--default", "clear", "all"],
+        &["rules", "sets", "--default"],
+        &["rules", "create", "House", "--default"],
+    ] {
+        let refused = parsed(line).unwrap_err();
+        assert!(refused.contains("no Default rules any more"), "{line:?}: {refused}");
+        assert!(refused.contains("cf4 rules sets") && refused.contains("cf4 rules --set"), "{line:?}: {refused}");
+    }
     let command = |line: &[&str]| parsed(line).unwrap().command;
-    let shown = |of| Command::RulesShow { of, block: None };
-    for line in [&["--default", "rules"][..], &["rules", "--default"], &["rules", "show", "--default"]] {
-        assert_eq!(command(line), shown(RulesOf::Default), "{line:?}");
+    let shown = |of| Command::Rules(RulesCommand::Show { of, block: None });
+    // Before the command's second word or after it, with a space in the name or not.
+    for line in [
+        &["rules", "--set", "My House"][..],
+        &["rules", "--set=My House"],
+        &["rules", "--set", "My House", "show"],
+        &["rules", "show", "--set", "My House"],
+    ] {
+        assert_eq!(command(line), shown(RulesOf::Set("My House".to_owned())), "{line:?}");
     }
     for line in [&["--project", "demo", "rules"][..], &["rules", "--project", "demo"], &["rules", "--project=demo"]] {
         let read = parsed(line).unwrap();
@@ -1055,30 +1087,80 @@ fn rules_are_a_threads_or_the_default_ones_and_never_guessed() {
     let worker = RulesBlock::Role(MemberRole::Worker);
     assert_eq!(
         command(&["rules", "--project", "demo", "set", "worker", "Write tests first."]),
-        Command::RulesSet { of: RulesOf::Thread, block: worker, text: "Write tests first.".to_owned() }
+        Command::Rules(RulesCommand::Set { of: RulesOf::Thread, block: worker, text: "Write tests first.".to_owned() })
     );
     assert_eq!(
         command(&["rules", "--project", "demo", "clear", "worker"]),
-        Command::RulesSet { of: RulesOf::Thread, block: worker, text: String::new() }
+        Command::Rules(RulesCommand::Set { of: RulesOf::Thread, block: worker, text: String::new() })
     );
-    // `--help` asks for no rules at all.
-    assert_eq!(command(&["rules", "--help"]), Command::Help);
+    // Help asks for no rules at all.
+    for line in [&["rules", "--help"][..], &["rules", "-h"], &["rules", "sets", "-h"]] {
+        assert_eq!(command(line), Command::Help, "{line:?}");
+    }
+}
+
+/// The rule sets are listed, made, renamed, deleted and given to a thread by name, each with just the
+/// words it takes.
+#[test]
+fn rule_sets_are_named_by_the_commands_on_them() {
+    let command = |line: &[&str]| parsed(line).unwrap().command;
+    let word = |word: &str| word.to_owned();
+    for line in [["rules", "sets"], ["rules", "list"]] {
+        assert_eq!(command(&line), Command::Call(BoardCall::RuleSetsList));
+    }
+    let create = |from: Option<&str>| {
+        Command::Rules(RulesCommand::Create { name: word("My House"), from: from.map(str::to_owned) })
+    };
+    assert_eq!(command(&["rules", "create", "My House"]), create(None));
+    assert_eq!(command(&["rules", "create", "My House", "--from", "marketing"]), create(Some("marketing")));
+    assert_eq!(
+        command(&["rules", "rename", "My House", "Home"]),
+        Command::Rules(RulesCommand::Rename { set: word("My House"), name: word("Home") })
+    );
+    assert_eq!(command(&["rules", "delete", "Home"]), Command::Rules(RulesCommand::Delete { set: word("Home") }));
+    let apply = parsed(&["rules", "--project", "demo", "apply", "none"]).unwrap();
+    assert_eq!(
+        (apply.command, apply.project.as_deref()),
+        (Command::Rules(RulesCommand::Apply { set: word("none") }), Some("demo"))
+    );
+    for (line, said) in [
+        (&["rules", "apply", "House"][..], "cf4 rules --project <slug> apply"),
+        (&["--project", "demo", "rules", "apply"], "which rule set (its name or id) is missing"),
+        (&["--project", "demo", "rules", "apply", "My", "House"], "takes nothing more"),
+        (&["rules", "create"], "the new rule set's name is missing"),
+        (&["rules", "create", "My", "House"], "takes nothing more"),
+        (&["rules", "rename", "House"], "its new name is missing"),
+        (&["rules", "delete"], "which rule set (its name or id) is missing"),
+        (&["rules", "delete", "My", "House"], "takes nothing more"),
+        (&["rules", "sets", "House"], "takes nothing more"),
+        (&["rules", "delete", "--set", "House"], "--set"),
+        (&["--project", "demo", "rules", "sets"], "leave out --project"),
+        (&["--project", "demo", "rules", "list"], "leave out --project"),
+        (&["rules", "create", "House", "--project", "demo"], "leave out --project"),
+        (&["--project", "demo", "rules", "rename", "House", "Home"], "leave out --project"),
+        (&["--project", "demo", "rules", "delete", "House"], "leave out --project"),
+    ] {
+        let refused = parsed(line).unwrap_err();
+        assert!(refused.contains(said), "{line:?}: {refused}");
+    }
 }
 
 /// `cf4 rules`: every block or one shown, one block set (inline, from stdin or a file) or
 /// cleared; a word that names no block is refused with every one there is (`GR-07`).
 #[test]
 fn rules_name_one_block_and_take_its_text_inline_from_stdin_or_a_file() {
-    let of = RulesOf::Default;
-    let command = |line: &[&str]| parsed(&[&["--default"], line].concat()).unwrap().command;
-    let set = |block, text: &str| Command::RulesSet { of, block, text: text.to_owned() };
+    let of = || RulesOf::Set("House".to_owned());
+    let of_house = |line: &[&str]| parsed(&[&["rules", "--set", "House"], &line[1..]].concat());
+    let command = |line: &[&str]| of_house(line).unwrap().command;
+    let shown = |block| Command::Rules(RulesCommand::Show { of: of(), block });
+    let set = |block, text: &str| Command::Rules(RulesCommand::Set { of: of(), block, text: text.to_owned() });
     let (all, worker) = (RulesBlock::All, RulesBlock::Role(MemberRole::Worker));
-    assert_eq!(command(&["rules", "show"]), Command::RulesShow { of, block: None });
-    assert_eq!(command(&["rules", "show", "all"]), Command::RulesShow { of, block: Some(all) });
+    assert_eq!(command(&["rules", "show"]), shown(None));
+    assert_eq!(command(&["rules", "show", "all"]), shown(Some(all)));
     // As the person's other commands take them: as JSON, and on a saved remote machine.
-    let json = parsed(&["--json", "rules", "--default", "show", "worker"]).unwrap();
-    assert!(json.json && json.command == Command::RulesShow { of, block: Some(worker) });
-    let remote = parsed(&["--machine", "box", "rules", "--default", "set", "all", "Be brief."]).unwrap();
+    let json = parsed(&["--json", "rules", "--set", "House", "show", "worker"]).unwrap();
+    assert!(json.json && json.command == shown(Some(worker)));
+    let remote = parsed(&["--machine", "box", "rules", "--set", "House", "set", "all", "Be brief."]).unwrap();
     assert_eq!(remote.machine.as_deref(), Some("box"));
     assert_eq!(remote.command, set(all, "Be brief."));
 
@@ -1086,12 +1168,12 @@ fn rules_name_one_block_and_take_its_text_inline_from_stdin_or_a_file() {
     // Text that holds an option's name goes after `--`.
     assert_eq!(command(&["rules", "set", "all", "--", "--json", "is", "a", "word"]), set(all, "--json is a word"));
     // From stdin, or a file: read and put in its one block as the command runs.
-    let stdin = parsed(&["rules", "--default", "set", "chief", "-"]).unwrap();
+    let stdin = parsed(&["rules", "--set", "House", "set", "chief", "-"]).unwrap();
     assert_eq!(
         (stdin.command, stdin.text_source),
         (set(RulesBlock::Role(MemberRole::Chief), ""), Some(TextSource::Stdin))
     );
-    let file = parsed(&["rules", "--default", "set", "all", "--file", "rules.md"]).unwrap();
+    let file = parsed(&["rules", "--set", "House", "set", "all", "--file", "rules.md"]).unwrap();
     assert_eq!(file.text_source, Some(TextSource::File(PathBuf::from("rules.md"))));
     // Clearing is an empty block.
     assert_eq!(command(&["rules", "clear", "all"]), set(all, ""));
@@ -1110,66 +1192,13 @@ fn rules_name_one_block_and_take_its_text_inline_from_stdin_or_a_file() {
         (&["rules", "clear", "worker", "now"], "takes nothing more".to_owned()),
         (&["rules", "worker"], "cf4 has no command \"rules worker\"".to_owned()),
     ] {
-        let refused = parsed(&[&["--default"], line].concat()).unwrap_err();
+        let refused = of_house(line).unwrap_err();
         assert!(refused.contains(&said), "{line:?}: {refused}");
     }
     // The person's alone: no member is given a tool for them.
     for role in MemberRole::ALL {
         assert!(!crate::catalog::tool_names_for(role).iter().any(|tool| tool.contains("rules")), "{role:?}");
     }
-}
-
-/// The Default rules are sent one block at a time. A thread's are sent whole, as they were read
-/// with the one block changed, and named by the revision read.
-#[test]
-fn a_set_block_leaves_every_other_as_it_was() {
-    use cf_proto::{GlobalRules, GlobalRulesView, RoleRules};
-    let role = |role, text: &str| RoleRules { role, text: text.to_owned() };
-    let now = || GlobalRulesView {
-        revision: Some("rev-1".to_owned()),
-        rules: GlobalRules {
-            all: "Be brief.".to_owned(),
-            roles: vec![role(MemberRole::Chief, "Plan first."), role(MemberRole::Worker, "Test first.")],
-            consensus_coordinator: "Say who agreed.".to_owned(),
-        },
-        block_max_bytes: 2_500,
-        built_in: None,
-        architect_archive: None,
-    };
-    let sent = |block: RulesBlock, text: &str| {
-        let BoardCall::ThreadRulesSet { expected_revision, all, roles, consensus_coordinator } =
-            block.set_in_thread(now(), text.to_owned())
-        else {
-            panic!("expected ThreadRulesSet")
-        };
-        assert_eq!(expected_revision.as_deref(), Some("rev-1"));
-        GlobalRules { all, roles, consensus_coordinator }.canonical()
-    };
-    let GlobalRulesView { rules, .. } = now();
-    assert_eq!(sent(RulesBlock::All, ""), GlobalRules { all: String::new(), ..rules.clone() });
-    assert_eq!(
-        sent(RulesBlock::Role(MemberRole::Worker), "Run the tests."),
-        GlobalRules {
-            roles: vec![role(MemberRole::Chief, "Plan first."), role(MemberRole::Worker, "Run the tests.")],
-            ..rules.clone()
-        }
-    );
-    assert_eq!(
-        sent(RulesBlock::ConsensusCoordinator, "Name each."),
-        GlobalRules { consensus_coordinator: "Name each.".to_owned(), ..rules }
-    );
-
-    let one = |all: Option<&str>, roles, coordinator: Option<&str>| BoardCall::GlobalRulesSet {
-        all: all.map(str::to_owned),
-        roles,
-        consensus_coordinator: coordinator.map(str::to_owned),
-    };
-    assert_eq!(RulesBlock::All.set_default("x".to_owned()), one(Some("x"), Vec::new(), None));
-    assert_eq!(
-        RulesBlock::Role(MemberRole::Chief).set_default("x".to_owned()),
-        one(None, vec![role(MemberRole::Chief, "x")], None)
-    );
-    assert_eq!(RulesBlock::ConsensusCoordinator.set_default("x".to_owned()), one(None, Vec::new(), Some("x")));
 }
 
 /// `advisor` is part of the Architect / Advisor now: every role a command line takes refuses
@@ -1183,8 +1212,8 @@ fn the_advisor_role_is_refused_everywhere_with_where_its_work_went_and_stays_a_n
         &["task", "new", "Find", "--brief", "b", "--tier", "standard", "--role", "advisor"],
         &["task", "new", "Find", "--brief", "b", "--to", "ar1", "--role", "advisor"],
         &["task", "new", "Find", "--brief", "b", "--after", "T-3", "--role", "advisor"],
-        &["rules", "--default", "show", "advisor"],
-        &["rules", "--default", "set", "advisor", "Stay read-only."],
+        &["rules", "--set", "House", "show", "advisor"],
+        &["rules", "--set", "House", "set", "advisor", "Stay read-only."],
         &["rules", "--project", "demo", "set", "advisor", "--file", "rules.md"],
         &["rules", "--project", "demo", "clear", "advisor"],
     ] {
@@ -1211,8 +1240,11 @@ fn the_advisor_role_is_refused_everywhere_with_where_its_work_went_and_stays_a_n
         BoardCall::TaskNew { assignee: Some(ref to), role: None, .. } if to == "advisor"
     ));
     assert_eq!(
-        parsed(&["rules", "--default", "show", "architect"]).unwrap().command,
-        Command::RulesShow { of: RulesOf::Default, block: Some(RulesBlock::Role(MemberRole::Architect)) }
+        parsed(&["rules", "--project", "demo", "show", "architect"]).unwrap().command,
+        Command::Rules(RulesCommand::Show {
+            of: RulesOf::Thread,
+            block: Some(RulesBlock::Role(MemberRole::Architect))
+        })
     );
     // The help names no `advisor` role beside `architect`; Counsel stays the person's advisor.
     let roles_said = USAGE.lines().filter(|line| line.contains("architect")).collect::<Vec<_>>().join("\n");
@@ -1236,8 +1268,10 @@ fn rules_resolve_is_removed_and_no_member_has_rules_tools() {
 /// over what a block holds once trimmed, or nothing left at all (`clear` empties a block).
 #[test]
 fn rules_text_written_inline_is_normalized_and_checked_before_it_is_sent() {
-    let parsed = |line: &[&str]| parsed(&[&["--default"], line].concat());
-    let all = |text: &str| Command::RulesSet { of: RulesOf::Default, block: RulesBlock::All, text: text.to_owned() };
+    let parsed = |line: &[&str]| parsed(&[&["--project", "demo"], line].concat());
+    let all = |text: &str| {
+        Command::Rules(RulesCommand::Set { of: RulesOf::Thread, block: RulesBlock::All, text: text.to_owned() })
+    };
     assert_eq!(parsed(&["rules", "set", "all", "  Be brief.\r\n  "]).unwrap().command, all("Be brief."));
     let padded = format!("{}{}{}", " ".repeat(5_000), "x".repeat(2_500), "\n".repeat(5_000));
     assert_eq!(parsed(&["rules", "set", "all", &padded]).unwrap().command, all(&"x".repeat(2_500)));
@@ -1253,7 +1287,7 @@ fn rules_text_written_inline_is_normalized_and_checked_before_it_is_sent() {
     for line in [&["rules", "set", "worker", "   "][..], &["rules", "set", "worker", "--", " \t\r\n "]] {
         assert_eq!(
             parsed(line).unwrap_err(),
-            "the rules' text is empty after trimming; to remove the block use: cf4 rules --default clear worker"
+            "the rules' text is empty after trimming; to remove the block use: cf4 rules --project <slug> clear worker"
         );
     }
     assert_eq!(parsed(&["rules", "set", "worker"]).unwrap_err(), "the rules' text is missing");

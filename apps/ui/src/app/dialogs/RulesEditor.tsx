@@ -8,9 +8,9 @@ const count = new Intl.NumberFormat("en-US");
 
 /** What the editor says of the rules it holds, where they differ by whose they are. */
 export interface RulesCopy {
-  /** What is read, as its errors name it: "the Default rules". */
+  /** What is read, as its errors name it: "this thread's rules". */
   what: string;
-  /** Whose briefs they join: "in new threads". */
+  /** Whose briefs they join: "in this thread". */
   where: string;
   /** When they reach a team member. */
   reach: string;
@@ -41,19 +41,22 @@ function BuiltInLines({ text }: { text: string }) {
  * loses none of them. Above the editor, folded until asked for, ConsensFlow's own instructions for
  * the block picked: read there, and no part of what is typed, counted or saved.
  *
- * The same wherever rules are edited: the Default rules, a thread's, or those of a thread about to
+ * The same wherever rules are read or edited: a rule set's, a thread's, or those of a thread about to
  * be started. How they are saved, if at all, is its owner's.
  */
 export function RulesEditor({
   rules,
   copy,
   disabled = false,
+  readOnly = false,
   picked,
   onPick,
 }: {
   rules: EditableRules;
   copy: RulesCopy;
   disabled?: boolean | undefined;
+  /** The rules are only to be read, and copied from. */
+  readOnly?: boolean | undefined;
   picked: RuleKey;
   onPick: (key: RuleKey) => void;
 }) {
@@ -187,7 +190,7 @@ export function RulesEditor({
                   <>
                     <p className="rules-builtin-note">
                       <span className="rules-builtin-tag">Read-only</span>
-                      Given by ConsensFlow to every {picked === "all" ? "team member" : label}, ahead of your rules. Not counted in your{" "}
+                      Given by ConsensFlow to every {picked === "all" ? "team member" : label}, ahead of these rules. Not counted in their{" "}
                       <span className="rules-builtin-bytes">{bytesWords(max)}</span>.
                     </p>
                     <div
@@ -213,30 +216,35 @@ export function RulesEditor({
             aria-describedby={state.over ? `${id}-over` : undefined}
             value={state.text}
             disabled={disabled}
+            readOnly={readOnly}
             placeholder={
-              picked === "all"
+              readOnly
+                ? "Empty in this rule set."
+                : picked === "all"
                 ? "Standing rules for every team member, in plain words.\nFor example: Use pnpm, never npm. Do not push unless asked."
                 : `Standing rules for every ${label}, in plain words.`
             }
             onChange={(event) => rules.edit(picked, event.target.value)}
           />
-          <div className="rules-editor-foot">
-            <button type="button" className="quiet-button" disabled={disabled || state.text === ""} onClick={() => rules.edit(picked, "")}>
-              Clear block
-            </button>
-            {state.dirty ? (
-              <button type="button" className="quiet-button" title={`Take back the edits to ${label}`} disabled={disabled} onClick={() => rules.revert(picked)}>
-                Revert
+          {readOnly ? null : (
+            <div className="rules-editor-foot">
+              <button type="button" className="quiet-button" disabled={disabled || state.text === ""} onClick={() => rules.edit(picked, "")}>
+                Clear block
               </button>
-            ) : null}
-            {state.over ? (
-              <p className="dialog-refusal" id={`${id}-over`} role="alert">
-                {bytesWords(state.bytes)} is {bytesWords(state.bytes - max)} over the limit of {bytesWords(max)}. Shorten this block.
-              </p>
-            ) : state.dirty && !state.filled ? (
-              <p className="dialog-note">Empty: this block is cleared.</p>
-            ) : null}
-          </div>
+              {state.dirty ? (
+                <button type="button" className="quiet-button" title={`Take back the edits to ${label}`} disabled={disabled} onClick={() => rules.revert(picked)}>
+                  Revert
+                </button>
+              ) : null}
+              {state.over ? (
+                <p className="dialog-refusal" id={`${id}-over`} role="alert">
+                  {bytesWords(state.bytes)} is {bytesWords(state.bytes - max)} over the limit of {bytesWords(max)}. Shorten this block.
+                </p>
+              ) : state.dirty && !state.filled ? (
+                <p className="dialog-note">Empty: this block is cleared.</p>
+              ) : null}
+            </div>
+          )}
           <p className="dialog-help rules-reach">
             {copy.reach}
             {copy.secretsSaid ? null : " Do not store secrets or tokens here."}

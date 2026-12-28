@@ -281,8 +281,9 @@ class FixtureLink implements Link {
             read: `preview.${call.harness}`,
           },
         };
-      case "globalRulesGet":
-      case "globalRulesSet":
+      case "ruleSetsList":
+      case "ruleSetSave":
+      case "ruleSetDelete":
       case "threadRulesGet":
       case "threadRulesSet":
         return this.rules.answer(call, slug);

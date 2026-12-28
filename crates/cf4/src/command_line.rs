@@ -62,8 +62,9 @@ fn is_option(word: &str) -> bool {
 impl Line {
     /// Reads `args`, the options of the command they name as `shape_of` has them.
     pub(crate) fn read(args: &[String], shape_of: impl Fn(&[&str]) -> Shape) -> Result<Self, String> {
-        // The command is named by its first words, wherever the options that every
-        // command takes stand; what it takes beside them is known from there.
+        // The command is named by its first words, wherever the options that every command takes
+        // stand, or its own (`cf4 rules --set House show`); what it takes beside them is known from
+        // there.
         let mut verb: Vec<&str> = Vec::new();
         let mut words = args.iter();
         while let Some(word) = words.next() {
@@ -71,7 +72,7 @@ impl Line {
                 break;
             }
             let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
-            if EVERYWHERE_VALUES.contains(&name) {
+            if EVERYWHERE_VALUES.contains(&name) || (is_option(word) && shape_of(&verb).values.contains(&name)) {
                 if name == word {
                     words.next();
                 }
@@ -293,8 +294,8 @@ impl Line {
     pub(crate) fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
             Some(
-                "project" | "team" | "task" | "host" | "memory" | "spec" | "consensus" | "routine" | "browser"
-                | "desktop",
+                "project" | "team" | "task" | "host" | "memory" | "spec" | "consensus" | "routine" | "rules"
+                | "browser" | "desktop",
             ) => 2,
             _ => 1,
         };

@@ -118,26 +118,32 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 
 /* Rules, wherever they are edited: the eleven blocks on the left, the one picked on the right. */
 .rules-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); }
-/* Above the blocks: which preset the rules are on, and what may be put over them. The line under
-   it says what a press would do, or has just done, and keeps its room, so the blocks never jump. */
-.rules-presets {
+/* Above the blocks: which rule set is shown, or which one a thread's rules are on, and what may be
+   done with it. The line under it says what a press would do, or has just done, and keeps its room,
+   so the blocks never jump. */
+.rules-bar {
   flex: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px 24px;
+  gap: 6px 24px;
   padding: 11px 24px;
   border-bottom: 1px solid var(--line-soft);
 }
-.rules-presets-now { margin: 0; font-size: 12.5px; color: var(--muted); }
-.rules-presets-now strong { margin-left: 6px; font-size: 13.5px; font-weight: 600; letter-spacing: -.005em; color: var(--text); }
-.rules-presets-offer { display: flex; flex-wrap: wrap; gap: 8px; }
-.rules-presets-offer > select { width: 180px; height: 31px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--ink); color: var(--text); }
-.rules-presets-offer > select:disabled { opacity: .45; }
-.rules-presets-offer > .quiet-button { padding: 5px 12px; }
-.rules-presets-state { grid-column: 1 / -1; min-height: 18px; }
-.rules-presets-state > p { line-height: 1.5; }
-.rules-presets-state > [role="status"]:not(:empty) { animation: rules-builtin-in 160ms ease-out; }
+.rules-bar-now { min-width: 0; display: grid; gap: 1px; }
+.rules-bar-now > p:first-child { margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.rules-bar-now strong { margin-left: 6px; font-size: 13.5px; font-weight: 600; letter-spacing: -.005em; color: var(--text); }
+.rules-bar-set { min-width: 0; display: flex; align-items: center; gap: 10px; }
+.rules-bar-set > .rules-builtin-tag { flex: none; margin: 0; color: var(--muted); }
+.rules-bar-offer { display: flex; flex-wrap: wrap; gap: 8px; }
+.rules-bar select { height: 31px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--ink); color: var(--text); text-overflow: ellipsis; }
+.rules-bar select:disabled { opacity: .45; }
+.rules-bar-set > select { flex: 0 1 280px; min-width: 0; font-weight: 600; }
+.rules-bar-offer > select { width: 180px; }
+.rules-bar-offer > button { padding: 5px 12px; }
+.rules-bar-state { grid-column: 1 / -1; min-height: 18px; line-height: 1.5; }
+.rules-bar-state > p { line-height: 1.5; }
+.rules-bar-state > [role="status"]:not(:empty) { animation: rules-builtin-in 160ms ease-out; }
 /* Asked before any text is written over: each block now, beside as it would be. */
 .rules-review { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .rules-review-head { flex: none; display: grid; gap: 3px; padding: 14px 24px 12px; border-bottom: 1px solid var(--line-soft); }
@@ -173,7 +179,7 @@ dialog.app-settings[open] { display: flex; flex-direction: column; }
 .dialog-form > .settings-tabs { margin: 0 -28px; padding: 0 18px; }
 .dialog-form > .settings-leave { margin: 0 -28px; padding-left: 28px; padding-right: 28px; border-bottom: 1px solid rgba(252, 211, 77, .3); }
 .thread-settings-rules { display: flex; height: clamp(400px, calc(100vh - 286px), 700px); margin: -18px -28px -22px; }
-.thread-settings-rules :is(.rules-presets, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 28px; padding-right: 28px; }
+.thread-settings-rules :is(.rules-bar, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 28px; padding-right: 28px; }
 .thread-settings-rules .rules-rail { padding-left: 18px; }
 /* Rules picked for a thread about to be started, and all of them under the pick where asked for. */
 .rules-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
@@ -356,6 +362,8 @@ textarea.rules-text {
 .rules-text[aria-invalid="true"] { border-color: var(--danger); }
 .rules-text[aria-invalid="true"]:focus-visible { box-shadow: 0 0 0 3px rgba(248, 113, 113, .16); }
 .rules-text:disabled { opacity: .6; }
+/* Read and copied from, never typed in: on the panel's own ground, not the editor's. */
+.rules-text:read-only:not(:disabled) { background: var(--strip); border-color: var(--line-soft); color: #d4d4d8; }
 .rules-editor-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-height: 29px; }
 .rules-editor-foot > p { flex: 1 1 240px; min-width: 0; }
 .rules-reach { flex: none; }
@@ -369,14 +377,14 @@ textarea.rules-text {
   dialog.app-settings { width: calc(100vw - 24px); height: calc(100vh - 24px); }
   .settings-head, .settings-foot, .settings-leave { padding-left: 16px; padding-right: 16px; }
   .settings-tabs { padding: 0 8px; }
-  .rules-presets { grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 9px 16px; }
+  .rules-bar { grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 9px 16px; }
   .rules-review-head, .rules-review-list { padding-left: 16px; padding-right: 16px; }
   .rules-change-sides { grid-template-columns: minmax(0, 1fr); }
   .rules-change-side + .rules-change-side { border-left: 0; border-top: 1px solid var(--line-soft); }
   .dialog-form > :is(.settings-tabs, .settings-leave) { margin: 0 -16px; }
   .dialog-form > .settings-tabs { padding: 0 6px; }
   .thread-settings-rules { margin: -14px -16px -16px; }
-  .thread-settings-rules :is(.rules-presets, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 16px; padding-right: 16px; }
+  .thread-settings-rules :is(.rules-bar, .rules-editor, .rules-review-head, .rules-review-list, .settings-foot) { padding-left: 16px; padding-right: 16px; }
   .rules-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .rules-rail { max-height: 168px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .rules-editor { padding: 14px 16px 12px; }

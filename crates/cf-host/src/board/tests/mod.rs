@@ -57,6 +57,7 @@ mod quota_records;
 mod recovery;
 #[cfg(unix)]
 mod routines;
+mod rule_sets;
 mod sessions;
 mod specs_folder;
 #[cfg(unix)]

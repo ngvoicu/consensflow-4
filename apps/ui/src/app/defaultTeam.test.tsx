@@ -14,6 +14,7 @@ import type { TeamSlot } from "../bindings/TeamSlot";
 import type { Bridge } from "../host/bridge";
 import { ask } from "../host/board";
 import { fixtureLink } from "../host/fixture";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { AppSettingsDialog, NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
 import { expandInstanceNames } from "./projectForms";
 
@@ -96,8 +97,8 @@ function createDefaultTeamHost(options?: {
       if (req.op !== "board") return { kind: "ok" };
       calls.push(req.call);
       const call = req.call;
-      if (call.call === "globalRulesGet") {
-        return { kind: "board", reply: { reply: "globalRules", settings: { rules: { all: "", roles: [] }, blockMaxBytes: 2500 } } };
+      if (call.call === "ruleSetsList") {
+        return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
       }
       if (call.call === "harnesses") {
         return {
@@ -330,7 +331,7 @@ describe("Settings → Default team", () => {
     const host = createDefaultTeamHost({ initialMembers: null, initialRevision: null });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
-    // Not mounted or fetched while on Default rules.
+    // Not mounted or fetched while on Rules.
     expect(host.calls.some((c) => c.call === "defaultTeamGet")).toBe(false);
     await press(page, "Default team");
     expect(host.calls.filter((c) => c.call === "defaultTeamGet")).toHaveLength(1);

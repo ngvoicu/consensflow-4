@@ -1,9 +1,9 @@
-//! Tests for single Architect / Advisor (A1 runtime pooling & grandfathering, `[OE-09]` one-time
-//! legacy global rules transition & immediate unblocked dispatch, retired `advisor` rejection) and
-//! 5-Counsel cap + isolation.
+//! Tests for single Architect / Advisor (A1 runtime pooling & grandfathering, `[OE-09]` immediate
+//! unblocked dispatch, retired `advisor` rejection) and 5-Counsel cap + isolation.
 
 use super::*;
-use cf_proto::{RoleRules, SlotWait};
+use cf_ledger::GlobalRulesState;
+use cf_proto::{GlobalRules, RoleRules, SlotWait};
 
 fn seed_legacy_advisor(board: &Board, project_id: i64, name: &str, tier: Tier) -> Member {
     board
@@ -98,12 +98,14 @@ fn retired_advisor_input_is_rejected_everywhere_while_advisor_handle_stays_valid
         .to_string();
     assert!(err.contains("architect"), "{err}");
 
-    // GlobalRulesSet rejects Advisor.
-    let err = demo
-        .board
-        .global_rules_set(&you, None, &[RoleRules { role: MemberRole::Advisor, text: "No edits.".to_owned() }])
-        .unwrap_err()
-        .to_string();
+    // A thread's rules and a rule set's reject Advisor.
+    let rules = GlobalRules {
+        roles: vec![RoleRules { role: MemberRole::Advisor, text: "No edits.".to_owned() }],
+        ..Default::default()
+    };
+    let err = demo.board.thread_rules_set(&you, &demo.project, None, &rules).unwrap_err().to_string();
+    assert!(err.contains("architect"), "{err}");
+    let err = demo.board.rule_set_save(&you, None, None, "House", &rules).unwrap_err().to_string();
     assert!(err.contains("architect"), "{err}");
 }
 
@@ -191,72 +193,34 @@ fn a1_pooling_caps_grandfathering_routes_sole_tier_and_provenance() {
     assert_eq!(dispatched.route.unwrap().role, MemberRole::Advisor);
 }
 
-/// `[OE-09]`: reopening a store that previously held legacy `architect` + `advisor` global rules
-/// transitions active `roles.architect` to empty while preserving both originals in
-/// `architect_archive`, immediately dispatches unassigned Architect/Advisor routes, continuations,
-/// and named tasks without any manual conflict resolution, and treats `architect` identically to
-/// every other role in `global_rules_set`.
+/// `[OE-09]`: with rules for Architect in its thread, unassigned Architect/Advisor routes,
+/// continuations and named tasks are dispatched at once, with no conflict to resolve first; and
+/// `architect` is edited and cleared as every other role is.
 #[test]
-fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_and_edits_ordinarily() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("board.sqlite3");
-    let clock = Arc::new(ManualClock::at(10_000));
+fn oe09_legacy_advisor_work_dispatches_immediately_and_architect_rules_are_edited_ordinarily() {
     let you = Caller::Person;
-
-    let (project_id, waiting_id, running_id, ad1_id, ar1_id) = {
-        let ledger = Ledger::open(&path).unwrap();
-        let board = Board::new(ledger, clock.clone());
-        let project = started(&board, "/work/demo", Some("Demo"), "p-chief");
-        let ad1 = seed_legacy_advisor(&board, project.id, "ad1", Tier::Standard);
-        let ar1 = board
-            .member_add_tiered(
-                &you,
-                &project,
-                "ar1",
-                MemberRole::Architect,
-                Some(Tier::Complex),
-                "pi",
-                None,
-                &[],
-                "p-ar1",
-            )
-            .unwrap();
-        let running = board.task_new_given(&Caller::Person, &project, "Already running", "B", &ad1.name).unwrap();
-        let waiting = board.ledger().task_add(project.id, "Queued legacy", "B", 1_000).unwrap();
-        board
-            .ledger()
-            .task_set_route(waiting.id, Some(Route { role: MemberRole::Advisor, tier: Tier::Complex, asked: None }))
-            .unwrap();
-        board.ledger().task_line_up(waiting.id, 1_000).unwrap();
-
-        // Seed pre-OE-09 legacy architect + advisor global rules before reopen.
-        board
-            .ledger()
-            .global_rules_patch_state(
-                Some("Be concise."),
-                &[
-                    RoleRules { role: MemberRole::Architect, text: "Old arch.".to_owned() },
-                    RoleRules { role: MemberRole::Advisor, text: "Old adv.".to_owned() },
-                    RoleRules { role: MemberRole::Worker, text: "Run tests.".to_owned() },
-                ],
-                None,
-            )
-            .unwrap();
-        (project.id, waiting.id, running.id, ad1.id, ar1.id)
-    };
-
-    // Reopen on OE-09 -> one-time transition clears active `architect` & `advisor`, writes backup once.
-    let ledger = Ledger::open(&path).unwrap();
-    let board = Board::new(ledger, clock);
-    let project = board.ledger().project(project_id).unwrap().unwrap();
+    let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(10_000)));
+    let project = started(&board, "/work/demo", Some("Demo"), "p-chief");
     let chief = board.caller(Some("p-chief")).unwrap();
+    let ad1_id = seed_legacy_advisor(&board, project.id, "ad1", Tier::Standard).id;
+    let ar1_id = board
+        .member_add_tiered(&you, &project, "ar1", MemberRole::Architect, Some(Tier::Complex), "pi", None, &[], "p-ar1")
+        .unwrap()
+        .id;
+    let running_id = board.task_new_given(&Caller::Person, &project, "Already running", "B", "ad1").unwrap().id;
+    let waiting_id = board.ledger().task_add(project.id, "Queued legacy", "B", 1_000).unwrap().id;
+    let route = Route { role: MemberRole::Advisor, tier: Tier::Complex, asked: None };
+    board.ledger().task_set_route(waiting_id, Some(route)).unwrap();
+    board.ledger().task_line_up(waiting_id, 1_000).unwrap();
 
-    let state = board.global_rules_state(&you).unwrap();
-    assert_eq!(state.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
-    assert_eq!(state.rules.for_role(MemberRole::Advisor), ("Be concise.", ""));
-    assert_eq!(state.rules.for_role(MemberRole::Worker), ("Be concise.", "Run tests."));
-    let archive = state.architect_archive.clone().expect("legacy archive");
-    assert_eq!((archive.architect.as_str(), archive.advisor.as_str()), ("Old arch.", "Old adv."));
+    let rules = |architect: &str| GlobalRules {
+        all: "Be concise.".to_owned(),
+        roles: [(MemberRole::Architect, architect), (MemberRole::Worker, "Run tests.")]
+            .map(|(role, text)| RoleRules { role, text: text.to_owned() })
+            .to_vec(),
+        consensus_coordinator: String::new(),
+    };
+    let (_, first) = board.thread_rules_set(&you, &project, None, &rules("Old arch.")).unwrap();
 
     // 1. Waiting unassigned legacy `advisor` route dispatches immediately to `ar1` with ZERO conflict hold.
     assert!(board.give_project_in_line(project.id).unwrap());
@@ -280,23 +244,15 @@ fn oe09_upgraded_store_with_legacy_rules_dispatches_architect_work_immediately_a
     let backlog = board.task_new(&chief, &project, "Backlog", "B").unwrap();
     assert!(board.may_assign(&Caller::Person, &project, backlog.id, "ar1").is_ok());
 
-    // 3. `global_rules_set` edits and clears `architect` identically to any other role, preserving archive.
-    let saved = board
-        .global_rules_set_state(
-            &you,
-            None,
-            &[RoleRules { role: MemberRole::Architect, text: "Unified architect guidance.".to_owned() }],
-            None,
-        )
-        .unwrap();
+    // 3. The rules for `architect` are changed and cleared as any other role's.
+    let set = |expected: &GlobalRulesState, architect: &str| {
+        board.thread_rules_set(&you, &project, expected.revision().as_deref(), &rules(architect)).unwrap().1
+    };
+    let saved = set(&first, "Unified architect guidance.");
     assert_eq!(saved.rules.for_role(MemberRole::Architect), ("Be concise.", "Unified architect guidance."));
-    assert_eq!(saved.architect_archive, Some(archive.clone()));
-
-    let cleared = board
-        .global_rules_set_state(&you, None, &[RoleRules { role: MemberRole::Architect, text: String::new() }], None)
-        .unwrap();
+    let cleared = set(&saved, "");
     assert_eq!(cleared.rules.for_role(MemberRole::Architect), ("Be concise.", ""));
-    assert_eq!(cleared.architect_archive, Some(archive));
+    assert_eq!(cleared.rules.for_role(MemberRole::Worker), ("Be concise.", "Run tests."));
 }
 
 #[test]

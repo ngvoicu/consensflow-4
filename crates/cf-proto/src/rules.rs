@@ -1,7 +1,7 @@
 //! The person's rules: standing instructions for the team of one thread, one block shared by all
 //! roles, one block for each role, and one for the Consensus Coordinator, added last to each member's
-//! role brief. The Default rules of a host (`BoardCall::GlobalRulesGet`) are of the same form: a thread
-//! begins with a copy of them, and they are nothing to it after.
+//! role brief. The rule sets of a host (`BoardCall::RuleSetsList`) are of the same form, each under a
+//! name: a thread is given a copy of one, and the set is nothing to it after.
 //!
 //! Each block is plain text the person writes, normalized and capped by [`check_rules_block`].
 //! Only the person reads or changes them; no agent has a call for either.
@@ -26,8 +26,8 @@ pub struct RoleRules {
     pub text: String,
 }
 
-/// A thread's rules, or the Default rules: the block for all roles, a block for each role that has one, and the
-/// Consensus Coordinator's, which is no role of its own. Its canonical form
+/// A thread's rules, or those of a rule set: the block for all roles, a block for each role that has
+/// one, and the Consensus Coordinator's, which is no role of its own. Its canonical form
 /// ([`GlobalRules::canonical`]) holds only non-empty blocks, roles in [`MemberRole::ALL`] order,
 /// each role once.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
@@ -73,6 +73,23 @@ impl<'de> Deserialize<'de> for GlobalRules {
             .collect();
         Ok(Self { all, roles, consensus_coordinator })
     }
+}
+
+/// Reads rules the person saves: a role this build does not know is refused, not left out as from a
+/// host's reply, so that nothing they wrote is lost.
+pub(crate) fn as_written<'de, D: Deserializer<'de>>(deserializer: D) -> Result<GlobalRules, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Written {
+        #[serde(default)]
+        all: String,
+        #[serde(default)]
+        roles: Vec<RoleRules>,
+        #[serde(default)]
+        consensus_coordinator: String,
+    }
+    let Written { all, roles, consensus_coordinator } = Written::deserialize(deserializer)?;
+    Ok(GlobalRules { all, roles, consensus_coordinator })
 }
 
 impl GlobalRules {
@@ -126,7 +143,7 @@ pub struct RoleRulesArchive {
     pub advisor: String,
 }
 
-/// A thread's rules, or the Default rules, as the host holds them, with the most one block may hold.
+/// A thread's rules as the host holds them, with the most one block may hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -149,6 +166,29 @@ pub struct GlobalRulesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub architect_archive: Option<RoleRulesArchive>,
+}
+
+/// Whole rules under a name, for a thread to be given a copy of: one ConsensFlow offers, or one the
+/// person made. A block it leaves out is an empty one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RuleSetView {
+    /// What names it for good, whatever it is called.
+    pub id: String,
+    pub name: String,
+    /// One line on what it is for. The person's own have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub about: Option<String>,
+    /// One ConsensFlow offers: it is not changed, renamed or deleted.
+    pub built_in: bool,
+    /// What names this very name and these very rules: a save or a delete says which it was made from.
+    /// None for one ConsensFlow offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    pub rules: GlobalRules,
 }
 
 /// Normalizes one rules block and checks its size: `\r\n` and a stray `\r` become `\n`, control
@@ -374,7 +414,7 @@ mod tests {
         blocks.insert(1, serde_json::json!({ "role": "retired", "text": "Old." }));
         blocks.push(serde_json::json!({ "role": "legacy_role", "text": "" }));
         let reply = serde_json::json!({
-            "reply": "globalRules",
+            "reply": "threadRules",
             "settings": {
                 "rules": { "all": "Be brief.", "roles": sent },
                 "blockMaxBytes": 2500,
@@ -399,7 +439,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<GlobalRulesView>(reply["settings"].clone()).unwrap(), settings);
         assert_eq!(
             serde_json::from_str::<BoardReply>(&reply.to_string()).unwrap(),
-            BoardReply::GlobalRules { settings, notified: Vec::new() }
+            BoardReply::ThreadRules { settings, notified: Vec::new() }
         );
 
         // A malformed block is still refused, whatever role it names.
@@ -414,8 +454,12 @@ mod tests {
             assert!(serde_json::from_value::<GlobalRules>(rules.clone()).is_err(), "{rules}");
         }
         // So is a set that names an unknown role: what the person writes is never dropped.
-        let set = serde_json::json!({ "call": "globalRulesSet", "roles": [{ "role": "retired", "text": "x" }] });
-        assert!(serde_json::from_value::<BoardCall>(set).is_err());
+        let set = |role: &str| {
+            let rules = serde_json::json!({ "roles": [{ "role": role, "text": "x" }] });
+            serde_json::json!({ "call": "ruleSetSave", "name": "House", "rules": rules })
+        };
+        assert!(serde_json::from_value::<BoardCall>(set("worker")).is_ok());
+        assert!(serde_json::from_value::<BoardCall>(set("retired")).is_err());
     }
 
     #[test]
@@ -445,9 +489,9 @@ mod tests {
     }
 
     #[test]
-    fn global_rules_reply_preserves_historical_advisor_blocks_for_receipt_replay() {
+    fn a_rules_reply_preserves_historical_advisor_blocks_for_receipt_replay() {
         let historical = serde_json::json!({
-            "reply": "globalRules",
+            "reply": "threadRules",
             "settings": {
                 "rules": {
                     "all": "Be concise.",
@@ -468,8 +512,8 @@ mod tests {
         });
         let raw = historical.to_string();
         let parsed: BoardReply = serde_json::from_str(&raw).unwrap();
-        let BoardReply::GlobalRules { settings, .. } = &parsed else {
-            panic!("expected GlobalRules reply, got {parsed:?}");
+        let BoardReply::ThreadRules { settings, .. } = &parsed else {
+            panic!("expected ThreadRules reply, got {parsed:?}");
         };
         assert_eq!(
             settings.rules.roles,

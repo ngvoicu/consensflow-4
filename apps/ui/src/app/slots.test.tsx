@@ -13,6 +13,7 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { NewProjectDialog, ProjectSettingsDialog, TeamSlotsEditor } from "./ProjectDialogs";
 import { type DraftSlot } from "./dialogs/TeamSlotsEditor";
 import { expandInstanceNames, formatRunsOn, roleWords, takesTasks } from "./projectForms";
@@ -40,6 +41,9 @@ const bridge: Bridge = {
     const own = answers[call.call]?.(call);
     if (own) {
       return own;
+    }
+    if (call.call === "ruleSetsList") {
+      return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
     }
     if (call.call === "harnesses") {
       return {

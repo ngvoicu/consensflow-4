@@ -189,8 +189,9 @@ impl BoardRuntime {
             | BoardCall::Models { .. }
             | BoardCall::SpecsTree
             | BoardCall::SpecsFile { .. }
-            | BoardCall::GlobalRulesGet
-            | BoardCall::GlobalRulesSet { .. }
+            | BoardCall::RuleSetsList
+            | BoardCall::RuleSetSave { .. }
+            | BoardCall::RuleSetDelete { .. }
             | BoardCall::ThreadRulesGet
             | BoardCall::ThreadRulesSet { .. }
             | BoardCall::DefaultTeamGet

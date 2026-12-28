@@ -146,6 +146,7 @@ export function LeaveStrip({
   leave,
   waits,
   asks,
+  discard = "Discard and close",
   onStay,
 }: {
   leave: Pick<ReturnType<typeof useLeaving>, "leaving" | "stay" | "discard">;
@@ -153,6 +154,8 @@ export function LeaveStrip({
   waits: string;
   /** What is not saved. */
   asks: string;
+  /** What letting it go is called, where that does not close the dialog. */
+  discard?: string | undefined;
   onStay?: (() => void) | undefined;
 }) {
   if (leave.leaving === null) {
@@ -177,7 +180,7 @@ export function LeaveStrip({
         Keep editing
       </button>
       <button type="button" className="danger-button" onClick={leave.discard}>
-        Discard and close
+        {discard}
       </button>
     </div>
   );

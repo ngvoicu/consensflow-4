@@ -48,22 +48,24 @@ describe("the preview's threads", () => {
 });
 
 describe("the preview's rules", () => {
-  /** A thread's rules, or the Default rules where none is named. */
-  async function rulesOf(link: ReturnType<typeof fixtureLink>, thread: string | null) {
-    const reply = await asked(link, thread, { call: thread === null ? "globalRulesGet" : "threadRulesGet" });
-    if (reply.reply !== "globalRules") throw new Error(reply.reply);
+  type Preview = ReturnType<typeof fixtureLink>;
+  async function rulesOf(link: Preview, thread: string) {
+    const reply = await asked(link, thread, { call: "threadRulesGet" });
+    if (reply.reply !== "threadRules") throw new Error(reply.reply);
     return reply.settings;
   }
   const save = (all: string, expected_revision: string | null): BoardCall => ({ call: "threadRulesSet", expected_revision, all, roles: [], consensus_coordinator: "" });
+  const NONE = { all: "", roles: [] };
+  const MINE = { all: "Mine.", roles: [] };
 
-  it("are each thread's own: a save changes one thread, and neither its sibling nor the Default rules", async () => {
+  it("are each thread's own: a save changes one thread, and neither its sibling nor a rule set", async () => {
     const link = fixtureLink();
-    const before = await rulesOf(link, null);
-    const { revision } = await rulesOf(link, "pantry");
-    expect(await asked(link, "pantry", save("Mine.", revision ?? null))).toMatchObject({ reply: "globalRules", settings: { rules: { all: "Mine.", roles: [] } }, notified: [] });
-    expect((await rulesOf(link, "pantry")).rules).toEqual({ all: "Mine.", roles: [] });
-    expect((await rulesOf(link, "pantry-reminders")).rules).toEqual(before.rules);
-    expect(await rulesOf(link, null)).toEqual(before);
+    const sets = await asked(link, null, { call: "ruleSetsList" });
+    const { revision, rules } = await rulesOf(link, "pantry");
+    expect(await asked(link, "pantry", save("Mine.", revision ?? null))).toMatchObject({ reply: "threadRules", settings: { rules: MINE }, notified: [] });
+    expect((await rulesOf(link, "pantry")).rules).toEqual(MINE);
+    expect((await rulesOf(link, "pantry-reminders")).rules).toEqual(rules);
+    expect(await asked(link, null, { call: "ruleSetsList" })).toEqual(sets);
   });
 
   it("are saved only over the rules they were read as, none of them read as no revision", async () => {
@@ -77,22 +79,45 @@ describe("the preview's rules", () => {
     expect((await rulesOf(link, "pantry")).rules.all).toBe("In time.");
   });
 
-  it("begin a thread as given, else as the Default rules then are, and a fork as its source's", async () => {
+  it("begin a project as given, else with none, and a thread as given, else as its source's", async () => {
     const link = fixtureLink();
-    await asked(link, null, { call: "globalRulesSet", all: "New default.", roles: [{ role: "worker", text: "" }] });
-    const defaults = (await rulesOf(link, null)).rules;
-    expect(defaults).toMatchObject({ all: "New default.", roles: [{ role: "architect" }] });
-    // A template: the threads there keep theirs.
-    expect((await rulesOf(link, "ledger")).rules.all).toBe("- Favor simplicity, clarity and maintainability.");
+    const start = (dir: string, rules?: typeof MINE) => asked(link, null, { call: "projectStart", dir, name: null, members: [], ...(rules ? { rules } : {}) });
+    await start("/work/given", MINE);
+    expect((await rulesOf(link, "given")).rules).toEqual(MINE);
+    await start("/work/plain");
+    expect((await rulesOf(link, "plain")).rules).toEqual(NONE);
 
-    await asked(link, "ledger", { call: "projectThreadStart", name: "plain", fork: false });
-    expect((await rulesOf(link, "ledger-plain")).rules).toEqual(defaults);
-    const none = { all: "", roles: [] };
-    await asked(link, "ledger", { call: "projectThreadStart", name: "bare", fork: false, rules: none });
-    expect((await rulesOf(link, "ledger-bare")).rules).toEqual(none);
-    await asked(link, "ledger-bare", { call: "projectThreadStart", name: "copy", fork: true });
-    expect((await rulesOf(link, "ledger-copy")).rules).toEqual(none);
-    await expect(asked(link, "ledger", { call: "projectThreadStart", name: "both", fork: true, rules: none })).rejects.toThrow(/a fork has the rules/);
+    await asked(link, "given", { call: "projectThreadStart", name: "same", fork: false });
+    expect((await rulesOf(link, "given-same")).rules).toEqual(MINE);
+    await asked(link, "given", { call: "projectThreadStart", name: "bare", fork: false, rules: NONE });
+    expect((await rulesOf(link, "given-bare")).rules).toEqual(NONE);
+    await asked(link, "given-bare", { call: "projectThreadStart", name: "copy", fork: true });
+    expect((await rulesOf(link, "given-copy")).rules).toEqual(NONE);
+    await expect(asked(link, "given", { call: "projectThreadStart", name: "both", fork: true, rules: NONE })).rejects.toThrow(/a fork has the rules/);
+  });
+
+  it("keep the person's own rule sets beside the two that are never changed", async () => {
+    const link = fixtureLink();
+    const put = (name: string, id: string | null = null, expected_revision: string | null = null) => asked(link, null, { call: "ruleSetSave", id, expected_revision, name, rules: MINE });
+    const made = await put(" House ");
+    if (made.reply !== "ruleSetSaved") throw new Error(made.reply);
+    const { id, revision = "" } = made.set;
+    expect(made.set).toMatchObject({ name: "House", builtIn: false, rules: MINE });
+    expect(made.sets.map((one) => [one.name, one.builtIn])).toEqual([["Software engineering", true], ["Marketing", true], ["House", false]]);
+
+    await expect(put("house")).rejects.toThrow(/there is a rule set called .*house.* already/);
+    await expect(put("No rules")).rejects.toThrow("says that a thread has no rules");
+    await expect(put(" ")).rejects.toThrow("a rule set's name is some text");
+    await expect(put("Mine", "software", "r")).rejects.toThrow("Software engineering comes with ConsensFlow and stays as it is");
+    await expect(asked(link, null, { call: "ruleSetDelete", id: "marketing", expected_revision: "r" })).rejects.toThrow("Marketing comes with ConsensFlow and stays as it is");
+
+    expect(await put("Berlin", id, revision)).toMatchObject({ set: { id, name: "Berlin" } });
+    await expect(put("Late", id, revision)).rejects.toThrow("this rule set was changed since you opened it");
+    await expect(asked(link, null, { call: "ruleSetDelete", id, expected_revision: revision })).rejects.toThrow("this rule set was changed since you opened it");
+    const now = await asked(link, null, { call: "ruleSetsList" });
+    const last = now.reply === "ruleSets" ? now.sets.at(-1)?.revision : undefined;
+    expect(await asked(link, null, { call: "ruleSetDelete", id, expected_revision: last ?? "" })).toMatchObject({ reply: "ruleSetDeleted", id, sets: [{ id: "software" }, { id: "marketing" }] });
+    await expect(put("Berlin", id, revision)).rejects.toThrow("this rule set is not there any more");
   });
 });
 

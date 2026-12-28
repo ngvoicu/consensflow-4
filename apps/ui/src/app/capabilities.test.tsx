@@ -30,6 +30,7 @@ import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
 import { FIXTURE_PROVISION_MS, fixtureLink } from "../host/fixture";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
 import { CapabilitiesSection } from "./dialogs/CapabilitiesSection";
 
@@ -178,8 +179,8 @@ function capabilitiesHost(
   const request = async (req: HostRequest): Promise<HostResponse> => {
     if (req.op === "board") {
       // What the other two sections read.
-      if (req.call.call === "globalRulesGet") {
-        return { kind: "board", reply: { reply: "globalRules", settings: { rules: { all: "", roles: [] }, blockMaxBytes: 2500 } } };
+      if (req.call.call === "ruleSetsList") {
+        return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
       }
       return { kind: "ok" };
     }
@@ -332,7 +333,7 @@ const ticks = (page: ParentNode) => [...(panel(page)?.querySelectorAll<HTMLEleme
 /** What the last run of checks came to, harness by harness, as Details says it. */
 const coverage = (page: ParentNode) => [...(diagnostic(page, "checks")?.querySelectorAll<HTMLElement>("[data-check]") ?? [])].map((one) => one.textContent);
 
-/** Settings, opened on Default rules, then brought to Capabilities. */
+/** Settings, opened on Rules, then brought to Capabilities. */
 async function openCapabilities(host: ReturnType<typeof capabilitiesHost>, props: Partial<React.ComponentProps<typeof AppSettingsDialog>> = {}): Promise<HTMLElement> {
   const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} {...props} />);
   await press(tab(page));
@@ -350,7 +351,7 @@ describe("Settings → Capabilities", () => {
     const host = capabilitiesHost();
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual([
-      "Default rules",
+      "Rules",
       "Default team",
       "Default Counsel & Consensus",
       "Capabilities",

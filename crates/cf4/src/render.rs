@@ -11,10 +11,10 @@ use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
     Availability, BlockAction, BoardCall, BoardLinkState, BoardLinkView, BoardReply, BoardTaskFilter, BoardView,
     Coverage, GlobalRulesView, LimitKind, LimitView, MemberRole, MemberView, MessageKind, MessageView, Off,
-    OutcomeNeed, ProgramState, RouteView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
+    OutcomeNeed, ProgramState, RouteView, RuleSetView, SwitchStart, TaskOutcome, TaskRefusalView, TaskState, TaskView,
 };
 
-use crate::rules_cmd::{RulesBlock, RulesOf};
+use crate::rules_cmd::RulesBlock;
 use crate::{consensus_cmd, routines_cmd};
 
 /// Who reads a reply, for the hints it carries: only the person reads how to see a screen
@@ -1124,43 +1124,52 @@ fn architect_rules_notes(view: &GlobalRulesView) -> String {
     out
 }
 
-/// What the rules of a thread, or the Default ones, are called, as a sentence begins.
-fn rules_name(of: RulesOf) -> &'static str {
-    match of {
-        RulesOf::Thread => "Rules",
-        RulesOf::Default => "Default rules",
-    }
+/// What the rules of a thread (no `set`), or those of a set, are called, as a sentence begins.
+fn rules_name(set: Option<&RuleSetView>) -> String {
+    set.map_or_else(|| "Rules".to_owned(), |set| format!("Rules of the set {:?}", set.name))
+}
+
+/// How a block that has no text is given some, where the set is not one ConsensFlow offers.
+fn how_to_set(set: Option<&RuleSetView>, block: &str) -> String {
+    let option = match set {
+        None => "--project <slug>".to_owned(),
+        Some(set) if set.built_in => return copy_of_set(set),
+        Some(set) => format!("--set {:?}", set.name),
+    };
+    format!("Set them with: cf4 rules {option} set {block} \"<text>\"")
+}
+
+/// How the person has a set of their own from `set`.
+pub fn copy_of_set(set: &RuleSetView) -> String {
+    format!("Make one of your own from it with: cf4 rules create \"<name>\" --from {:?}", set.name)
 }
 
 /// `cf4 rules`: whose rules they are and what one block may hold; every block, or `only` one.
-pub fn rules(view: &GlobalRulesView, of: RulesOf, only: Option<RulesBlock>) -> String {
+pub fn rules(view: &GlobalRulesView, set: Option<&RuleSetView>, only: Option<RulesBlock>) -> String {
     let most = view.block_max_bytes;
-    let (name, option) = (rules_name(of), of.option());
-    let none = match of {
-        RulesOf::Thread => "No rules set",
-        RulesOf::Default => "No Default rules set",
-    };
+    let none = set.map_or_else(|| "No rules set".to_owned(), |set| format!("No rules in the set {:?}", set.name));
     if let Some(block) = only {
         let notes = if block == ARCHITECT_RULES { architect_rules_notes(view) } else { String::new() };
         let text = block.text_in(&view.rules);
         let label = rules_label(block);
         if !text.is_empty() {
-            return format!("{name} for {label} · {} of {most} bytes\n{text}\n{notes}", text.len());
+            return format!("{} for {label} · {} of {most} bytes\n{text}\n{notes}", rules_name(set), text.len());
         }
         return format!(
-            "{none} for {label} (a block holds at most {most} bytes).\nSet them with: cf4 rules {option} set {} \"<text>\"\n{notes}",
-            block.word()
+            "{none} for {label} (a block holds at most {most} bytes).\n{}\n{notes}",
+            how_to_set(set, block.word())
         );
     }
     if view.rules.is_empty() {
         return format!(
-            "{none} (a block holds at most {most} bytes).\nSet one with: cf4 rules {option} set <all|role> \"<text>\"\n{}",
+            "{none} (a block holds at most {most} bytes).\n{}\n{}",
+            how_to_set(set, "<all|role>"),
             architect_rules_notes(view)
         );
     }
-    let whose = match of {
-        RulesOf::Thread => "Rules of this thread:",
-        RulesOf::Default => "Default rules: a new project or thread on this host begins with a copy of them, where",
+    let whose = match set {
+        None => "Rules of this thread:".to_owned(),
+        Some(set) => format!("The rule set {:?}, which a thread is given a copy of:", set.name),
     };
     format!(
         "{whose} each team member reads the block for all roles and its role's with its role brief (a block holds \
@@ -1186,22 +1195,49 @@ fn rules_blocks(view: &GlobalRulesView) -> String {
 
 /// What `cf4 rules set|clear <block>` did: the block as the host keeps it now, and what it changes for
 /// the members there are.
-pub fn rules_set(view: &GlobalRulesView, of: RulesOf, block: RulesBlock, notified: &[String]) -> String {
-    let (name, label) = (rules_name(of), rules_label(block));
+pub fn rules_set(view: &GlobalRulesView, set: Option<&RuleSetView>, block: RulesBlock, notified: &[String]) -> String {
+    let (name, label) = (rules_name(set), rules_label(block));
     let text = block.text_in(&view.rules);
     let done = if text.is_empty() {
         format!("{name} for {label} cleared.")
     } else {
         format!("{name} for {label} set · {} of {} bytes\n{text}", text.len(), view.block_max_bytes)
     };
-    let told = match of {
-        RulesOf::Default => "Only a project or thread started from now on begins with them.".to_owned(),
-        RulesOf::Thread if notified.is_empty() => {
-            "No running Chief or Counsel is affected; each team member reads the rules with its role brief.".to_owned()
-        }
-        RulesOf::Thread => format!("Given with their next turn: {}.", notified.join(", ")),
-    };
+    let told =
+        set.map_or_else(|| told_of_rules(notified), |set| format!("No thread changes with it. {}", how_to_apply(set)));
     format!("{done}\n{told}\n")
+}
+
+/// What `cf4 rules apply` did: the thread has a copy of `set`'s rules now, or none.
+pub fn rules_applied(set: Option<&RuleSetView>, notified: &[String]) -> String {
+    let done = match set {
+        Some(set) => format!("The thread has a copy of the rule set {:?} now, in place of the rules it had.", set.name),
+        None => "The thread has no rules now.".to_owned(),
+    };
+    format!("{done}\n{}\n", told_of_rules(notified))
+}
+
+/// Who is given a thread's new rules, and when.
+fn told_of_rules(notified: &[String]) -> String {
+    if notified.is_empty() {
+        return "No running Chief or Counsel is affected; each team member reads the rules with its role brief."
+            .to_owned();
+    }
+    format!("Given with their next turn: {}.", notified.join(", "))
+}
+
+fn how_to_apply(set: &RuleSetView) -> String {
+    format!("Give it to a thread with: cf4 rules --project <slug> apply {:?}", set.name)
+}
+
+/// `cf4 rules sets`: each set's name, which every command takes, its id and what it is for.
+fn rule_sets(sets: &[RuleSetView]) -> String {
+    let mut out = String::from("Rule sets on this host:\n");
+    for set in sets {
+        let what = set.about.as_deref().unwrap_or("Your own.");
+        let _ = writeln!(out, "  {}  [{}]  {what}", set.name, set.id);
+    }
+    out + "Read one with: cf4 rules --set \"<name>\"\n"
 }
 
 /// A harness's models as a read listed them: one line each, as `--model` takes it, with its
@@ -2048,7 +2084,14 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         },
         BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
         // `cf4 rules` says whose they are, and who was told ([`rules`], [`rules_set`]).
-        BoardReply::GlobalRules { settings, .. } => rules_blocks(settings),
+        BoardReply::ThreadRules { settings, .. } => rules_blocks(settings),
+        BoardReply::RuleSets { sets, .. } => rule_sets(sets),
+        BoardReply::RuleSetSaved { set, .. } => {
+            format!("The rule set {:?} is saved. {}\n", set.name, how_to_apply(set))
+        }
+        BoardReply::RuleSetDeleted { .. } => {
+            "The rule set is deleted. A thread that was given a copy of it keeps its rules.\n".to_owned()
+        }
         BoardReply::DefaultTeam { members: None, .. } => "No Default Team is saved on this host.\n".to_owned(),
         BoardReply::DefaultTeam { members: Some(members), .. } => default_team(members),
         BoardReply::DefaultTeamSaved { members, updated_projects, .. } => {

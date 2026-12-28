@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Setting up Consensus: the Coordinator's Default rules, Settings → Default Counsel & Consensus,
+// Setting up Consensus: the Coordinator's rules in a rule set, Settings → Default Counsel & Consensus,
 // the New project form it fills in, and a project's own Coordinator and Counsels.
 
 import { act } from "react";
@@ -12,7 +12,9 @@ import type { GlobalRules } from "../bindings/GlobalRules";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
+import type { RuleSetView } from "../bindings/RuleSetView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { HostIdentityInfo } from "../host/link";
 import { CONSENSUS_PRIVACY } from "./consensus";
 import { countDirtyCounsels, defaultFromDrafts, draftsFromDefault, missingFromDefaultCounsel, NO_COUNSELS, nextCoordinatorName } from "./defaultCounsel";
@@ -90,7 +92,9 @@ const board = (...members: MemberView[]): BoardView => ({
 
 function makeHost(start: { counsel?: DefaultCounsel | null; noDefaultCounsel?: boolean; team?: MemberSpec[] | null; rules?: GlobalRules } = {}) {
   let counsel = start.counsel ?? null;
-  let rules: GlobalRules = start.rules ?? { all: "", roles: [] };
+  /** The person's own rule set. */
+  let house: RuleSetView = { id: "own-1", name: "House", builtIn: false, revision: "r1", rules: start.rules ?? { all: "", roles: [] } };
+  const ruleSets = () => ruleSetsReply([...OFFERED_SETS, house]);
   let refusal: string | null = null;
   let held: string | null = null;
   const refusedNames = new Map<string, string>();
@@ -118,14 +122,11 @@ function makeHost(start: { counsel?: DefaultCounsel | null; noDefaultCounsel?: b
         return { reply: "defaultCounsel", config: counsel };
       case "defaultTeamGet":
         return { reply: "defaultTeam", members: start.team ?? null, revision: start.team ? "r1" : null };
-      case "globalRulesGet":
-        return {
-          reply: "globalRules",
-          settings: { rules, blockMaxBytes: 2500, builtIn: { all: "For all.", roles: [{ role: "counsel", text: "Counsel's own." }], consensusCoordinator: "Compare, never vote." } },
-        };
-      case "globalRulesSet":
-        rules = { ...rules, consensusCoordinator: call.consensus_coordinator ?? rules.consensusCoordinator ?? "" };
-        return { reply: "globalRules", settings: { rules, blockMaxBytes: 2500 } };
+      case "ruleSetsList":
+        return { ...ruleSets(), built_in: { all: "For all.", roles: [{ role: "counsel", text: "Counsel's own." }], consensusCoordinator: "Compare, never vote." } };
+      case "ruleSetSave":
+        house = { ...house, rules: call.rules };
+        return { ...ruleSets(), reply: "ruleSetSaved", set: house };
       case "memberAdd":
         return { reply: "member", member: member(call.name, { isConsensusCoordinator: call.is_consensus_coordinator ?? false, held }) };
       case "memberConsensusSet":
@@ -283,23 +284,25 @@ describe("Settings with several sections edited", () => {
   it("names them as a sentence lists them before anything is discarded", async () => {
     const host = makeHost({ team: [WORKER] });
     const page = await settings(host, "rules");
+    await set(page.querySelector<HTMLSelectElement>('select[aria-label="Rule set"]')!, "own-1");
     await set(page.querySelector<HTMLTextAreaElement>("textarea.rules-text")!, "Typed.");
     await press(page, "Default Counsel & Consensus");
     await press(page, "Hire Counsel");
     await press(page, "Close");
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Default rules (1) and Default Counsel & Consensus (1) have unsaved changes.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Rules (1) and Default Counsel & Consensus (1) have unsaved changes.");
     await press(page, "Keep editing");
     await press(page, "Default team");
     await press(page, "Add light tester");
     await press(page, "Close");
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Default rules (1), Default team (1) and Default Counsel & Consensus (1) have unsaved changes.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Rules (1), Default team (1) and Default Counsel & Consensus (1) have unsaved changes.");
   });
 });
 
-describe("Default rules → Consensus Coordinator", () => {
-  it("shows its built-in rules read-only, and saves its own block with no other", async () => {
+describe("A rule set → Consensus Coordinator", () => {
+  it("shows its built-in rules read-only, and saves its own block, every other as it was", async () => {
     const host = makeHost({ rules: { all: "", roles: [{ role: "counsel", text: "Counsel rules." }] } });
     const page = await settings(host, "rules");
+    await set(page.querySelector<HTMLSelectElement>('select[aria-label="Rule set"]')!, "own-1");
     await act(async () => page.querySelector<HTMLElement>('.rules-entry[data-key="consensusCoordinator"]')!.click());
     expect(page.querySelector(".rules-editor h3")?.textContent).toBe("Consensus Coordinator");
     await press(page, "Built-in instructions for Consensus Coordinator");
@@ -308,12 +311,13 @@ describe("Default rules → Consensus Coordinator", () => {
     expect(text().value).toBe("");
     await set(text(), "Always show the count.");
     await press(page, "Save");
-    expect(host.sent("globalRulesSet")).toEqual([{ call: "globalRulesSet", consensus_coordinator: "Always show the count." }]);
+    const roles = [{ role: "counsel", text: "Counsel rules." }];
+    expect(host.sent("ruleSetSave").map((call) => call.rules)).toEqual([{ all: "", roles, consensusCoordinator: "Always show the count." }]);
     expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 1 block.");
 
     await press(page, "Clear block");
     await press(page, "Save");
-    expect(host.sent("globalRulesSet").at(-1)).toEqual({ call: "globalRulesSet", consensus_coordinator: "" });
+    expect(host.sent("ruleSetSave").at(-1)?.rules).toEqual({ all: "", roles });
     await act(async () => page.querySelector<HTMLElement>('.rules-entry[data-key="counsel"]')!.click());
     expect(text().value).toBe("Counsel rules.");
   });
@@ -411,7 +415,7 @@ describe("New project with Consensus", () => {
       ["coordinator", "counsel", true, undefined],
     ]);
     expect(host.sent("projectStart")[0]!.members.at(-1)).toMatchObject({ model: "openai/luna", effort: "high", args: ["--calm"], read: "tok.pi", tier: null });
-    expect(host.calls.filter((one) => !["harnesses", "models", "defaultTeamGet", "defaultCounselGet", "projectStart"].includes(one.call))).toEqual([]);
+    expect(host.calls.filter((one) => !["harnesses", "models", "defaultTeamGet", "defaultCounselGet", "ruleSetsList", "projectStart"].includes(one.call))).toEqual([]);
   });
 
   it("takes the Default Team alone where no Default Counsel is saved, and offers Consensus still", async () => {

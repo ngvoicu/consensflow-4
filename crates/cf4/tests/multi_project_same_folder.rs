@@ -173,13 +173,14 @@ async fn a_second_project_in_a_folder_is_added_only_with_new_and_the_folder_alon
         &["project", "add", at, "--chief-name", "boss"][..],
         &["project", "add", at, "--model", "any"][..],
         &["project", "add", at, "--effort", "low"][..],
+        &["project", "add", at, "--rules", "Marketing"][..],
         &["project", "add", at, "--", "--extra"][..],
     ] {
         let why = shared.refused(outside, args).await;
         assert!(
             why.contains(&format!(
-                "project already exists in {at}; pass --new to create another project here, or omit Chief options to \
-                 look it up"
+                "project already exists in {at}; pass --new to create another project here, or omit the Chief \
+                 options and --rules to look it up"
             )),
             "{args:?}: {why}"
         );

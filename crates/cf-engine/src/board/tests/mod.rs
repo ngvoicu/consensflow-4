@@ -22,6 +22,7 @@ mod memory;
 mod messages;
 mod projects;
 mod routing;
+mod rule_sets;
 mod tasks;
 mod threads;
 mod views;

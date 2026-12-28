@@ -3,7 +3,7 @@
 //! about what may happen are `cf-engine`'s.
 //!
 //! Organized into domain submodules (`schema`, `migrate`, `projects`, `members`, `consensus`,
-//! `default_team`, `default_counsel`, `blocks`, `tasks`, `stops`, `messages`, `reminders`, `routines`, `said`, `processes`, `receipts`) with
+//! `default_team`, `default_counsel`, `rule_sets`, `blocks`, `tasks`, `stops`, `messages`, `reminders`, `routines`, `said`, `processes`, `receipts`) with
 //! `prepare_cached()` on hot queries (`ARCH-25`).
 
 use std::cell::Cell;
@@ -28,6 +28,7 @@ mod projects;
 mod receipts;
 mod reminders;
 mod routines;
+mod rule_sets;
 mod said;
 mod schema;
 mod specs;
@@ -51,6 +52,7 @@ pub use projects::GlobalRulesState;
 pub use receipts::{project_incarnation_receipt_scope, Reservation};
 pub use reminders::{Reminder, ReminderSet};
 pub use routines::{NewRoutineRun, Routine, RoutineRun, RoutineSettings};
+pub use rule_sets::RuleSet;
 pub use schema::SCHEMA_VERSION;
 pub use specs::{
     decode_spec_milestones, encode_spec_milestones, NeutralCriterion, NeutralSpec, NewProjectSpec, ProjectSpec,
@@ -134,6 +136,11 @@ pub enum LedgerError {
     ReceiptExists,
     #[error("{0}")]
     RulesRepairRequired(String),
+    #[error(
+        "your rule sets on this host cannot be read ({0}): they are left as they are, not overwritten; repair \
+         app_settings.rule_sets first"
+    )]
+    RuleSetsUnreadable(String),
     #[error("memory {0} does not belong to this project")]
     MemoryCrossProject(&'static str),
     #[error("this memory record has already been superseded")]

@@ -15,7 +15,7 @@ pub use board::{
     Board, BoardError, Caller, Cause, ConsensusAsk, ExhaustedDispatch, ExhaustedStage, MemorySaveInput,
     MemorySearchQuery, MemorySearchResult, NamesConversation, NativeSpecCreateInput, NativeSpecUpdateInput, ReadsRuns,
     RefusalCause, RoutineTick, Runs, RunsAs, RuntimeState, Said, SlotPlan, Switching, TaskNewOptions, ThreadStart,
-    Trouble, BLIND_MEMORY_HANDLE, COMPACT_PREVIEW_CHARS, TASK_SPECS_MAX,
+    Trouble, BLIND_MEMORY_HANDLE, COMPACT_PREVIEW_CHARS, MAX_CUSTOM_RULE_SETS, TASK_SPECS_MAX,
 };
 pub use delivery::{turn_ended, GaveUp, Hold, PaneFacts};
 pub use telling::{Outcome, Proof, RestBlocker, Step, Telling, Way};

@@ -723,7 +723,9 @@ impl Ledger {
                 attempt_at_ms = NULL, attempt_trigger = NULL, version = version + 1
              WHERE attempt_version IS NOT NULL;",
         )?;
-        crate::projects::transition_legacy_architect_advisor_rules(&tx)?;
+        // The rules a host had for all its threads: each has a copy of its own since layout 54, which an
+        // upgrade just above made of them. Nothing reads them any more.
+        tx.execute("DELETE FROM app_settings WHERE key = 'global_rules'", [])?;
         tx.commit()?;
         Ok(Self { host_open, held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
     }

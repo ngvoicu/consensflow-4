@@ -18,7 +18,7 @@ pub use crate::memory::{
 use crate::osc7501::Osc7501Record;
 use crate::policy::BoardCallEffect;
 use crate::routines::{RoutineRunView, RoutineSchedule, RoutineSpec, RoutineView};
-use crate::rules::{GlobalRules, GlobalRulesView, RoleRules};
+use crate::rules::{GlobalRules, GlobalRulesView, RoleRules, RuleSetView};
 use crate::specs::{
     NativeSpecPriority, NativeSpecStatus, NativeSpecSummary, NativeSpecView, SpecCriterionInput, SpecExportBundle,
     SpecMilestoneView, SpecsFileView, SpecsTreeView,
@@ -1289,8 +1289,7 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<MemberSessionSpec>>", optional)]
         sessions: Vec<MemberSessionSpec>,
-        /// The rules its thread begins with, in place before any terminal starts; left out, a copy of
-        /// the Default rules ([`BoardCall::GlobalRulesGet`]).
+        /// The rules its thread begins with, in place before any terminal starts; left out, none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         rules: Option<GlobalRules>,
@@ -1305,8 +1304,8 @@ pub enum BoardCall {
         #[ts(optional)]
         description: Option<String>,
         fork: bool,
-        /// The rules it begins with, as [`BoardCall::ProjectStart`]'s. A fork has those of the thread it
-        /// is made from: given any, it is refused.
+        /// The rules it begins with; left out, a copy of those of the thread it is made from, as they are
+        /// now. A fork has those always: given any, it is refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         rules: Option<GlobalRules>,
@@ -1727,30 +1726,33 @@ pub enum BoardCall {
     SpecsFile {
         path: String,
     },
-    /// Reads the person's Default rules on this host (`crate::rules`): what a thread begins with a copy
-    /// of. Project-less. The person's alone.
-    GlobalRulesGet,
-    /// Changes the Default rules: a block left out stays as it is, an empty (or only whitespace) block
-    /// is cleared. Each block is checked by [`crate::check_rules_block`]. No thread there is has its
-    /// rules changed, and nobody is told. Project-less. The person's alone.
-    GlobalRulesSet {
-        /// The block for all roles: left out, it stays as it is; empty, it is cleared.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        all: Option<String>,
-        /// Blocks for single roles, each role at most once; a role left out stays as it is.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(as = "Option<Vec<RoleRules>>", optional)]
-        roles: Vec<RoleRules>,
-        /// The Consensus Coordinator's block: left out, it stays as it is; empty, it is cleared.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        consensus_coordinator: Option<String>,
+    /// Lists the rule sets of this host (`crate::rules`): those ConsensFlow offers, then the person's
+    /// own. Project-less. The person's alone.
+    RuleSetsList,
+    /// Makes a rule set of the person's own (no `id`), or changes and renames the one `id` names, every
+    /// block of it: an empty (or only whitespace) block and a role left out are cleared. Each block is
+    /// checked by [`crate::check_rules_block`]. Refused where `expected_revision` is not the set's
+    /// [`RuleSetView::revision`] now, for a set ConsensFlow offers, and for a name another set has, in
+    /// whatever case. No thread there is has its rules changed. Project-less. The person's alone.
+    RuleSetSave {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        expected_revision: Option<String>,
+        name: String,
+        #[serde(deserialize_with = "crate::rules::as_written")]
+        rules: GlobalRules,
+    },
+    /// Deletes a rule set of the person's own; a thread that was given a copy of it keeps its rules.
+    /// Refused as a [`BoardCall::RuleSetSave`] of it is. Project-less. The person's alone.
+    RuleSetDelete {
+        id: String,
+        expected_revision: String,
     },
     /// Reads the thread's own rules. The person's alone.
     ThreadRulesGet,
     /// Saves the thread's own rules, every block of them: an empty (or only whitespace) block and a
-    /// role left out are cleared. Each block is checked as [`BoardCall::GlobalRulesSet`]'s. Refused where
+    /// role left out are cleared. Each block is checked as [`BoardCall::RuleSetSave`]'s. Refused where
     /// `expected_revision` is not [`GlobalRulesView::revision`] of the rules it has now. Its running
     /// standing members whose rules changed are given them with their next turn or inbox read, and none
     /// is woken for it; a task under way keeps the rules it began with, and no other thread is touched.
@@ -2426,15 +2428,42 @@ pub enum BoardReply {
     SpecsFile {
         file: SpecsFileView,
     },
-    /// The Default rules, as [`BoardCall::GlobalRulesGet`] reads them or [`BoardCall::GlobalRulesSet`]
-    /// left them; or a thread's, of [`BoardCall::ThreadRulesGet`] or [`BoardCall::ThreadRulesSet`].
-    GlobalRules {
+    /// A thread's rules, of [`BoardCall::ThreadRulesGet`] or [`BoardCall::ThreadRulesSet`].
+    ThreadRules {
         settings: GlobalRulesView,
         /// Each standing member running now whose session is given the changed rules with its next
         /// turn or inbox read (`<project-slug>/@<member>`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<String>>", optional)]
         notified: Vec<String>,
+    },
+    /// The rule sets of this host: those ConsensFlow offers, then the person's own as they were made.
+    RuleSets {
+        sets: Vec<RuleSetView>,
+        /// The most one block may hold.
+        block_max_bytes: u32,
+        /// As [`GlobalRulesView::built_in`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        built_in: Option<GlobalRules>,
+    },
+    /// The rule set as it was saved, and all of them with it, as [`BoardReply::RuleSets`] has them.
+    RuleSetSaved {
+        set: RuleSetView,
+        sets: Vec<RuleSetView>,
+        block_max_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        built_in: Option<GlobalRules>,
+    },
+    /// The rule set that was deleted, and all that are left, as [`BoardReply::RuleSets`] has them.
+    RuleSetDeleted {
+        id: String,
+        sets: Vec<RuleSetView>,
+        block_max_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        built_in: Option<GlobalRules>,
     },
     /// The person's Default Team on this host, and the revision a save of it names; no `members`
     /// where none was ever saved.
@@ -2688,7 +2717,8 @@ pub(crate) mod tests {
             assert!(from_value::<TaskState>(json!(state)).is_err(), "{state}");
         }
         for wire in [
-            json!({"call": "globalRulesSet", "roles": [{"role": "lead", "text": "x"}]}),
+            json!({"call": "globalRulesGet"}),
+            json!({"call": "globalRulesSet", "all": "x"}),
             json!({"call": "taskAssign", "task_id": "T-1", "role": "lead"}),
             json!({"call": "taskCheck", "task_id": "T-1", "what": "Reviewed"}),
             json!({"call": "teamNotify"}),
@@ -2840,8 +2870,9 @@ pub(crate) mod tests {
             BoardCall::TasksDeleteFinished,
             BoardCall::SpecsTree,
             BoardCall::SpecsFile { path: s() },
-            BoardCall::GlobalRulesGet,
-            BoardCall::GlobalRulesSet { all: Some(s()), roles: Vec::new(), consensus_coordinator: None },
+            BoardCall::RuleSetsList,
+            BoardCall::RuleSetSave { id: None, expected_revision: None, name: s(), rules: GlobalRules::default() },
+            BoardCall::RuleSetDelete { id: s(), expected_revision: s() },
             BoardCall::ThreadRulesGet,
             BoardCall::ThreadRulesSet {
                 expected_revision: Some(s()),
@@ -3626,37 +3657,12 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_value::<TaskView>(wire).unwrap(), held);
     }
 
-    /// Global rules calls and their reply on the wire: a block left out of a set is `None` and
-    /// an empty one is `Some("")` (left as it is, and cleared), and `notified` is additive,
-    /// left off the wire while empty.
+    /// The calls on a thread's rules and their reply on the wire: a save holds every block, and
+    /// `notified` is additive, left off the wire while empty.
     #[test]
-    fn global_rules_calls_and_reply_on_the_wire() {
+    fn thread_rules_calls_and_reply_on_the_wire() {
         use crate::rules::GLOBAL_RULES_BLOCK_MAX_BYTES;
 
-        let get: BoardCall = serde_json::from_str(r#"{"call":"globalRulesGet"}"#).unwrap();
-        assert_eq!(get, BoardCall::GlobalRulesGet);
-        assert!(get.is_read_only() && !get.is_durable_mutation());
-
-        let bare: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet"}"#).unwrap();
-        assert_eq!(bare, BoardCall::GlobalRulesSet { all: None, roles: Vec::new(), consensus_coordinator: None });
-        assert!(bare.is_durable_mutation() && !bare.is_read_only());
-        assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({ "call": "globalRulesSet" }));
-
-        let clear: BoardCall =
-            serde_json::from_str(r#"{"call":"globalRulesSet","all":"","roles":[{"role":"designer","text":"x"}]}"#)
-                .unwrap();
-        let expected = BoardCall::GlobalRulesSet {
-            all: Some(String::new()),
-            roles: vec![RoleRules { role: MemberRole::Designer, text: "x".to_owned() }],
-            consensus_coordinator: None,
-        };
-        assert_eq!(clear, expected);
-        let back: BoardCall = serde_json::from_value(serde_json::to_value(&clear).unwrap()).unwrap();
-        assert_eq!(back, expected);
-        let null_all: BoardCall = serde_json::from_str(r#"{"call":"globalRulesSet","all":null}"#).unwrap();
-        assert_eq!(null_all, BoardCall::GlobalRulesSet { all: None, roles: Vec::new(), consensus_coordinator: None });
-
-        // A thread's are saved whole: every block is there, none left out unnoticed.
         let set = BoardCall::ThreadRulesSet {
             expected_revision: Some("r1".to_owned()),
             all: String::new(),
@@ -3682,16 +3688,115 @@ pub(crate) mod tests {
             built_in: None,
             architect_archive: None,
         };
-        let reply = BoardReply::GlobalRules { settings: settings.clone(), notified: Vec::new() };
+        let reply = BoardReply::ThreadRules { settings: settings.clone(), notified: Vec::new() };
         let value = serde_json::to_value(&reply).unwrap();
-        assert_eq!(value["reply"], serde_json::json!("globalRules"));
+        assert_eq!(value["reply"], serde_json::json!("threadRules"));
         assert!(value.get("notified").is_none(), "{value}");
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), reply);
 
-        let told = BoardReply::GlobalRules { settings, notified: vec!["shop/@chief".to_owned()] };
+        let told = BoardReply::ThreadRules { settings, notified: vec!["shop/@chief".to_owned()] };
         let value = serde_json::to_value(&told).unwrap();
         assert_eq!(value["notified"], serde_json::json!(["shop/@chief"]));
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), told);
+    }
+
+    /// The calls on the rule sets and their replies on the wire: a save with no `id` makes one, a set
+    /// ConsensFlow offers has no `revision`, and the person's own no `about`.
+    #[test]
+    fn rule_set_calls_and_replies_on_the_wire() {
+        use serde_json::json;
+
+        let rules = GlobalRules { all: "Be brief.".to_owned(), ..Default::default() };
+        let calls = [
+            (BoardCall::RuleSetsList, json!({"call": "ruleSetsList"})),
+            (
+                BoardCall::RuleSetSave {
+                    id: Some("a1".to_owned()),
+                    expected_revision: Some("r1".to_owned()),
+                    name: "House".to_owned(),
+                    rules: rules.clone(),
+                },
+                json!({
+                    "call": "ruleSetSave", "id": "a1", "expected_revision": "r1", "name": "House",
+                    "rules": { "all": "Be brief.", "roles": [] }
+                }),
+            ),
+            (
+                BoardCall::RuleSetDelete { id: "a1".to_owned(), expected_revision: "r1".to_owned() },
+                json!({"call": "ruleSetDelete", "id": "a1", "expected_revision": "r1"}),
+            ),
+        ];
+        for (call, wire) in calls {
+            assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
+            assert_eq!(call.is_durable_mutation(), call != BoardCall::RuleSetsList, "{call:?}");
+        }
+        let made = json!({"call": "ruleSetSave", "name": "House", "rules": {}});
+        assert_eq!(
+            serde_json::from_value::<BoardCall>(made).unwrap(),
+            BoardCall::RuleSetSave {
+                id: None,
+                expected_revision: None,
+                name: "House".to_owned(),
+                rules: GlobalRules::default(),
+            }
+        );
+        for incomplete in [
+            json!({"call": "ruleSetSave", "name": "House"}),
+            json!({"call": "ruleSetSave", "rules": {}}),
+            json!({"call": "ruleSetDelete", "id": "a1"}),
+        ] {
+            assert!(serde_json::from_value::<BoardCall>(incomplete.clone()).is_err(), "{incomplete}");
+        }
+
+        let offered = RuleSetView {
+            id: "software".to_owned(),
+            name: "Software engineering".to_owned(),
+            about: Some("For code.".to_owned()),
+            built_in: true,
+            revision: None,
+            rules: rules.clone(),
+        };
+        let own = RuleSetView {
+            id: "a1".to_owned(),
+            name: "House".to_owned(),
+            about: None,
+            built_in: false,
+            revision: Some("r1".to_owned()),
+            rules,
+        };
+        let rules = json!({ "all": "Be brief.", "roles": [] });
+        let shown = json!([
+            { "id": "software", "name": "Software engineering", "about": "For code.", "builtIn": true, "rules": rules },
+            { "id": "a1", "name": "House", "builtIn": false, "revision": "r1", "rules": rules },
+        ]);
+        let sets = vec![offered, own.clone()];
+        let replies = [
+            (
+                BoardReply::RuleSets { sets: sets.clone(), block_max_bytes: 2_500, built_in: None },
+                json!({"reply": "ruleSets", "sets": shown, "block_max_bytes": 2500}),
+            ),
+            (
+                BoardReply::RuleSetSaved {
+                    set: own,
+                    sets: sets.clone(),
+                    block_max_bytes: 2_500,
+                    built_in: Some(GlobalRules::default()),
+                },
+                json!({
+                    "reply": "ruleSetSaved", "set": shown[1], "sets": shown, "block_max_bytes": 2500,
+                    "built_in": { "all": "", "roles": [] }
+                }),
+            ),
+            (
+                BoardReply::RuleSetDeleted { id: "a2".to_owned(), sets, block_max_bytes: 2_500, built_in: None },
+                json!({"reply": "ruleSetDeleted", "id": "a2", "sets": shown, "block_max_bytes": 2500}),
+            ),
+        ];
+        for (reply, wire) in replies {
+            assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), reply);
+        }
     }
 
     /// `BC-12`: a member's board links are additive. `None` is left off the
@@ -4248,7 +4353,7 @@ pub(crate) mod tests {
     fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (32, 32));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (33, 33));
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,
                           "harness":"pi","model":null,"effort":null,"read":null,"args":[]});

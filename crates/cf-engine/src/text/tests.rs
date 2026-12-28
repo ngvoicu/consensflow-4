@@ -773,6 +773,39 @@ fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
     assert_eq!(built_in_role_prompts(), built);
 }
 
+/// Every block of a rule set ConsensFlow offers is as the board stores one, within the cap, and for a
+/// role that may be given rules: given to a thread, a set is read back as it was offered.
+#[test]
+fn every_built_in_rule_set_is_whole_and_fit_to_store() {
+    let sets = built_in_rule_sets();
+    let named: Vec<_> = sets.iter().map(|set| (set.id.as_str(), set.name.as_str(), set.about.as_deref())).collect();
+    assert_eq!(
+        named,
+        [
+            ("software", "Software engineering", Some("Concise, pragmatic engineering and code review defaults.")),
+            ("marketing", "Marketing", Some("Articles, posts, pages, emails and visuals.")),
+        ]
+    );
+    for set in sets {
+        assert!(set.built_in && set.revision.is_none(), "{}", set.id);
+        assert_eq!(set.rules.clone().canonical(), set.rules, "{} in canonical form", set.id);
+        assert_eq!(set.rules.consensus_coordinator, "", "{}", set.id);
+        let blocks = set.rules.roles.iter().map(|rules| {
+            assert!(rules.role.is_selectable(), "{}: {:?}", set.id, rules.role);
+            (rules.role.word(), rules.text.as_str())
+        });
+        for (block, text) in blocks.chain([("all", set.rules.all.as_str())]) {
+            assert_eq!(cf_proto::check_rules_block(text).as_deref(), Ok(text), "{}: {block}", set.id);
+            assert!(!text.is_empty() && text.len() <= cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES, "{}: {block}", set.id);
+        }
+        let without =
+            MemberRole::ALL.into_iter().filter(|role| role.is_selectable() && set.rules.for_role(*role).1.is_empty());
+        // The Worker of the engineering set has all it needs in the block for all roles.
+        let expected: &[MemberRole] = if set.id == "software" { &[MemberRole::Worker] } else { &[] };
+        assert_eq!(without.collect::<Vec<_>>(), expected, "{}", set.id);
+    }
+}
+
 /// Rules given apart from the brief are the section the brief ends with, said to replace earlier ones;
 /// rules that are gone are said to be.
 #[test]

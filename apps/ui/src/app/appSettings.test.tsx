@@ -1,19 +1,19 @@
 // @vitest-environment jsdom
 // Settings (the gear, GR-08/GR-09): reachable with no project open, keyed by machine and
-// connection, says which host it edits, and holds the Default rules (eleven blocks, one editor,
-// one Save of what changed) beside Capabilities. The presets above the blocks: `rules.test.tsx`.
+// connection, says which host it edits, and holds the rule sets (eleven blocks, one editor, one
+// Save) beside Capabilities. What is done with whole rule sets: `rules.test.tsx`.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { GlobalRules } from "../bindings/GlobalRules";
-import type { GlobalRulesView } from "../bindings/GlobalRulesView";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
-import type { RoleRulesArchive } from "../bindings/RoleRulesArchive";
+import type { RuleSetView } from "../bindings/RuleSetView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS } from "../host/fixtureRules";
 import type { HostIdentityInfo, Link, LinkState } from "../host/link";
 import type { MachineProfile, MachinesApi, MachinesState } from "../host/machines";
 import { App } from "./App";
@@ -80,30 +80,18 @@ const HOST: HostIdentityInfo = {
   capabilities: ["update-readiness", "member-mcp"],
 };
 
+const HOUSE = "own-1";
+
 /**
- * A host that keeps Default rules as the real one does (a patch on what it holds, empty blocks
- * left out) and minimal host capabilities for cross-section switching tests. It can be slow to
- * answer a call (`hold`) or refuse one (`refuseNext`). Given `builtIn`, it tells its own built-in
- * instructions with the rules, at a read and at a save, as a host that has them does; without, it
- * leaves them out.
- *
- * Given `archive`, it also tells the backup of earlier Architect / Advisor rules that a one-time
- * legacy transition left on the host (`architectArchive`): on the wire, and no part of the window.
+ * A host that keeps one rule set of the person's own, House, beside those ConsensFlow offers, and
+ * minimal host capabilities for cross-section switching tests. It can be slow to answer a call
+ * (`hold`) or refuse one (`refuseNext`). Given `builtIn`, it tells its own built-in instructions
+ * with the sets, at a read and at a save, as a host that has them does; without, it leaves them out.
  */
-function rulesHost(
-  start: GlobalRules,
-  opts: { blockMaxBytes?: number; refuseReads?: number; builtIn?: GlobalRules; archive?: RoleRulesArchive } = {},
-) {
+function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; refuseReads?: number; builtIn?: GlobalRules } = {}) {
   const calls: BoardCall[] = [];
-  let rules = start;
-  const blockMaxBytes = opts.blockMaxBytes ?? 2500;
-  const view = (): GlobalRulesView => ({
-    rules,
-    blockMaxBytes,
-    ...(opts.builtIn ? { builtIn: opts.builtIn } : {}),
-    ...(opts.archive ? { architectArchive: opts.archive } : {}),
-  });
-  const told = (): HostResponse => ({ kind: "board", reply: { reply: "globalRules", settings: view(), notified: [] } });
+  let house: RuleSetView = { id: HOUSE, name: "House", builtIn: false, revision: "r1", rules: start };
+  const told = () => ({ sets: [...OFFERED_SETS, house], block_max_bytes: opts.blockMaxBytes ?? 2500, ...(opts.builtIn ? { built_in: opts.builtIn } : {}) });
   let capabilities: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
   const capabilitiesView = (): HostCapabilitiesView => ({
     settings: capabilities,
@@ -145,18 +133,17 @@ function rulesHost(
       refusals.delete(call.call);
       return { kind: "error", code: "refused", message: why };
     }
-    if (call.call === "globalRulesGet") {
+    if (call.call === "ruleSetsList") {
       if (refuseReads > 0) {
         refuseReads -= 1;
         return { kind: "error", code: "refused", message: "rules are not wired on this host yet" };
       }
-      return told();
+      return { kind: "board", reply: { reply: "ruleSets", ...told() } };
     }
-    if (call.call === "globalRulesSet") {
-      const roles = new Map(rules.roles.map((one) => [one.role, one.text]));
-      for (const one of call.roles ?? []) roles.set(one.role, one.text);
-      rules = { all: call.all ?? rules.all, roles: [...roles].filter(([, text]) => text !== "").map(([role, text]) => ({ role, text })) };
-      return told();
+    if (call.call === "ruleSetSave") {
+      expect([call.id, call.name, call.expected_revision]).toEqual([house.id, house.name, house.revision]);
+      house = { ...house, revision: `${house.revision}+`, rules: call.rules };
+      return { kind: "board", reply: { reply: "ruleSetSaved", set: house, ...told() } };
     }
     if (call.call === "projectList") return { kind: "board", reply: { reply: "projects", projects: [] } };
     return { kind: "ok" };
@@ -166,12 +153,13 @@ function rulesHost(
     bridge,
     request,
     calls,
-    sets: () => calls.filter((call) => call.call === "globalRulesSet"),
-    reads: () => calls.filter((call) => call.call === "globalRulesGet").length,
+    /** The rules of each save sent: the whole set every time. */
+    saves: () => calls.flatMap((call) => (call.call === "ruleSetSave" ? [call.rules] : [])),
+    reads: () => calls.filter((call) => call.call === "ruleSetsList").length,
     /** The calls of one kind sent so far. */
     sent: (kind: BoardCall["call"]) => calls.filter((call) => call.call === kind),
-    /** What the host holds now. */
-    rules: () => rules,
+    /** The rules of House as the host holds them now. */
+    rules: () => house.rules,
     /** What the host holds as capability choices now. */
     capabilities: () => capabilities,
     /** Holds back the host's answers to this call (sent, not applied) until the returned function is called. */
@@ -217,6 +205,25 @@ const rulesTab = (page: ParentNode) => page.querySelector<HTMLButtonElement>("#s
 const capabilityOption = (page: ParentNode, kind: "browserUse" | "computerUse", mode: "native" | "consensflow") =>
   page.querySelector<HTMLInputElement>(`.capability-choice[data-capability="${kind}"] input[value="${mode}"]`);
 
+/** Shows House, the one rule set here that is the person's to edit. */
+async function pickHouse(page: ParentNode): Promise<void> {
+  const list = page.querySelector<HTMLSelectElement>('select[aria-label="Rule set"]');
+  expect(list?.disabled).toBe(false);
+  await act(async () => {
+    if (list) {
+      list.value = HOUSE;
+      list.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  });
+}
+/** Settings, opened on House. */
+async function open(element: React.ReactElement): Promise<HTMLElement> {
+  const page = await mount(element);
+  await settle();
+  await pickHouse(page);
+  return page;
+}
+
 async function type(page: ParentNode, text: string): Promise<void> {
   const area = editor(page);
   expect(area).not.toBeNull();
@@ -240,14 +247,14 @@ async function textIn(page: ParentNode, key: string): Promise<string | undefined
 describe("AppSettingsDialog", () => {
   it("says which host it edits and warns against secrets", async () => {
     const host = rulesHost({ all: "", roles: [] });
-    const page = await mount(<AppSettingsDialog key="local:1" bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog key="local:1" bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect(page.querySelector("dialog.app-settings")).not.toBeNull();
     expect(page.querySelector("#app-settings-title")?.textContent).toBe("App settings");
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBeNull();
     expect(page.querySelector(".settings-head")?.textContent).toContain("Do not store secrets or tokens here");
     expect([...page.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
-      "Default rules",
+      "Rules",
       "Default team",
       "Default Counsel & Consensus",
       "Capabilities",
@@ -271,7 +278,7 @@ describe("AppSettingsDialog", () => {
         { role: "reviewer", text: "🙂" },
       ],
     });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
     const groups = [...page.querySelectorAll(".rules-group")].map((group) => [
       group.querySelector(".rules-group-title")?.textContent,
@@ -315,7 +322,7 @@ describe("AppSettingsDialog", () => {
 
   it("marks the Video designer block under Media dirty and saves it independently of Image designer", async () => {
     const host = rulesHost({ all: "", roles: [{ role: "designer", text: "Keep colors consistent." }] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     const video = entry(page, "video");
     expect(video?.closest(".rules-group")?.querySelector(".rules-group-title")?.textContent).toBe("Media");
     await press(video);
@@ -323,9 +330,9 @@ describe("AppSettingsDialog", () => {
     const text = "Keep the camera steady.";
     await type(page, text);
     expect(keysWith(page, "dirty")).toEqual(["video"]);
-    expect(rulesTab(page)?.textContent).toBe("Default rules1 unsaved");
+    expect(rulesTab(page)?.textContent).toBe("Rules1 unsaved");
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "video", text }] }]);
+    expect(host.saves()).toEqual([{ all: "", roles: [{ role: "designer", text: "Keep colors consistent." }, { role: "video", text }] }]);
     expect(keysWith(page, "dirty")).toEqual([]);
     expect(editor(page)?.value).toBe(text);
     expect(await textIn(page, "designer")).toBe("Keep colors consistent.");
@@ -333,7 +340,7 @@ describe("AppSettingsDialog", () => {
 
   it("blocks a block over the host's limit, in the editor, in the list and at Save", async () => {
     const host = rulesHost({ all: "", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     const save = button(page, "Save");
     expect(save?.disabled).toBe(true);
 
@@ -368,7 +375,7 @@ describe("AppSettingsDialog", () => {
     await act(async () => {
       save?.click();
     });
-    expect(host.sets()).toEqual([]);
+    expect(host.saves()).toEqual([]);
 
     await type(page, "é".repeat(1250));
     expect(save?.disabled).toBe(false);
@@ -376,7 +383,7 @@ describe("AppSettingsDialog", () => {
 
   it("takes the limit from the host, not from a number of its own", async () => {
     const host = rulesHost({ all: "", roles: [] }, { blockMaxBytes: 12 });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     await type(page, "twelve bytes");
     expect(page.querySelector(".rules-meter-count")?.textContent).toBe("12 / 12 B");
     expect(button(page, "Save")?.disabled).toBe(false);
@@ -385,9 +392,9 @@ describe("AppSettingsDialog", () => {
     expect(button(page, "Save")?.disabled).toBe(true);
   });
 
-  it("keeps every draft across blocks and sections, and saves only what changed", async () => {
+  it("keeps every draft across blocks and sections, and saves the set whole", async () => {
     const host = rulesHost({ all: "A", roles: [{ role: "chief", text: "C" }, { role: "worker", text: "W" }] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     const save = button(page, "Save");
     expect(save?.disabled).toBe(true);
     expect(page.querySelector(".settings-foot-status")?.textContent).toContain("No unsaved changes.");
@@ -406,7 +413,7 @@ describe("AppSettingsDialog", () => {
     // Nothing typed went with the block that was left, or with a look at the other section.
     await press(capabilitiesTab(page));
     expect(page.querySelector<HTMLElement>("#settings-panel-rules")?.hidden).toBe(true);
-    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Default rules2 unsaved");
+    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Rules2 unsaved");
     await press(rulesTab(page));
     await press(entry(page, "counsel"));
     expect(editor(page)?.value).toBe("C rules  \n");
@@ -417,35 +424,31 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-foot-status")?.textContent).toContain("2 blocks edited, not saved yet.");
 
     await press(save);
-    const sets = host.sets();
-    expect(sets).toEqual([{ call: "globalRulesSet", roles: [{ role: "counsel", text: "C rules" }, { role: "worker", text: "" }] }]);
-    expect(sets[0] && "all" in sets[0]).toBe(false);
+    expect(host.saves()).toEqual([{ all: "A", roles: [{ role: "chief", text: "C" }, { role: "counsel", text: "C rules" }] }]);
 
     // Saved: who gets them and who does not, the host's own text in the editor, and nothing left to save.
     const said = page.querySelector(".rules-saved");
     expect(said?.getAttribute("role")).toBe("status");
-    expect(said?.textContent).toBe("Saved 2 blocks. New threads begin with these rules. Existing threads keep theirs.");
+    expect(said?.textContent).toBe("Saved 2 blocks. Threads that have a copy keep it as it was.");
     expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
-    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Default rules");
+    expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Rules");
     expect(editor(page)?.value).toBe("C rules");
     expect(sizeOf(page, "counsel")).toBe("7 / 2,500");
     expect(entry(page, "worker")?.dataset.filled).toBeUndefined();
     expect(save?.disabled).toBe(true);
 
-    // The block for all roles alone: cleared with an empty text, and no role is named.
+    // The block for all roles: cleared, and every other as it was saved.
     await press(entry(page, "all"));
     await press(button(page, "Clear block"));
     expect(button(page, "Revert")).toBeTruthy();
     await press(save);
-    const second = host.sets()[1];
-    expect(second).toEqual({ call: "globalRulesSet", all: "" });
-    expect(second && "roles" in second).toBe(false);
+    expect(host.saves()[1]).toEqual({ all: "", roles: [{ role: "chief", text: "C" }, { role: "counsel", text: "C rules" }] });
     expect(entry(page, "all")?.dataset.filled).toBeUndefined();
   });
 
   it("puts a block back as saved", async () => {
     const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     await type(page, "A, edited");
     expect(button(page, "Save")?.disabled).toBe(false);
     await press(button(page, "Revert"));
@@ -455,8 +458,8 @@ describe("AppSettingsDialog", () => {
 
     await type(page, "B");
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
-    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. New threads begin with these rules. Existing threads keep theirs.");
+    expect(host.saves()).toEqual([{ all: "B", roles: [] }]);
+    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. Threads that have a copy keep it as it was.");
   });
 
   it("keeps what was typed when the host refuses a save", async () => {
@@ -464,12 +467,12 @@ describe("AppSettingsDialog", () => {
     const bridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (req) =>
-        req.op === "board" && req.call.call === "globalRulesSet" ? { kind: "error", code: "refused", message: "only you may change the Default rules" } : host.request(req),
+        req.op === "board" && req.call.call === "ruleSetSave" ? { kind: "error", code: "refused", message: "only you may change the rule sets" } : host.request(req),
     };
-    const page = await mount(<AppSettingsDialog bridge={bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={bridge} hostLabel="Local" onClose={() => undefined} />);
     await type(page, "B");
     await press(button(page, "Save"));
-    expect(page.querySelector('.settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the Default rules");
+    expect(page.querySelector('.settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the rule sets");
     expect(editor(page)?.value).toBe("B");
     expect(entry(page, "all")?.dataset.dirty).toBe("true");
     expect(button(page, "Save")?.disabled).toBe(false);
@@ -477,7 +480,7 @@ describe("AppSettingsDialog", () => {
 
   it("keeps the draft when the connection drops for a moment, and cannot save it meanwhile", async () => {
     const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected onClose={() => undefined} />);
     await type(page, "A, edited");
     await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected={false} onClose={() => undefined} />);
     expect(editor(page)?.value).toBe("A, edited");
@@ -492,7 +495,7 @@ describe("AppSettingsDialog", () => {
   it("shows why the rules could not be read, and reads them again when asked", async () => {
     const host = rulesHost({ all: "A", roles: [] }, { refuseReads: 1 });
     const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
-    expect(page.textContent).toContain("The Default rules could not be read");
+    expect(page.textContent).toContain("The rule sets could not be read");
     expect(page.querySelector('#settings-panel-rules [role="alert"]')?.textContent).toBe("rules are not wired on this host yet");
     expect(editor(page)).toBeNull();
     expect(entry(page, "all")?.disabled).toBe(true);
@@ -503,14 +506,15 @@ describe("AppSettingsDialog", () => {
       await Promise.resolve();
     });
     expect(host.reads()).toBe(2);
-    expect(editor(page)?.value).toBe("A");
     expect(entry(page, "all")?.disabled).toBe(false);
+    await pickHouse(page);
+    expect(editor(page)?.value).toBe("A");
   });
 
   it("starts afresh when the machine or connection it is keyed by changes", async () => {
     const local = rulesHost({ all: "Local rules", roles: [] });
     const remote = rulesHost({ all: "", roles: [{ role: "tester", text: "Remote tester rules" }] });
-    const page = await mount(<AppSettingsDialog key="local:1" bridge={local.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog key="local:1" bridge={local.bridge} hostLabel="Local" onClose={() => undefined} />);
     await press(entry(page, "chief"));
     await type(page, "A draft for the local host");
     expect(entry(page, "chief")?.dataset.dirty).toBe("true");
@@ -524,6 +528,7 @@ describe("AppSettingsDialog", () => {
     await show(<AppSettingsDialog key="local:2" bridge={local.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect(local.reads()).toBe(2);
     expect(entry(page, "all")?.getAttribute("aria-current")).toBe("true");
+    await pickHouse(page);
     expect(editor(page)?.value).toBe("Local rules");
     expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
 
@@ -531,6 +536,7 @@ describe("AppSettingsDialog", () => {
     await show(<AppSettingsDialog key="zeewin2:3" bridge={remote.bridge} hostLabel="Windows Box" isRemote onClose={() => undefined} />);
     expect(remote.reads()).toBe(1);
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Windows Box");
+    await pickHouse(page);
     expect(editor(page)?.value).toBe("");
     expect([...page.querySelectorAll<HTMLElement>('.rules-entry[data-filled="true"]')].map((one) => one.dataset.key)).toEqual(["tester"]);
   });
@@ -538,13 +544,13 @@ describe("AppSettingsDialog", () => {
   it("asks before closing with rules edited and not saved, and never by a browser dialog", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     const dialog = page.querySelector<HTMLDialogElement>("dialog");
     await type(page, "A, edited");
 
     await press(button(page, "Close"));
     expect(closed).toBe(0);
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 Default rules block is edited and not saved.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 block of a rule set is edited and not saved.");
     await press(button(page, "Keep editing"));
     expect(page.querySelector(".settings-leave")).toBeNull();
     expect(editor(page)?.value).toBe("A, edited");
@@ -582,7 +588,7 @@ describe("AppSettingsDialog", () => {
   it("closes at once with nothing unsaved", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     const esc = new Event("cancel", { cancelable: true });
     await act(async () => {
       page.querySelector("dialog")?.dispatchEvent(esc);
@@ -593,14 +599,14 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-leave")).toBeNull();
   });
 
-  it("retires the Specs defaults tab and navigates cleanly between Default rules and Capabilities via keyboard", async () => {
+  it("retires the Specs defaults tab and navigates cleanly between Rules and Capabilities via keyboard", async () => {
     const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     await settle();
 
     const tabs = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
     expect(tabs.map((tab) => [tab.textContent, tab.getAttribute("aria-controls")])).toEqual([
-      ["Default rules", "settings-panel-rules"],
+      ["Rules", "settings-panel-rules"],
       ["Default team", "settings-panel-defaultTeam"],
       ["Default Counsel & Consensus", "settings-panel-defaultCounsel"],
       ["Capabilities", "settings-panel-capabilities"],
@@ -657,12 +663,12 @@ describe("AppSettingsDialog", () => {
   it("waits for a save already sent before it closes, and does not offer to discard it", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     const dialog = page.querySelector<HTMLDialogElement>("dialog");
     await type(page, "B");
-    const answer = host.hold("globalRulesSet");
+    const answer = host.hold("ruleSetSave");
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
+    expect(host.saves()).toEqual([{ all: "B", roles: [] }]);
     expect(host.rules().all).toBe("A");
 
     // Close, Esc, a press behind the dialog: none closes it, and none offers to discard what is on its way.
@@ -671,7 +677,7 @@ describe("AppSettingsDialog", () => {
     expect(button(page, "Discard and close")).toBeUndefined();
     const strip = page.querySelector(".settings-leave");
     expect(strip?.getAttribute("role")).toBe("status");
-    expect(strip?.textContent).toContain("Saving the default rules");
+    expect(strip?.textContent).toContain("Saving the rules");
     const esc = new Event("cancel", { cancelable: true });
     await act(async () => {
       dialog?.dispatchEvent(esc);
@@ -699,14 +705,14 @@ describe("AppSettingsDialog", () => {
   it("takes the discard question back once the edits it asked about are being saved", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     await type(page, "B");
     await press(button(page, "Close"));
     expect(button(page, "Discard and close")).toBeTruthy();
 
-    const answer = host.hold("globalRulesSet");
+    const answer = host.hold("ruleSetSave");
     await press(button(page, "Save"));
-    expect(host.sets().length).toBe(1);
+    expect(host.saves().length).toBe(1);
     expect(button(page, "Discard and close")).toBeUndefined();
     expect(page.querySelector(".settings-leave")).toBeNull();
 
@@ -725,14 +731,14 @@ describe("AppSettingsDialog", () => {
   it("stays open when the save it waited for is refused: back on the rules, with what was typed and the host's words", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     await type(page, "B");
-    const answer = host.hold("globalRulesSet");
-    host.refuseNext("globalRulesSet", "only you may change the Default rules");
+    const answer = host.hold("ruleSetSave");
+    host.refuseNext("ruleSetSave", "only you may change the rule sets");
     await press(button(page, "Save"));
     await press(capabilitiesTab(page));
     await press(button(page, "Close"));
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the default rules");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("Saving the rules");
 
     await act(async () => {
       answer();
@@ -743,7 +749,7 @@ describe("AppSettingsDialog", () => {
     expect(page.querySelector(".settings-leave")).toBeNull();
     expect(rulesTab(page)?.getAttribute("aria-selected")).toBe("true");
     expect(editor(page)?.value).toBe("B");
-    expect(page.querySelector('#settings-panel-rules .settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the Default rules");
+    expect(page.querySelector('#settings-panel-rules .settings-foot-status [role="alert"]')?.textContent).toBe("Not saved: only you may change the rule sets");
 
     // Nothing is on its way now, so what was not saved may be discarded.
     await press(button(page, "Close"));
@@ -754,7 +760,7 @@ describe("AppSettingsDialog", () => {
   it("waits for a Capabilities save the same way, then asks about rules still only typed", async () => {
     const host = rulesHost({ all: "A", roles: [] });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     await type(page, "B");
     await press(capabilitiesTab(page));
     await settle();
@@ -772,10 +778,10 @@ describe("AppSettingsDialog", () => {
     expect(host.capabilities().browserUse).toBe("consensflow");
     // Saved. The rules block was never sent, so it is asked about as at any close.
     expect(closed).toBe(0);
-    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 Default rules block is edited and not saved.");
+    expect(page.querySelector(".settings-leave")?.textContent).toContain("1 block of a rule set is edited and not saved.");
     await press(button(page, "Discard and close"));
     expect(closed).toBe(1);
-    expect(host.sets()).toEqual([]);
+    expect(host.saves()).toEqual([]);
   });
 
   it("is held open only by a refusal of the save it waited for, not by an older one still shown", async () => {
@@ -792,8 +798,9 @@ describe("AppSettingsDialog", () => {
 
     // That refusal stays on its section while a rules save is sent, waited for, and saved.
     await press(rulesTab(page));
+    await pickHouse(page);
     await type(page, "B");
-    const answer = host.hold("globalRulesSet");
+    const answer = host.hold("ruleSetSave");
     await press(button(page, "Save"));
     await press(button(page, "Close"));
     expect(closed).toBe(0);
@@ -830,7 +837,7 @@ const marked = (page: ParentNode, kind: string) => [...page.querySelectorAll(`.r
 describe("the built-in instructions above the rules editor", () => {
   it("are folded until asked for, behind a button above the editor that names the block", async () => {
     const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
     const toggle = builtInToggle(page);
     expect(toggle?.tagName).toBe("BUTTON");
@@ -860,7 +867,7 @@ describe("the built-in instructions above the rules editor", () => {
 
   it("open on the exact text of the block picked, and follow the pick", async () => {
     const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
 
     await press(builtInToggle(page));
     expect(builtInToggle(page)?.getAttribute("aria-expanded")).toBe("true");
@@ -869,7 +876,7 @@ describe("the built-in instructions above the rules editor", () => {
     // Said to be ConsensFlow's own and read-only, and reached by keyboard to be scrolled.
     expect(page.querySelector(".rules-builtin-tag")?.textContent).toBe("Read-only");
     expect(page.querySelector(".rules-builtin-note")?.textContent).toBe(
-      "Read-onlyGiven by ConsensFlow to every team member, ahead of your rules. Not counted in your 2,500 B.",
+      "Read-onlyGiven by ConsensFlow to every team member, ahead of these rules. Not counted in their 2,500 B.",
     );
     expect(builtInText(page)?.getAttribute("role")).toBe("region");
     expect(builtInText(page)?.getAttribute("aria-label")).toBe("Built-in instructions for All roles, read-only");
@@ -884,7 +891,7 @@ describe("the built-in instructions above the rules editor", () => {
     expect(builtInToggle(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Chief");
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.roles[0]?.text);
     expect(builtInText(page)?.getAttribute("aria-label")).toBe("Built-in instructions for Chief, read-only");
-    expect(page.querySelector(".rules-builtin-note")?.textContent).toContain("Given by ConsensFlow to every Chief, ahead of your rules.");
+    expect(page.querySelector(".rules-builtin-note")?.textContent).toContain("Given by ConsensFlow to every Chief, ahead of these rules.");
     expect(marked(page, "note")).toEqual(["[This role's board commands: MCP tools or `cf4` commands.]"]);
 
     await press(entry(page, "worker"));
@@ -905,7 +912,7 @@ describe("the built-in instructions above the rules editor", () => {
   it("are read only: no part of what is typed, counted or saved", async () => {
     const host = rulesHost({ all: "", roles: [{ role: "chief", text: "日本語" }] }, { builtIn: BUILT_IN });
     let closed = 0;
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => (closed += 1)} />);
     const save = button(page, "Save");
     const untouched = () => {
       expect(page.querySelector(".rules-meter-count")?.textContent).toBe("0 / 2,500 B");
@@ -917,7 +924,7 @@ describe("the built-in instructions above the rules editor", () => {
       expect(editor(page)?.value).toBe("");
       expect(save?.disabled).toBe(true);
       expect(page.querySelector(".settings-foot-status")?.textContent).toContain("No unsaved changes.");
-      expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Default rules");
+      expect(page.querySelector("#settings-tab-rules")?.textContent).toBe("Rules");
     };
     untouched();
 
@@ -943,7 +950,7 @@ describe("the built-in instructions above the rules editor", () => {
     expect(sizeOf(page, "all")).toBe("9 / 2,500");
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
     await press(save);
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "Use pnpm." }]);
+    expect(host.saves()).toEqual([{ all: "Use pnpm.", roles: [{ role: "chief", text: "日本語" }] }]);
     expect(host.rules()).toEqual({ all: "Use pnpm.", roles: [{ role: "chief", text: "日本語" }] });
     expect(page.querySelector(".rules-saved")?.textContent).toContain("Saved 1 block.");
     // Still open after the save, on the same text.
@@ -958,7 +965,7 @@ describe("the built-in instructions above the rules editor", () => {
 
   it("are left out, button and all, on a host that tells none", async () => {
     const host = rulesHost({ all: "A", roles: [] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect(editor(page)?.value).toBe("A");
     for (const { key } of RULE_ENTRIES) {
       await press(entry(page, key));
@@ -970,12 +977,12 @@ describe("the built-in instructions above the rules editor", () => {
     await press(entry(page, "all"));
     await type(page, "B");
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", all: "B" }]);
+    expect(host.saves()).toEqual([{ all: "B", roles: [] }]);
   });
 
   it("are left out for a block the host tells no text for, and kept as they were for the rest", async () => {
     const host = rulesHost({ all: "", roles: [] }, { builtIn: BUILT_IN });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     await press(builtInToggle(page));
     expect(builtInText(page)?.textContent).toBe(BUILT_IN.all);
 
@@ -1000,8 +1007,6 @@ const ROLE = "Architect / Advisor";
 const KEYS = RULE_ENTRIES.map((one) => one.key);
 const ROLE_KEYS = KEYS.filter((key) => key !== "all" && key !== "consensusCoordinator");
 const ARCH = "Design for the long run.\nWeigh three options first — 比較する.";
-/** Earlier rules a one-time legacy transition left on the host: sent with the rules, and never shown. */
-const EARLIER: RoleRulesArchive = { resolvedAtMs: Date.UTC(2026, 11, 17, 9, 30), architect: "Earlier Architect text, kept apart.", advisor: "Earlier Advisor text, kept apart." };
 /** Built-in instructions for the role and for one beside it, to see both blocks drawn the same. */
 const ROLE_BUILT_IN: GlobalRules = {
   all: "",
@@ -1026,7 +1031,7 @@ const kindsSent = (host: ReturnType<typeof rulesHost>) => [...new Set(host.calls
 describe("[OE-09] Architect / Advisor rules: one ordinary block", () => {
   it("is typed in, put back, cleared and saved as every other role's block is", async () => {
     const host = rulesHost({ all: "", roles: [{ role: "architect", text: ARCH }, { role: "reviewer", text: "R" }] });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     // One block for the role, said in the list as any filled block is; none of an Advisor's own.
     expect(entry(page, "advisor")).toBeNull();
     expect(utf8Bytes(ARCH)).toBeGreaterThan(ARCH.length);
@@ -1045,106 +1050,83 @@ describe("[OE-09] Architect / Advisor rules: one ordinary block", () => {
     // Typed in, then put back as saved.
     await type(page, `${ARCH}\nAnd say which you would pick.`);
     expect(keysWith(page, "dirty")).toEqual(["architect"]);
-    expect(rulesTab(page)?.textContent).toBe("Default rules1 unsaved");
+    expect(rulesTab(page)?.textContent).toBe("Rules1 unsaved");
     await press(button(page, "Revert"));
     expect(editor(page)?.value).toBe(ARCH);
     expect(keysWith(page, "dirty")).toEqual([]);
 
-    // Cleared and saved: an empty text under the role's own name, and no other block named.
+    // Cleared and saved: the block is left out, and every other is as it was.
     await press(button(page, "Clear block"));
     expect(editor(page)?.value).toBe("");
     expect(page.querySelector(".rules-editor-foot .dialog-note")?.textContent).toBe("Empty: this block is cleared.");
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "" }] }]);
-    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. New threads begin with these rules. Existing threads keep theirs.");
+    expect(host.saves()).toEqual([{ all: "", roles: [{ role: "reviewer", text: "R" }] }]);
+    expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. Threads that have a copy keep it as it was.");
     expect(entry(page, "architect")?.getAttribute("aria-label")).toBe(`${ROLE}: empty`);
     expect(host.rules().roles).toEqual([{ role: "reviewer", text: "R" }]);
 
     // Written anew and saved, as the host will keep it.
     await type(page, "  Weigh, then design.\r\n");
     await press(button(page, "Save"));
-    expect(host.sets().at(-1)).toEqual({ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] });
+    expect(host.saves().at(-1)).toEqual({ all: "", roles: [{ role: "architect", text: "Weigh, then design." }, { role: "reviewer", text: "R" }] });
     expect(editor(page)?.value).toBe("Weigh, then design.");
     expect(sizeOf(page, "architect")).toBe("19 / 2,500");
-    expect(kindsSent(host)).toEqual(["globalRulesGet", "globalRulesSet"]);
+    expect(kindsSent(host)).toEqual(["ruleSetsList", "ruleSetSave"]);
   });
 
-  it("is drawn as any other block, with no chooser, origin or earlier text, also where the host sends a backup of earlier rules", async () => {
-    const rules: GlobalRules = { all: "", roles: [{ role: "architect", text: ARCH }, { role: "reviewer", text: "R" }] };
-    const shapes: Record<string, { architect: string[]; reviewer: string[] }> = {};
-    for (const [name, archive] of [["plain", undefined], ["backup", EARLIER]] as const) {
-      const host = rulesHost(rules, { builtIn: ROLE_BUILT_IN, ...(archive ? { archive } : {}) });
-      const page = await mount(<AppSettingsDialog key={name} bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
-      // The list: eleven blocks, each line made of the same parts, and nothing on the page above them but the presets.
-      expect([...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key)).toEqual(KEYS);
-      expect(entryShape(page, "architect")).toEqual(entryShape(page, "reviewer"));
-      expect(rulesPanel(page)?.querySelector(".rules-body")?.previousElementSibling?.className).toBe("rules-presets");
+  it("is drawn as any other block, with no chooser and no origin", async () => {
+    const host = rulesHost({ all: "", roles: [{ role: "architect", text: ARCH }, { role: "reviewer", text: "R" }] }, { builtIn: ROLE_BUILT_IN });
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    // The list: eleven blocks, each line made of the same parts, and nothing on the page above them but the rule sets.
+    expect([...page.querySelectorAll<HTMLElement>(".rules-entry")].map((one) => one.dataset.key)).toEqual(KEYS);
+    expect(entryShape(page, "architect")).toEqual(entryShape(page, "reviewer"));
+    expect(rulesPanel(page)?.querySelector(".rules-body")?.previousElementSibling?.className).toBe("rules-bar");
 
-      // Whichever block is shown: nothing to choose between, nothing dated, nothing said aloud, and no word of the earlier texts.
-      for (const key of KEYS) {
-        await press(entry(page, key));
-        expect(rulesPanel(page)?.querySelector('input, fieldset, time, [role="alert"], [role="note"]'), key).toBeNull();
-        expect(page.textContent, key).not.toContain(EARLIER.architect);
-        expect(page.textContent, key).not.toContain(EARLIER.advisor);
-      }
-
-      // Its pane: the one editor, and above it one disclosure alone, the built-in instructions.
-      await press(entry(page, "reviewer"));
-      const reviewer = paneShape(page);
-      await press(entry(page, "architect"));
-      const architect = paneShape(page);
-      shapes[name] = { architect, reviewer };
-      expect(architect).toEqual(reviewer);
-      expect(page.querySelectorAll(".rules-editor textarea").length).toBe(1);
-      const folds = [...page.querySelectorAll<HTMLButtonElement>(".rules-editor button[aria-expanded]")];
-      expect(folds.map((one) => one.getAttribute("aria-label"))).toEqual([`Built-in instructions for ${ROLE}`]);
-      expect(buttonsIn(page.querySelector(".rules-editor"))).toEqual(["Built-in instructions", "Clear block"]);
-      await press(folds[0]);
-      expect(builtInText(page)?.textContent).toBe(ROLE_BUILT_IN.roles[0]?.text);
-      expect(builtInText(page)?.getAttribute("aria-label")).toBe(`Built-in instructions for ${ROLE}, read-only`);
-      expect(page.textContent).not.toContain(EARLIER.architect);
-      await press(folds[0]);
-
-      // Edited and saved with the backup on the wire: the block's own text, under its own name.
-      await type(page, "Weigh, then design.");
-      await press(button(page, "Save"));
-      expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] }]);
-      expect(page.querySelector(".rules-saved")?.textContent).toBe("Saved 1 block. New threads begin with these rules. Existing threads keep theirs.");
-      expect(paneShape(page)).toEqual(architect);
-      expect(page.textContent).not.toContain(EARLIER.advisor);
-      expect(kindsSent(host)).toEqual(["globalRulesGet", "globalRulesSet"]);
-      act(() => root?.unmount());
-      root = null;
-      document.body.replaceChildren();
+    // Whichever block is shown: nothing to choose between, nothing dated, nothing said aloud.
+    for (const key of KEYS) {
+      await press(entry(page, key));
+      expect(rulesPanel(page)?.querySelector('input, fieldset, time, [role="alert"], [role="note"]'), key).toBeNull();
     }
-    // The backup changes nothing drawn.
-    expect(shapes.backup).toEqual(shapes.plain);
+
+    // Its pane: the one editor, and above it one disclosure alone, the built-in instructions.
+    await press(entry(page, "reviewer"));
+    const reviewer = paneShape(page);
+    await press(entry(page, "architect"));
+    expect(paneShape(page)).toEqual(reviewer);
+    expect(page.querySelectorAll(".rules-editor textarea").length).toBe(1);
+    const folds = [...page.querySelectorAll<HTMLButtonElement>(".rules-editor button[aria-expanded]")];
+    expect(folds.map((one) => one.getAttribute("aria-label"))).toEqual([`Built-in instructions for ${ROLE}`]);
+    expect(buttonsIn(page.querySelector(".rules-editor"))).toEqual(["Built-in instructions", "Clear block"]);
+    await press(folds[0]);
+    expect(builtInText(page)?.textContent).toBe(ROLE_BUILT_IN.roles[0]?.text);
+    expect(builtInText(page)?.getAttribute("aria-label")).toBe(`Built-in instructions for ${ROLE}, read-only`);
   });
 
-  it("leaves every other block as it was: each is saved alone, and none moves with it", async () => {
+  it("leaves every other block as it was: none moves with it", async () => {
     const start: GlobalRules = { all: "For all.", roles: ROLE_KEYS.map((role) => ({ role, text: `For ${role}.` })) };
-    const host = rulesHost(start, { archive: EARLIER });
-    const page = await mount(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
+    const host = rulesHost(start);
+    const page = await open(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" onClose={() => undefined} />);
     expect(keysWith(page, "filled")).toEqual(["all", ...ROLE_KEYS]);
     const rest = ["all", ...ROLE_KEYS.filter((key) => key !== "architect")];
 
-    // The role's block saved: no other is sent, and each reads as before.
+    /** The rules House began with, with these blocks changed since. */
+    const but = (now: Partial<Record<string, string>>): GlobalRules => ({ ...start, roles: start.roles.map(({ role, text }) => ({ role, text: now[role] ?? text })) });
+
+    // The role's block saved: each other reads as before.
     await press(entry(page, "architect"));
     await type(page, "Weigh, then design.");
     expect(keysWith(page, "dirty")).toEqual(["architect"]);
     await press(button(page, "Save"));
-    expect(host.sets()).toEqual([{ call: "globalRulesSet", roles: [{ role: "architect", text: "Weigh, then design." }] }]);
+    expect(host.saves()).toEqual([but({ architect: "Weigh, then design." })]);
     for (const key of rest) {
       expect(await textIn(page, key), key).toBe(`For ${key}.`);
     }
-    expect(host.rules().all).toBe("For all.");
-    expect(host.rules().roles.filter((one) => one.role !== "architect")).toEqual(start.roles.filter((one) => one.role !== "architect"));
 
-    // Another block saved: the role's is not sent with it, and stays as saved.
+    // Another block saved: the role's stays as saved.
     await press(entry(page, "reviewer"));
     await type(page, "Review it twice.");
     await press(button(page, "Save"));
-    expect(host.sets().at(-1)).toEqual({ call: "globalRulesSet", roles: [{ role: "reviewer", text: "Review it twice." }] });
+    expect(host.saves().at(-1)).toEqual(but({ architect: "Weigh, then design.", reviewer: "Review it twice." }));
     expect(await textIn(page, "architect")).toBe("Weigh, then design.");
     expect(keysWith(page, "dirty")).toEqual([]);
   });
@@ -1200,8 +1182,9 @@ describe("the App settings gear in the top bar", () => {
     expect(page.querySelector("dialog.app-settings")).not.toBeNull();
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
     expect(page.querySelector("#settings-tab-rules")?.getAttribute("aria-selected")).toBe("true");
-    expect(editor(page)?.value).toBe("A");
     expect(host.reads()).toBe(1);
+    await pickHouse(page);
+    expect(editor(page)?.value).toBe("A");
   });
 
   it("is disabled while no host is connected", async () => {
@@ -1225,6 +1208,7 @@ describe("the App settings gear in the top bar", () => {
     await act(async () => {
       await Promise.resolve();
     });
+    await pickHouse(page);
     await type(page, "A draft");
     expect(entry(page, "all")?.dataset.dirty).toBe("true");
     const reads = host.reads();
@@ -1236,6 +1220,7 @@ describe("the App settings gear in the top bar", () => {
     await press(gear(page));
     expect(page.querySelector("dialog.app-settings")).not.toBeNull();
     expect(host.reads()).toBe(reads + 1);
+    await pickHouse(page);
     expect(editor(page)?.value).toBe("A");
     expect(page.querySelectorAll('.rules-entry[data-dirty="true"]').length).toBe(0);
   });
@@ -1277,6 +1262,7 @@ describe("the App settings gear in the top bar", () => {
       await Promise.resolve();
     });
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Local");
+    await pickHouse(page);
     expect(editor(page)?.value).toBe("Local rules");
     await press(button(page, "Close"));
     expect(page.querySelector("dialog.app-settings")).toBeNull();
@@ -1289,6 +1275,7 @@ describe("the App settings gear in the top bar", () => {
     });
     expect(page.querySelector(".settings-host")?.textContent).toBe("Host: Windows Box");
     expect(page.querySelector(".settings-host")?.getAttribute("data-remote")).toBe("true");
+    await pickHouse(page);
     expect(editor(page)?.value).toBe("Remote rules");
   });
 });

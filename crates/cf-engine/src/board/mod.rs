@@ -17,6 +17,8 @@ mod quota;
 mod routines;
 pub use routines::RoutineTick;
 mod routing;
+mod rule_sets;
+pub use rule_sets::MAX_CUSTOM_RULE_SETS;
 pub mod specs;
 pub use specs::{NativeSpecCreateInput, NativeSpecUpdateInput};
 mod tasks;
@@ -396,7 +398,7 @@ pub struct ThreadStart<'a> {
     pub args_of: &'a dyn Fn(&Member) -> Vec<String>,
     /// The source's active specs, as [`Switching::active_specs`], for a fork's Chief.
     pub active_specs: Option<&'a str>,
-    /// The rules it begins with; none for the Default rules. A fork has its source's: none may be given.
+    /// The rules it begins with; none for a copy of its source's. A fork has those: none may be given.
     pub rules: Option<&'a cf_proto::GlobalRules>,
 }
 

@@ -13,6 +13,7 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import { fixtureLink } from "../host/fixture";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { Link, LinkState } from "../host/link";
 import type { UpdatesApi, UpdateSnapshot } from "../host/updates";
 import { App } from "./App";
@@ -150,8 +151,10 @@ function makeThreadHost(
             kind: "board",
             reply: { reply: "inbox", brief: null, standing: null, more: 0, again: false, messages: [] },
           };
+        case "ruleSetsList":
+          return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
         case "threadRulesGet":
-          return { kind: "board", reply: { reply: "globalRules", settings: { rules: rulesOf(req.project ?? ""), blockMaxBytes: 2500, revision: "r1" }, notified: [] } };
+          return { kind: "board", reply: { reply: "threadRules", settings: { rules: rulesOf(req.project ?? ""), blockMaxBytes: 2500, revision: "r1" }, notified: [] } };
         case "projectThreadStart": {
           if (!of) return { kind: "error", code: "refused", message: "no such project" };
           const slug = `${(of.workspace?.name ?? of.name).toLowerCase()}-${call.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
@@ -980,17 +983,16 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     const rulesPick = dialog.querySelector<HTMLSelectElement>('select[name="rules"]')!;
     expect(rulesPick.selectedOptions[0]?.textContent).toBe("Same as reminders");
 
-    // Switch source to Main, enter name & description, submit: the rules are Main's with it.
+    // Switch source to Main, enter name & description, submit: the rules are Main's with it, as the host copies them.
     typeIn(sourceSelect, "pantry");
     expect(rulesPick.selectedOptions[0]?.textContent).toBe("Same as Main");
     expect(buttonText(dialog, "Start thread").disabled).toBe(true);
-    await flush();
     typeIn(dialog.querySelector<HTMLInputElement>('input[name="name"]')!, "Billing");
     typeIn(dialog.querySelector<HTMLInputElement>('input[name="description"]')!, "Invoice pipeline");
     await press(buttonText(dialog, "Start thread"));
 
     expect(at.calls.filter((c) => c.call.call === "projectThreadStart")).toEqual([
-      { project: "pantry", call: { call: "projectThreadStart", name: "Billing", description: "Invoice pipeline", fork: false, rules: rulesOf("pantry") } },
+      { project: "pantry", call: { call: "projectThreadStart", name: "Billing", description: "Invoice pipeline", fork: false } },
     ]);
     // Parent auto-unfolded, switched to the new thread, and announced with workspace context!
     expect(document.querySelector('.project-parent[data-parent="ws:1"] .project-parent-toggle')?.getAttribute("aria-expanded")).toBe("true");

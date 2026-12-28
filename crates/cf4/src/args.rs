@@ -6,7 +6,7 @@ use cf_proto::{BoardCall, BoardTaskFilter};
 
 pub use crate::command_line::TextSource;
 use crate::command_line::{looks_like_a_task, no_more, one, unknown_command, Line, Shape};
-use crate::rules_cmd::{RulesBlock, RulesOf};
+use crate::rules_cmd::RulesCommand;
 pub use crate::usage::USAGE;
 use crate::{
     browser_cmd, consensus_cmd, desktop_cmd, memory_cmd, messages_cmd, projects_cmd, routines_cmd, rules_cmd,
@@ -71,9 +71,9 @@ pub enum Command {
     /// CLI-only full-log read walking every page back to the start.
     MessagesFull,
     /// `cf4 project add [dir] [--name <name>] [--new] [--harness <harness>] [--model <model>]
-    /// [--effort <effort>] [--chief-name <name>] [-- <chief-args...>]`: look up the one project
-    /// in `dir` when no `--new` and no Chief creation options are passed, or create a new project
-    /// with its mandatory Chief atomically and start the Chief's terminal.
+    /// [--effort <effort>] [--chief-name <name>] [--rules <set>|none] [-- <chief-args...>]`: look up
+    /// the one project in `dir` when no `--new` and no creation options are passed, or create a new
+    /// project with its mandatory Chief atomically and start the Chief's terminal.
     ProjectAdd {
         dir: String,
         name: Option<String>,
@@ -82,19 +82,17 @@ pub enum Command {
         model: Option<String>,
         effort: Option<String>,
         chief_name: Option<String>,
+        rules: Option<String>,
         chief_args: Vec<String>,
     },
-    /// `cf4 rules (--project <slug>|--default) [show [<all|role>]]`: every block, or one.
-    RulesShow {
-        of: RulesOf,
-        block: Option<RulesBlock>,
+    /// `cf4 project thread "<name>" [--fork] [--description "<text>"] [--rules <set>|none]`.
+    ProjectThread {
+        name: String,
+        description: Option<String>,
+        fork: bool,
+        rules: Option<String>,
     },
-    /// `cf4 rules (--project <slug>|--default) set|clear <all|role>`: one block's text, none to clear it.
-    RulesSet {
-        of: RulesOf,
-        block: RulesBlock,
-        text: String,
-    },
+    Rules(RulesCommand),
     HostStop,
     /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
     Doctor,

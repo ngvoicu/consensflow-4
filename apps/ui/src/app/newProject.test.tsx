@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
@@ -30,6 +31,9 @@ const bridge: Bridge = {
       return { kind: "ok" };
     }
     calls.push(request.call);
+    if (request.call.call === "ruleSetsList") {
+      return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
+    }
     if (request.call.call === "harnesses") {
       return {
         kind: "board",
@@ -463,6 +467,9 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
       request: async (request): Promise<HostResponse> => {
         if (request.op !== "board") return { kind: "ok" };
         recorded.push(request.call);
+        if (request.call.call === "ruleSetsList") {
+          return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
+        }
         if (request.call.call === "harnesses") {
           return {
             kind: "board",

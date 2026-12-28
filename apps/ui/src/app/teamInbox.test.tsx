@@ -15,6 +15,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
+import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
 import {
@@ -1149,6 +1150,9 @@ describe("the last project removed from elsewhere", () => {
           return { kind: "board", reply: { reply: "board", board: { ...makeBoard([task("T-1"), task("T-2")]), project: proj(request.project ?? "?") } } };
         }
         if (call.call === "logPage") return answerPage(LOG, call);
+        if (call.call === "ruleSetsList") {
+          return { kind: "board", reply: ruleSetsReply(OFFERED_SETS) };
+        }
         if (call.call === "harnesses") {
           return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false }] } };
         }

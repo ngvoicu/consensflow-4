@@ -180,6 +180,7 @@ fn project_add_cli_contract_lookup_refusals_atomic_creation_isolation_and_chief_
         vec!["--model", "m-2"],
         vec!["--effort", "high"],
         vec!["--chief-name", "other"],
+        vec!["--rules", "none"],
         vec!["--", &alpha_steps],
     ] {
         let mut args = vec!["project", "add", &dir1_s];
@@ -187,7 +188,7 @@ fn project_add_cli_contract_lookup_refusals_atomic_creation_isolation_and_chief_
         let err = scene.cf4_fails(&args);
         assert!(
             err.contains(&format!(
-                "project already exists in {dir1_canon}; pass --new to create another project here, or omit Chief options to look it up"
+                "project already exists in {dir1_canon}; pass --new to create another project here, or omit the Chief options and --rules to look it up"
             )),
             "args={args:?} err={err}"
         );

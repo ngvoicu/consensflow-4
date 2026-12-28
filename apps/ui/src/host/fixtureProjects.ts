@@ -38,7 +38,7 @@ export class FixtureProjects {
   constructor(
     /** Says that a project's board changed, as the host does: the list and its board are asked for again. */
     private readonly changed: (slug: string) => void,
-    /** Where a thread started here gets its rules. */
+    /** Where the rules of a thread started here are kept. */
     private readonly rules: FixtureRules,
   ) {}
 
@@ -98,7 +98,7 @@ export class FixtureProjects {
       return refused("a fork has the rules of the thread it is made from: change them once it is there");
     }
     const slug = this.freeSlug(`${from.workspace?.name ?? from.name} ${call.name}`);
-    this.rules.begin(slug, call.fork ? this.rules.of(from.slug) : call.rules);
+    this.rules.begin(slug, call.rules ?? this.rules.of(from.slug));
     const project: ProjectView = {
       slug,
       name: call.name,

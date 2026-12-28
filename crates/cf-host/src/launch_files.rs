@@ -243,17 +243,20 @@ mod tests {
         cf_proto::MemberRole::ALL.into_iter().map(BriefRole::from).chain(of_the_group)
     }
 
-    /// Every brief at its longest, in both channels: `rules` filling both global-rules blocks.
+    /// Every brief at its longest, in both channels, with no rules of the user's.
+    fn role_briefs() -> impl Iterator<Item = (BriefRole, cf_engine::text::Channel, String)> {
+        use cf_engine::text::{task_role_brief, Channel};
+        brief_roles().flat_map(|role| {
+            [Channel::Cli, Channel::Mcp]
+                .map(|channel| (role, channel, task_role_brief(role.word(), role, channel, false, false, false)))
+        })
+    }
+
+    /// Every brief at its longest, in both channels: `rules` filling both blocks of the user's rules.
     fn worst_briefs(rules: &str) -> Vec<(BriefRole, cf_engine::text::Channel, String)> {
-        use cf_engine::text::{self, Channel};
-        let mut briefs = Vec::new();
-        for role in brief_roles() {
-            for channel in [Channel::Cli, Channel::Mcp] {
-                let brief = text::task_role_brief(role.word(), role, channel, false, false, false);
-                briefs.push((role, channel, text::with_user_rules(brief, role, rules, rules)));
-            }
-        }
-        briefs
+        role_briefs()
+            .map(|(role, channel, brief)| (role, channel, cf_engine::text::with_user_rules(brief, role, rules, rules)))
+            .collect()
     }
 
     /// The board's own server and pane settings, as a launch on a Mac has them.
@@ -359,6 +362,21 @@ mod tests {
             assert!(!muse.briefed && !role_file);
         }
         eprintln!("the longest role's hook answer by rules and channel (of {ANSWER_MOST}): {longest:?}; {past} past");
+    }
+
+    #[test]
+    fn every_role_given_a_built_in_rule_set_fits_what_a_session_start_hook_may_print() {
+        // Each set ConsensFlow offers, as it is, in every role's longest brief: given whole by the hook,
+        // with room to spare, never replaced by where to read it.
+        use cf_harness::session_role::{answer, ANSWER_MOST};
+        const ROOM: usize = 1_000;
+        for set in cf_engine::text::built_in_rule_sets() {
+            for (role, channel, brief) in role_briefs() {
+                let (all, own) = role.rules(&set.rules);
+                let said = answer(&cf_engine::text::with_user_rules(brief, role, all, own)).len();
+                assert!(said + ROOM <= ANSWER_MOST, "{} {role:?} {channel:?}: {said} bytes", set.id);
+            }
+        }
     }
 
     #[test]

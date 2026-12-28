@@ -140,8 +140,12 @@ use crate::quota::QuotaStatusView;
 // `specs` of `ProjectStart` and `ProjectView`, and `EffectiveSpecs::variant`. Each thread has rules of
 // its own: `BoardCall::ThreadRulesGet` / `ThreadRulesSet`, `GlobalRulesView::revision`, and `rules` of
 // `ProjectStart` and `ProjectThreadStart`; the global rules are the Default rules a thread begins with.
-pub const PROTOCOL_VERSION: u32 = 32;
-pub const MIN_PROTOCOL_VERSION: u32 = 32;
+// 33: the host's rule sets in place of its Default rules: `BoardCall::RuleSetsList` / `RuleSetSave` /
+// `RuleSetDelete`, with `RuleSetView`. Removed `BoardCall::GlobalRulesGet` / `GlobalRulesSet` and
+// `BoardReply::GlobalRules`: a thread's rules are `BoardReply::ThreadRules`. `rules` left out of a
+// `ProjectStart` is none, and out of a `ProjectThreadStart` a copy of the source thread's.
+pub const PROTOCOL_VERSION: u32 = 33;
+pub const MIN_PROTOCOL_VERSION: u32 = 33;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
@@ -801,13 +805,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_32_refuses_a_31_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
-        assert_eq!(negotiate_protocol(31, 31, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "31 client, 32 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 31, 31), None, "32 client, 31 host");
+    fn protocol_33_refuses_a_32_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
+        assert_eq!(negotiate_protocol(32, 32, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "32 client, 33 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 32, 32), None, "33 client, 32 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(32)
+            Some(33)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -909,15 +913,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v32 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
+        // A v33 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":32, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":33, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(32)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(33)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1010,7 +1014,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (32, 32));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

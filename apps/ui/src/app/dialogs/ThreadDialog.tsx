@@ -48,8 +48,8 @@ export function ThreadDialog({
   const [selectedSlug, setSelectedSlug] = useState(source.slug);
   const currentSource = availableSources.find((one) => one.slug === selectedSlug) ?? source;
   const sourceLabel = threadLabel(availableSources, currentSource);
-  // A fork takes the source's rules as they are: the host copies them.
-  const rules = useRulesChoice(bridge, mode === "new" ? { slug: currentSource.slug, label: sourceLabel } : null, connected);
+  // A fork takes the source's rules as they are, so there are none to pick: the host copies them.
+  const rules = useRulesChoice(bridge, { slug: currentSource.slug, label: sourceLabel }, connected, mode === "new");
   const parentName = currentSource.workspace?.name ?? currentSource.name;
 
   const [name, setName] = useState(() => (mode === "fork" ? defaultForkName(source) : ""));

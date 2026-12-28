@@ -23,6 +23,7 @@ mod consensus;
 mod handover;
 mod operations;
 mod routines;
+mod rule_sets;
 
 pub use bodies::*;
 pub use brief::*;
@@ -31,6 +32,7 @@ pub use consensus::*;
 pub use handover::*;
 pub use operations::*;
 pub use routines::*;
+pub use rule_sets::*;
 
 use cf_proto::MemberRole;
 

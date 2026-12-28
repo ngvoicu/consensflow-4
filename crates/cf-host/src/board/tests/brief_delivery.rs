@@ -286,10 +286,10 @@ fn save_rules(rt: &Arc<BoardRuntime>, slug: &str, all: &str) {
 }
 
 fn save_blocks(rt: &Arc<BoardRuntime>, slug: &str, rules: GlobalRules) {
-    let BoardReply::GlobalRules { settings, .. } =
+    let BoardReply::ThreadRules { settings, .. } =
         rt.handle(None, Some(slug), None, None, BoardCall::ThreadRulesGet).unwrap()
     else {
-        panic!("expected GlobalRules");
+        panic!("expected ThreadRules");
     };
     let GlobalRules { all, roles, consensus_coordinator } = rules;
     let expected_revision = settings.revision;
