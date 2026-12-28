@@ -184,7 +184,9 @@ describe("App settings → Default rules", () => {
   });
 
   it("shows the old text beside the new before any is lost, and Cancel changes nothing", async () => {
-    const host = await makeHost({ defaults: { ...MINE, all: `Mine.\n${textOf(marketing, "all").split("\n")[4]}` } });
+    const lines = textOf(marketing, "all").split("\n");
+    const last = lines.at(-1)!;
+    const host = await makeHost({ defaults: { ...MINE, all: `Mine.\n${last}` } });
     const page = await appSettings(host);
     await set(presetPick(page), "marketing");
     await press(button(page, "Apply preset"));
@@ -192,9 +194,8 @@ describe("App settings → Default rules", () => {
     expect(review(page)?.querySelector("h3")?.textContent).toBe("Apply Marketing?");
     expect(review(page)?.textContent).toContain("nothing is saved until you press Save");
     expect(reviewed(page)).toEqual(["all", "chief", "worker"]);
-    const lines = textOf(marketing, "all").split("\n");
     // A line both hold is not marked as changed.
-    expect(change(page, "all")).toEqual(["Replaces", ["Now", "*Mine.", lines[4]], ["Marketing", ...lines.slice(0, 4).map((line) => `*${line}`), lines[4]]]);
+    expect(change(page, "all")).toEqual(["Replaces", ["Now", "*Mine.", last], ["Marketing", ...lines.slice(0, -1).map((line) => `*${line}`), last]]);
     expect(change(page, "worker")[1]).toEqual(["Now", "*Mine for workers."]);
     expect(review(page)?.querySelector(".rules-review-fills")?.textContent).toBe(
       "Also fills 7 empty blocks: Counsel, Frontend, Architect / Advisor, Reviewer, Tester, Image designer and Video designer.",
@@ -544,12 +545,13 @@ describe("New thread: the rules it begins with", () => {
   };
 
   it("are its source's unless others are picked", async () => {
-    const host = await makeHost({ pantry: { ...marketing, consensusCoordinator: "Count." } });
+    const pantry = { ...marketing, roles: marketing.roles.map((one) => (one.role === "chief" ? { ...one, text: "Custom chief." } : one)), consensusCoordinator: "Count." };
+    const host = await makeHost({ pantry });
     const page = await newThread(host);
     expect(picks(page)).toEqual(["Same as Main", "Default rules", "Software engineering", "Marketing", "No rules"]);
     expect(pick(page)?.value).toBe("same");
     expect(about(page)).toBe("Copies the rules of Main: Marketing, 1 block changed.");
-    expect((await start(host, page)).rules).toEqual({ ...marketing, consensusCoordinator: "Count." });
+    expect((await start(host, page)).rules).toEqual(pantry);
     expect(await host.rules("pantry-trial")).toEqual(await host.rules("pantry"));
   });
 

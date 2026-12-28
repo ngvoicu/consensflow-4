@@ -117,15 +117,14 @@ const APPROVED = {
   video: "Keep video pacing, framing, and aspect ratio consistent.",
 };
 /** Marketing by the size of each block: a word changed there is meant to be changed here too. */
-const MARKETING_BYTES: Record<RuleKey, number> = {
-  all: 729,
-  chief: 471,
-  counsel: 176,
-  consensusCoordinator: 0,
-  worker: 341,
-  frontend: 248,
-  architect: 202,
-  reviewer: 223,
+const MARKETING_BYTES: Record<Exclude<RuleKey, "consensusCoordinator">, number> = {
+  all: 1642,
+  chief: 969,
+  counsel: 314,
+  worker: 486,
+  frontend: 305,
+  architect: 244,
+  reviewer: 340,
   tester: 117,
   designer: 224,
   video: 123,
@@ -139,12 +138,33 @@ describe("the presets", () => {
     expect(utf8Bytes(APPROVED.all)).toBe(413);
   });
 
-  it("name all eleven blocks in Marketing, one of them to be cleared", () => {
-    expect(Object.fromEntries(KEYS.map((key) => [key, utf8Bytes(marketing.rules[key]!)]))).toEqual(MARKETING_BYTES);
-    expect(Object.keys(marketing.rules).sort()).toEqual([...KEYS].sort());
-    expect(marketing.rules.all).toContain("- This is marketing work: articles, posts, pages, emails and visuals.");
-    expect(marketing.rules.all).toContain("- Prepare, do not publish.");
+  it("name the ten non-coordinator blocks in Marketing with verified sizes, leaving Consensus Coordinator omitted", () => {
+    const marketingKeys = KEYS.filter((key): key is Exclude<RuleKey, "consensusCoordinator"> => key !== "consensusCoordinator");
+    expect(Object.fromEntries(marketingKeys.map((key) => [key, utf8Bytes(marketing.rules[key]!)]))).toEqual(MARKETING_BYTES);
+    expect(Object.keys(marketing.rules).sort()).toEqual([...marketingKeys].sort());
+    expect(marketing.rules.consensusCoordinator).toBeUndefined();
+    expect(utf8Bytes(marketing.rules.all!) + utf8Bytes(marketing.rules.chief!)).toBe(2611);
+    expect(marketing.rules.all).toContain("- This thread is marketing work: articles, posts, pages, emails and visuals.");
+    expect(marketing.rules.all).toContain("Publish, post, send, schedule, sign up or pay only when the user asked for that very action.");
     expect(marketing.rules.worker).toContain("(default `content/`)");
+  });
+
+  it("switch cleanly between Software engineering and Marketing with no stale blocks left behind", () => {
+    const applyAll = (base: RulesByKey, preset: typeof software): RulesByKey => {
+      const changes = presetDiff(base, {}, preset);
+      return { ...base, ...stagedDrafts(base, {}, changes) };
+    };
+    const sw = applyAll(noRules(), software);
+    const mkt = applyAll(sw, marketing);
+    expect(mkt).toEqual(on(marketing));
+    expect(rulesWords(mkt)).toBe("Marketing");
+    const backToSw = applyAll(mkt, software);
+    expect(backToSw).toEqual(on(software));
+    expect(rulesWords(backToSw)).toBe("Software engineering");
+    // Consensus Coordinator text set by the user stays intact across both switches.
+    const withCoordinator = applyAll(rulesByKey({ all: "", roles: [], consensusCoordinator: "Count." }), marketing);
+    expect(withCoordinator.consensusCoordinator).toBe("Count.");
+    expect(applyAll(withCoordinator, software).consensusCoordinator).toBe("Count.");
   });
 
   it.each(RULE_PRESETS)("hold in $name only text the host keeps as it is, within its limit", ({ rules }) => {
@@ -169,8 +189,8 @@ describe("what a preset would change", () => {
     expect(keysOf(changes, "clear")).toEqual(["worker"]);
     expect(keysOf(changes, "fill")).toEqual(["counsel", "frontend", "architect", "reviewer", "tester", "video"]);
     expect(changes.find((one) => one.key === "designer")).toEqual({ key: "designer", before: "D, typed", after: APPROVED.designer, kind: "replace" });
-    // Marketing names the Consensus Coordinator's block, to clear it.
-    expect(keysOf(presetDiff(saved, {}, marketing), "clear")).toEqual(["consensusCoordinator"]);
+    // Marketing omits the Consensus Coordinator's block, leaving it as it is (matching Software engineering).
+    expect(keysOf(presetDiff(saved, {}, marketing), "clear")).toEqual([]);
   });
 
   it("is staged as drafts, with none for a block that is back as saved", () => {
@@ -192,10 +212,11 @@ describe("what the rules are called, by their text alone", () => {
     ["Software engineering", on(software)],
     ["Marketing", on(marketing)],
     ["Marketing, 1 block changed", on(marketing, { chief: "Mine." })],
-    ["Marketing, 2 blocks changed", on(marketing, { chief: "", consensusCoordinator: "K" })],
+    ["Marketing, 2 blocks changed", on(marketing, { chief: "", worker: "W" })],
+    // Both presets omit the Consensus Coordinator: its rules do not count against either.
+    ["Marketing", on(marketing, { consensusCoordinator: "K" })],
     // Its Worker block is to be empty: text there is a change like any other.
     ["Software engineering, 1 block changed", on(software, { worker: "W" })],
-    // Software engineering says nothing of the Consensus Coordinator: its rules do not count against it.
     ["Software engineering", on(software, { consensusCoordinator: "K" })],
     ["Custom", rulesByKey({ all: "Mine.", roles: [] })],
   ])("%s", (words, rules) => {
