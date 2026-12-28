@@ -173,7 +173,7 @@ jobs:
   macos:
     name: macOS (${{ matrix.arch }}) desktop DMG, update archive & host archive
     needs: verify-tag
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 150
     outputs:
       sha_darwin_arm64: ${{ steps.digest.outputs.sha_darwin_arm64 }}

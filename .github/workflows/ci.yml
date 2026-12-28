@@ -119,7 +119,7 @@ jobs:
 
   check-macos:
     name: macOS (full check, desktop tests & ring-only)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
