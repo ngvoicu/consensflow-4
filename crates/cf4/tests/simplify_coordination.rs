@@ -422,10 +422,7 @@ fn mid_session_staffing_updates_the_chief_without_a_restart() {
     assert!(!c3.contains("Your role brief changed"), "{c3}");
     let (ok, chief_role_with_w1, err) = scene.cf4_as_raw("chief", &["role"]);
     assert!(ok, "{err}");
-    assert!(
-        chief_role_with_w1.contains("- Worker — Implementation, fixes, integration and docs."),
-        "{chief_role_with_w1}"
-    );
+    assert!(chief_role_with_w1.contains("- Worker — Code, writing, analysis, fixes and docs."), "{chief_role_with_w1}");
 
     // Confirm Worker's role brief has the same inbox help.
     scene.cf4(&["task", "new", "Check worker role", "--brief", "Dump role.", "--to", "w1"]);

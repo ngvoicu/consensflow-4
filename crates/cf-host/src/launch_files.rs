@@ -243,18 +243,22 @@ mod tests {
         cf_proto::MemberRole::ALL.into_iter().map(BriefRole::from).chain(of_the_group)
     }
 
-    /// Every brief at its longest, in both channels, with no rules of the user's.
-    fn role_briefs() -> impl Iterator<Item = (BriefRole, cf_engine::text::Channel, String)> {
+    /// Every applicable role in both channels, with no rules of the user's.
+    fn role_briefs(
+        browser: bool,
+        desktop: bool,
+        blind: bool,
+    ) -> impl Iterator<Item = (BriefRole, cf_engine::text::Channel, String)> {
         use cf_engine::text::{task_role_brief, Channel};
-        brief_roles().flat_map(|role| {
+        brief_roles().filter(move |role| !blind || role.role().takes_tasks()).flat_map(move |role| {
             [Channel::Cli, Channel::Mcp]
-                .map(|channel| (role, channel, task_role_brief(role.word(), role, channel, false, false, false)))
+                .map(|channel| (role, channel, task_role_brief(role.word(), role, channel, browser, desktop, blind)))
         })
     }
 
-    /// Every brief at its longest, in both channels: `rules` filling both blocks of the user's rules.
+    /// Every standard brief in both channels: `rules` filling both blocks of the user's rules.
     fn worst_briefs(rules: &str) -> Vec<(BriefRole, cf_engine::text::Channel, String)> {
-        role_briefs()
+        role_briefs(false, false, false)
             .map(|(role, channel, brief)| (role, channel, cf_engine::text::with_user_rules(brief, role, rules, rules)))
             .collect()
     }
@@ -365,17 +369,26 @@ mod tests {
     }
 
     #[test]
-    fn every_role_given_a_built_in_rule_set_fits_what_a_session_start_hook_may_print() {
-        // Each set ConsensFlow offers, as it is, in every role's longest brief: given whole by the hook,
-        // with room to spare, never replaced by where to read it.
+    fn session_role_answers_have_room_for_every_built_in_rule_set() {
         use cf_harness::session_role::{answer, ANSWER_MOST};
         const ROOM: usize = 1_000;
         for set in cf_engine::text::built_in_rule_sets() {
-            for (role, channel, brief) in role_briefs() {
-                let (all, own) = role.rules(&set.rules);
-                let said = answer(&cf_engine::text::with_user_rules(brief, role, all, own)).len();
-                assert!(said + ROOM <= ANSWER_MOST, "{} {role:?} {channel:?}: {said} bytes", set.id);
+            let mut longest = 0;
+            for (browser, desktop) in [(false, false), (false, true), (true, false), (true, true)] {
+                for blind in [false, true] {
+                    for (role, channel, brief) in role_briefs(browser, desktop, blind) {
+                        let (all, own) = role.rules(&set.rules);
+                        let said = answer(&cf_engine::text::with_user_rules(brief, role, all, own)).len();
+                        assert!(
+                            said + ROOM <= ANSWER_MOST,
+                            "{} {role:?} {channel:?} browser={browser} desktop={desktop} blind={blind}: {said} bytes",
+                            set.id
+                        );
+                        longest = longest.max(said);
+                    }
+                }
             }
+            eprintln!("{} longest hook answer: {longest} of {ANSWER_MOST} bytes", set.id);
         }
     }
 

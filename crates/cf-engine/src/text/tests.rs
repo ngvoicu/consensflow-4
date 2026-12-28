@@ -777,6 +777,7 @@ fn built_in_prompts_cover_every_role_with_no_placeholder_left() {
 /// role that may be given rules: given to a thread, a set is read back as it was offered.
 #[test]
 fn every_built_in_rule_set_is_whole_and_fit_to_store() {
+    assert_eq!(cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES, 2_500);
     let sets = built_in_rule_sets();
     let named: Vec<_> = sets.iter().map(|set| (set.id.as_str(), set.name.as_str(), set.about.as_deref())).collect();
     assert_eq!(
@@ -789,20 +790,25 @@ fn every_built_in_rule_set_is_whole_and_fit_to_store() {
     for set in sets {
         assert!(set.built_in && set.revision.is_none(), "{}", set.id);
         assert_eq!(set.rules.clone().canonical(), set.rules, "{} in canonical form", set.id);
-        assert_eq!(set.rules.consensus_coordinator, "", "{}", set.id);
-        let blocks = set.rules.roles.iter().map(|rules| {
-            assert!(rules.role.is_selectable(), "{}: {:?}", set.id, rules.role);
-            (rules.role.word(), rules.text.as_str())
-        });
-        for (block, text) in blocks.chain([("all", set.rules.all.as_str())]) {
-            assert_eq!(cf_proto::check_rules_block(text).as_deref(), Ok(text), "{}: {block}", set.id);
-            assert!(!text.is_empty() && text.len() <= cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES, "{}: {block}", set.id);
+        if set.id == "marketing" {
+            assert_eq!(set.rules.all.len(), 1_551);
+            assert_eq!(
+                set.rules.all.lines().next(),
+                Some("- This thread is marketing work: articles, posts, pages, emails and visuals.")
+            );
         }
-        let without =
-            MemberRole::ALL.into_iter().filter(|role| role.is_selectable() && set.rules.for_role(*role).1.is_empty());
-        // The Worker of the engineering set has all it needs in the block for all roles.
-        let expected: &[MemberRole] = if set.id == "software" { &[MemberRole::Worker] } else { &[] };
-        assert_eq!(without.collect::<Vec<_>>(), expected, "{}", set.id);
+        assert!(set.rules.roles.iter().all(|rules| rules.role.is_selectable()), "{}", set.id);
+        let blocks = MemberRole::ALL.map(|role| (role.word(), set.rules.for_role(role).1));
+        for (block, text) in blocks.into_iter().chain([
+            ("all", set.rules.all.as_str()),
+            (cf_proto::CONSENSUS_COORDINATOR, set.rules.consensus_coordinator.as_str()),
+        ]) {
+            assert_eq!(cf_proto::check_rules_block(text).as_deref(), Ok(text), "{}: {block}", set.id);
+            assert!(text.len() <= cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES, "{}: {block}", set.id);
+            // Both sets leave the Coordinator empty. The engineering Worker needs only the shared block.
+            let empty = block == cf_proto::CONSENSUS_COORDINATOR || (set.id == "software" && block == "worker");
+            assert_eq!(text.is_empty(), empty, "{}: {block}", set.id);
+        }
     }
 }
 
@@ -1100,8 +1106,9 @@ fn chief_delegates_directly_and_reviews_done_results() {
         let brief = role_brief("chief", MemberRole::Chief, channel);
         for phrase in [
             "Handle simple, low-risk work directly",
-            "Give each feature, tests included, to one Worker or Frontend end to end.",
-            "name one member to run the full checks once.",
+            "Give each deliverable, checks included, to one Worker or Frontend end to end.",
+            "Split it only into parts that can be finished and checked independently.",
+            "Run independent parts in parallel on separate paths and name one member to run the full checks once.",
             "Use Architect only for a decision you cannot settle yourself.",
             "Use critical when a mistake would be costly or the work is unusually hard.",
             "Point informed tasks to spec sections and memory IDs without copying the spec",
@@ -1110,9 +1117,9 @@ fn chief_delegates_directly_and_reviews_done_results() {
             "Before deleting data that cannot be recreated, tell the user so and wait for their OK.",
             "Withdraw or supersede entries the work made wrong.",
             "Follow non-trivial work with a blind review",
-            "Add a Tester only for risks their tests cannot cover.",
+            "Add a Tester only for risks their checks cannot cover.",
             "Never continue a blind task for informed work.",
-            "Check each Done result, diff and evidence",
+            "Check each Done result, changes and evidence.",
             "Accept or request specific rework",
             "Batch spec updates. Accept only verified criteria.",
         ] {
@@ -1155,11 +1162,11 @@ fn approved_available_roles_are_every_role_and_where_to_see_who_is_staffed() {
             "## Available roles\n\
                  Delegate only to roles currently staffed on your team (shown in team updates or {board}); if none \
                  are staffed, handle work directly.\n\
-                 - Worker — Implementation, fixes, integration and docs.\n\
+                 - Worker — Code, writing, analysis, fixes and docs.\n\
                  - Frontend — UI design and implementation.\n\
                  - Architect / Advisor — Research and advice are read-only by default. Writes design files only when \
                  asked.\n\
-                 - Reviewer — Independent code and spec review.\n\
+                 - Reviewer — Independent review of work and specs.\n\
                  - Tester — Integration, regression and verification.\n\
                  - Image Designer — Native image generation from briefs and references.\n\
                  - Video Designer — Native video generation from briefs and references."
@@ -1213,17 +1220,28 @@ fn approved_task_taking_roles_open_with_their_prompt_then_the_shared_workflow() 
             assert!(!brief.contains("on a ConsensFlow board. Each task runs"), "{brief}");
         }
     }
-    for role in [MemberRole::Worker, MemberRole::Frontend] {
-        let brief = role_brief("m1", role, Channel::Cli);
-        assert!(brief.contains("- Own implementation and tests. Run targeted checks as you work and the full checks once at the end, unless the brief names another verifier."), "{brief}");
+    let checks = "Run targeted checks as you work and the full checks once at the end, unless the brief names \
+                  another verifier.";
+    // Round 9 light tier: dropping "Code needs tests." cut test-writing on coding tasks from 9/10
+    // to 2/8, including a regression for existing threads whose Software engineering copy has an empty Worker block.
+    for (role, ownership) in [
+        (MemberRole::Worker, "Own the work. Code needs tests."),
+        (MemberRole::Frontend, "Own implementation and tests."),
+    ] {
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let brief = role_brief("m1", role, channel);
+            assert!(brief.contains(&format!("- {ownership} {checks}")), "{brief}");
+        }
     }
     let reviewer = role_brief("r1", MemberRole::Reviewer, Channel::Cli);
-    assert!(reviewer.contains("Run slow suites only to reproduce a specific suspected issue."));
-    assert!(reviewer
-        .contains("Check every requirement against code and tests, then look for failures and regressions beyond it."));
+    assert!(reviewer.contains("Run slow checks only to reproduce a specific suspected issue."));
+    assert!(reviewer.contains(
+        "Check every requirement against the work itself, its tests and other evidence, then look for failures \
+         and regressions beyond it."
+    ));
     let tester = role_brief("t1", MemberRole::Tester, Channel::Cli);
-    assert!(tester.contains("Coordinate full verification of the final code."));
-    assert!(tester.contains("Start when the interface is testable."));
+    assert!(tester.contains("Coordinate full verification of the final version."));
+    assert!(tester.contains("Start when the work can be tested."));
 }
 
 /// In either channel and in the Settings preview.
@@ -1480,7 +1498,8 @@ fn approved_consensus_coordinator_prompt_holds_every_rule_of_its_role() {
         "Preserve the user's intent",
         "quoted faithfully and without your view",
         "Never split it into roles or sub-tasks",
-        "2 of 3 is not proof. Verify contradictions, shared assumptions and unique findings directly in the code",
+        "2 of 3 is not proof. Verify contradictions, shared assumptions and unique findings directly in the code, \
+         specs or sources.",
         "at most once per user turn, and only with the Counsels concerned",
         "Account for every numbered point of every Counsel",
         "Show participation, agreement, the recommendation and the user's decision apart",

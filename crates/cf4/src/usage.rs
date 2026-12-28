@@ -318,6 +318,8 @@ You only, from a terminal of your own
                                       role: chief, counsel (your read-only advisor; up to 5), worker (the default),
                                       frontend, architect (Architect / Advisor), reviewer,
                                       tester, designer (image designer), video (video designer).
+                                      Worker does the work: code with its tests, writing, analysis.
+                                      Frontend builds and tests UI.
                                       The Architect / Advisor is read-only by default and
                                       writes design files only when asked. Worker and Frontend
                                       handle implementation.

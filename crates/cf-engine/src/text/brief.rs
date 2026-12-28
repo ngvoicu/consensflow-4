@@ -248,12 +248,12 @@ fn available_roles(board: &str) -> String {
 
 fn role_description(role: MemberRole) -> &'static str {
     match role {
-        MemberRole::Worker => "Worker — Implementation, fixes, integration and docs.",
+        MemberRole::Worker => "Worker — Code, writing, analysis, fixes and docs.",
         MemberRole::Frontend => "Frontend — UI design and implementation.",
         MemberRole::Architect | MemberRole::Advisor => {
             "Architect / Advisor — Research and advice are read-only by default. Writes design files only when asked."
         }
-        MemberRole::Reviewer => "Reviewer — Independent code and spec review.",
+        MemberRole::Reviewer => "Reviewer — Independent review of work and specs.",
         MemberRole::Tester => "Tester — Integration, regression and verification.",
         MemberRole::Designer => "Image Designer — Native image generation from briefs and references.",
         MemberRole::Video => "Video Designer — Native video generation from briefs and references.",

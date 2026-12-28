@@ -1721,6 +1721,8 @@ fn desktop_tool_is_strictly_one_tool_gated_on_computer_use_for_every_role() {
 #[test]
 fn m5019_architect_advisor_wording_is_synced_in_catalog_and_cli_help() {
     let snippets = [
+        "Worker does the work: code with its tests, writing, analysis.",
+        "Frontend builds and tests UI.",
         "Architect / Advisor is read-only by default",
         "writes design files only when asked.",
         "Worker and Frontend handle implementation",
