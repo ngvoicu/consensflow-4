@@ -49,6 +49,12 @@ for arg in "$@"; do
 done
 [ "$(uname -s)" = Darwin ] || { echo "macOS only" >&2; exit 2; }
 
+# Scrub inherited CF4 member/session variables so running this script from an agent shell
+# drives the isolated test host as a user rather than presenting an unrelated member pass.
+unset CF4_MEMBER CF4_PROJECT CF4_ROLE CF4_CHANNEL CF4_PASS CF4_TASK CF4_SESSION \
+  CF4_SESSION_FROM CF4_ROOT_SESSION_FROM CF4_BROWSER_USE CF4_COMPUTER_USE \
+  CF4_SOCKET CONSENSFLOW4_HOME
+
 BUNDLE_ID=dev.ngvoicu.consensflow4.updater-e2e
 APP_NAME="ConsensFlow 4"
 HOME_FOLDER=.consensflow4-updater-e2e
@@ -255,6 +261,14 @@ cat > "$BASE/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$BASE/Contents/Info.plist" > /dev/null
 
+# Read the built helper's reviewed patch revision and feature list so the test bundle's manifest
+# matches the updater's policy without duplicating constants here.
+AD_META=$(AGENT_DESKTOP_HOME="$T/ad-meta" DO_NOT_TRACK=1 "$BUILD_DIR/release/agent-desktop" version) \
+  || fail "agent-desktop version failed"
+AD_PATCH_REV=$(printf '%s' "$AD_META" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(int(d["cf4PatchRevision"]))')
+AD_FEATURES=$(printf '%s' "$AD_META" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(json.dumps(d["cf4Features"]))')
+rm -rf "$T/ad-meta"
+
 # make_bundle <dir> <version> [bundle id]: a copy of the base with that version, a marker
 # naming it, and an ad-hoc signature made inside-out.
 make_bundle() {
@@ -275,6 +289,8 @@ make_bundle() {
   "schemaVersion": 1,
   "cf4Reviewed": true,
   "macLegacySweepRemoved": true,
+  "cf4PatchRevision": $AD_PATCH_REV,
+  "features": $AD_FEATURES,
   "sha256": "$ad_sha"
 }
 ADEOF
@@ -382,12 +398,15 @@ make_feed() {
     --download-prefix "$BASE_URL/releases/download" >> "$LOGS/make-feed.log" 2>&1 || fail "make-feed $1"
   mkdir -p "$WWW/releases/download/v$2"
 }
-make_feed a "$V_A" 17 17 "$ARCH_A"
+PROTOCOL_MIN=$(sed -n 's/^pub const MIN_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' "$ROOT/crates/cf-proto/src/host.rs" | head -1)
+PROTOCOL_MAX=$(sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' "$ROOT/crates/cf-proto/src/host.rs" | head -1)
+[ -n "$PROTOCOL_MIN" ] && [ -n "$PROTOCOL_MAX" ] || { echo "no protocol version in cf-proto/src/host.rs" >&2; exit 2; }
+make_feed a "$V_A" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$ARCH_A"
 make_feed b "$V_B" 99 99 "$ARCH_B"
-make_feed d "$V_D" 17 17 "$ARCH_D"
-make_feed c2 "$V_C2" 17 17 "$ARCH_C2"
-make_feed c4 "$V_C4" 17 17 "$ARCH_C4" 11.0
-make_feed old "$V_OLD" 17 17 "$ARCH_OLD"
+make_feed d "$V_D" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$ARCH_D"
+make_feed c2 "$V_C2" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$ARCH_C2"
+make_feed c4 "$V_C4" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$ARCH_C4" 11.0
+make_feed old "$V_OLD" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$ARCH_OLD"
 # c1: the "a" feed with one bit of its signature flipped.
 python3 - "$FEEDS/a.json" "$FEEDS/c1.json" <<'EOF'
 import base64, json, sys
@@ -504,7 +523,7 @@ wait_relaunch() {
   old=$1
   n=0
   while pid_alive "$old"; do
-    n=$((n + 1)); [ $n -lt 300 ] || fail "the old window (pid $old) did not exit"; sleep 0.1
+    n=$((n + 1)); [ $n -lt 300 ] || fail "the old window (pid $old) did not exit (snapshot: $(snap 2> /dev/null || echo unavailable))"; sleep 0.1
   done
   wait "$old" 2> /dev/null || true
   wait_new_window

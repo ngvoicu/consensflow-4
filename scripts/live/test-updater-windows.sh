@@ -706,9 +706,12 @@ make_feed() {
     --download-prefix "$BASE_URL/releases/download" >> "$LOGS/make-feed.log" 2>&1 || fail "make-feed $1 (see $LOGS/make-feed.log)"
   mkdir -p "$WWW/releases/download/v$2"
 }
-make_feed a "$V_A" 17 17 "$SETUP_A"
+PROTOCOL_MIN=$(sed -n 's/^pub const MIN_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' "$ROOT/crates/cf-proto/src/host.rs" | head -1)
+PROTOCOL_MAX=$(sed -n 's/^pub const PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' "$ROOT/crates/cf-proto/src/host.rs" | head -1)
+[ -n "$PROTOCOL_MIN" ] && [ -n "$PROTOCOL_MAX" ] || { echo "no protocol version in cf-proto/src/host.rs" >&2; exit 2; }
+make_feed a "$V_A" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$SETUP_A"
 make_feed b "$V_B" 99 99 "$SETUP_B"
-make_feed r2 "$V_R" 17 17 "$SETUP_R"
+make_feed r2 "$V_R" "$PROTOCOL_MIN" "$PROTOCOL_MAX" "$SETUP_R"
 python3 - "$T/feeds/a.json" "$T/feeds/r1.json" <<'EOF'
 import base64, json, sys
 doc = json.load(open(sys.argv[1]))
@@ -728,7 +731,7 @@ EOF
 t0=$(date +%s)
 scp_w -r "$WWW/releases" "$WIN:$WF/www/" || fail "scp the release files"
 scp_w "$T/feeds/"*.json "$WIN:$WF/feeds/" || fail "scp the feeds"
-say "feeds a ($V_A, protocol 17), b ($V_B, protocol 99), r1 (signature flipped), r2 ($V_R, bytes changed) served in $(elapsed "$t0")s"
+say "feeds a ($V_A, protocol $PROTOCOL_MIN..$PROTOCOL_MAX), b ($V_B, protocol 99), r1 (signature flipped), r2 ($V_R, bytes changed) served in $(elapsed "$t0")s"
 serve_feed() {
   rps F="$1" <<'PS'
 Copy-Item -Force -LiteralPath (Join-Path $W "feeds\$F.json") -Destination (Join-Path $W "www\alpha.json.tmp")
