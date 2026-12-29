@@ -661,6 +661,29 @@ describe("blocked members", () => {
     // Clock times only — blocked timing cues never schedule countdown timers.
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("labels a blocked Consensus Coordinator row as 'consensus coordinator' and a regular blocked Counsel row as 'counsel'", () => {
+    const coordinator: MemberView = {
+      ...blocked("coord"),
+      role: "counsel",
+      tier: null,
+      harness: "claude",
+      model: "opus",
+      isConsensusCoordinator: true,
+    };
+    const regularCounsel: MemberView = {
+      ...blocked("c1"),
+      role: "counsel",
+      tier: null,
+      harness: "codex",
+      model: "gpt-5",
+      isConsensusCoordinator: false,
+    };
+    const page = drawn(board([member("chief", { role: "chief", tier: null }), coordinator, regularCounsel]));
+
+    expect(row(page, "coord").querySelector(".row-meta")?.textContent).toBe("consensus coordinator · Claude Code · opus");
+    expect(row(page, "c1").querySelector(".row-meta")?.textContent).toBe("counsel · Codex · gpt-5");
+  });
 });
 
 describe("why a task is in line", () => {

@@ -518,9 +518,9 @@ fn stored_agent_facing_bodies_are_channel_neutral() {
     add("started_again_body", started_again_body("T-1"));
     add("ended_at_start_body", ended_at_start_body("npm test"));
     let lines = ["+ @w2: worker (standard) on pi".to_owned(), "- @r1: reviewer (light) on codex".to_owned()];
-    add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Worker])));
+    add("team_changed_body", team_changed_body(&lines, Some(&[MemberRole::Worker]), Some("lead")));
     let team = ["@chief: chief on claude".to_owned(), "@w2: worker (standard) on pi".to_owned()];
-    add("team_now_body", team_now_body(&team, Some(&[])));
+    add("team_now_body", team_now_body(&team, Some(&[]), None));
     for role in [MemberRole::Chief, MemberRole::Counsel] {
         for (by, brief) in
             [(CutBy::Host, None), (CutBy::Person, Some(("m-1", "the user", "do it"))), (CutBy::Switch, None)]
@@ -1190,13 +1190,32 @@ fn approved_team_news_names_the_staffed_roles() {
     let staffed = "Staffed delegatable roles now: architect, worker.";
     let none = "No delegatable roles are staffed right now — handle work directly.";
     let two = [MemberRole::Architect, MemberRole::Worker];
-    assert_eq!(team_changed_body(&lines, None), changed);
-    assert_eq!(team_changed_body(&lines, Some(&two)), format!("{changed}\n{staffed}"));
-    assert_eq!(team_changed_body(&lines, Some(&[])), format!("{changed}\n{none}"));
+    assert_eq!(team_changed_body(&lines, None, None), changed);
+    assert_eq!(team_changed_body(&lines, Some(&two), None), format!("{changed}\n{staffed}"));
+    assert_eq!(team_changed_body(&lines, Some(&[]), None), format!("{changed}\n{none}"));
     let now = "Your team as it stands:\n@chief: chief";
     let team = ["@chief: chief".to_owned()];
-    assert_eq!(team_now_body(&team, Some(&[])), format!("{now}\n{none}"));
-    assert_eq!(team_now_body(&team, Some(&two)), format!("{now}\n{staffed}"));
+    assert_eq!(team_now_body(&team, Some(&[]), None), format!("{now}\n{none}"));
+    assert_eq!(team_now_body(&team, Some(&two), None), format!("{now}\n{staffed}"));
+}
+
+#[test]
+fn team_news_appends_one_routing_line_only_when_given_the_chiefs_coordinator() {
+    let label = "consensus coordinator (asks the Counsels in its group, brings back one answer, has no vote)";
+    assert_eq!(CONSENSUS_COORDINATOR_LABEL, label);
+    let team = [format!("@chair: {label}")];
+    let now = format!("Your team as it stands:\n@chair: {label}");
+    let routing = "When consulting Counsels: for the group's joint answer, write only to @chair (never to the \
+                   Counsels as well); for a Counsel's own view, write only to that Counsel.";
+    assert_eq!(team_now_body(&team, None, None), now);
+    assert_eq!(
+        team_now_body(&team, Some(&[MemberRole::Worker]), Some("chair")),
+        format!("{now}\nStaffed delegatable roles now: worker.\n{routing}")
+    );
+    assert_eq!(
+        team_changed_body(&["+ @c1: counsel".to_owned()], None, Some("chair")),
+        format!("The team changed since you last saw it:\n+ @c1: counsel\n{routing}")
+    );
 }
 
 #[test]
@@ -1491,6 +1510,22 @@ fn a_place_in_the_group_is_read_back_from_its_word() {
 #[test]
 fn approved_consensus_coordinator_prompt_holds_every_rule_of_its_role() {
     let brief = coordinator_brief(Channel::Cli);
+    let how = section(&brief, "## How you work").unwrap();
+    assert!(!how.contains("cf4 ") && !how.contains("--replace"), "{how}");
+    for rule in [
+        "The Chief may bring you a clear question for the group.",
+        "When no manual round is active and the message does not show the Chief already asked the Counsels directly, \
+         start the round at once, named as the Chief's question, and ask the user if anything is unclear.",
+        "If a manual round is already active, note the Chief's question and tell the user — never amend or replace an \
+         active manual round for the Chief.",
+        "If the Chief already asked the Counsels directly, start nothing and tell the user.",
+        "Once synthesized, present the synthesis, close the round with it, and draft the reply to the Chief for \
+         user approval.",
+        "Other Counsels are hidden from your board view by design; opening a round reaches the Counsels in the \
+         Consensus Group.",
+    ] {
+        assert!(how.contains(rule), "lacks {rule:?}:\n{how}");
+    }
     for rule in [
         "you have no vote",
         "Never add an opinion of your own",

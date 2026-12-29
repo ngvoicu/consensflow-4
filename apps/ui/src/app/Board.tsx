@@ -898,6 +898,9 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
             <tr data-member={member.name} data-role="counsel">
               <th className="row-head" scope="row">
                 <span className="row-name">@{member.name}</span>
+                <span className="row-meta">
+                  {member.isConsensusCoordinator ? "consensus coordinator" : roleName(member.role)} · {memberLine(member)}
+                </span>
                 <span className="row-status" data-state="cooldown">{memberNow(member, nowMs).text}</span>
                 {blockedTiming ? <span className="row-timing">{blockedTiming}</span> : null}
                 <RecoveryActions {...{ member, board, bridge, actions }} />

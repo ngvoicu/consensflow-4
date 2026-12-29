@@ -372,6 +372,34 @@ describe("CF3-style History viewer (A2-17)", () => {
     expect(at.querySelector("[role=alert]")?.textContent).toBe("no home folder is known to this host");
   });
 
+  it("labels a Consensus Coordinator as 'consensus coordinator' and a regular Counsel as 'counsel' in the header", async () => {
+    const coordinator = member("coord", {
+      role: "counsel",
+      harness: "claude",
+      model: "opus",
+      isConsensusCoordinator: true,
+    });
+    const regularCounsel = member("c1", {
+      role: "counsel",
+      harness: "codex",
+      model: "gpt-5",
+      isConsensusCoordinator: false,
+    });
+    const { bridge } = host();
+
+    const coordPage = await page(() => <HistoryDialog bridge={bridge} project="p" member={coordinator} onClose={() => undefined} />);
+    expect(coordPage.querySelector(".history-member-badge")?.textContent).toBe("@coord");
+    expect(coordPage.querySelector(".history-role-tag")?.textContent).toBe("consensus coordinator");
+
+    act(() => root?.unmount());
+    root = null;
+    document.body.replaceChildren();
+
+    const counselPage = await page(() => <HistoryDialog bridge={bridge} project="p" member={regularCounsel} onClose={() => undefined} />);
+    expect(counselPage.querySelector(".history-member-badge")?.textContent).toBe("@c1");
+    expect(counselPage.querySelector(".history-role-tag")?.textContent).toBe("counsel");
+  });
+
   it("SafeMarkdown renders safe http/https links, strips javascript:/data: links, and emits zero <img> or raw HTML", () => {
     const html = renderToStaticMarkup(
       <SafeMarkdown

@@ -607,8 +607,8 @@ pub struct MemberView {
     /// Work tier for a member that takes tasks. Chief and Counsel have none.
     pub tier: Option<Tier>,
     /// The project's Consensus Coordinator: a Counsel that asks the group, compares what came back
-    /// and has no vote. At most one in a project, beside its Counsels and not one of them. The
-    /// person's to see, as is who takes part: a member is told false of both.
+    /// and has no vote. At most one in a project, beside its Counsels and not one of them.
+    /// Visible to the person and, on the board alone, the Chief. Only the person sees who takes part.
     #[serde(default)]
     pub is_consensus_coordinator: bool,
     /// A Counsel the Coordinator's questions go to. Never the Coordinator itself.

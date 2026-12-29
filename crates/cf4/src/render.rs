@@ -6,6 +6,7 @@ use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::text::{
     and_list, board_link_action, board_link_reason, board_link_state, consensus_guidance, from_the_person,
     guidance_for, older_board_link_reason, read_role_brief_first, start_waits_for_an_end, Channel,
+    CONSENSUS_COORDINATOR_LABEL,
 };
 use cf_proto::board::{BOARD, PERSON};
 use cf_proto::{
@@ -886,6 +887,10 @@ fn board_filtered(view: &BoardView, reader: Reader, now_ms: u64, task_filter: Op
         // since merged says so beside it, never as a role to choose.
         let roles = match member.stored_role.filter(|stored| *stored != member.role) {
             Some(stored) => format!("{} (added as {})", member.role.word(), stored.word()),
+            None if member.is_consensus_coordinator && (reader.person || reader.role == Some(MemberRole::Chief)) => {
+                CONSENSUS_COORDINATOR_LABEL.to_owned()
+            }
+            None if reader.person && member.in_consensus => "counsel (in consensus)".to_owned(),
             None => member.role.word().to_owned(),
         };
         let role = match member.tier {

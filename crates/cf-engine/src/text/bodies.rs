@@ -893,19 +893,19 @@ pub fn ended_at_start_body(ended: &str) -> String {
 
 /// Told a standing seat beside what it reads, when the team changed since it saw it (`BFR-08`):
 /// a line a member (`+` joined, `~` changed, `-` left), and the roles staffed now where the change
-/// was one of them (`staffed`).
-pub fn team_changed_body(lines: &[String], staffed: Option<&[MemberRole]>) -> String {
-    team_body("The team changed since you last saw it:", lines, staffed)
+/// was one of them (`staffed`). Only the Chief is given the current Coordinator's name for routing.
+pub fn team_changed_body(lines: &[String], staffed: Option<&[MemberRole]>, coordinator: Option<&str>) -> String {
+    team_body("The team changed since you last saw it:", lines, staffed, coordinator)
 }
 
 /// Told a standing seat that has not seen its team in the conversation it is in (`BCC-05`): the
 /// team as it may see it now, a line a member (`@name: what it is`), and the roles staffed now where
-/// it delegates to them (`staffed`).
-pub fn team_now_body(lines: &[String], staffed: Option<&[MemberRole]>) -> String {
-    team_body("Your team as it stands:", lines, staffed)
+/// it delegates to them (`staffed`). Only the Chief is given the Coordinator's name for routing.
+pub fn team_now_body(lines: &[String], staffed: Option<&[MemberRole]>, coordinator: Option<&str>) -> String {
+    team_body("Your team as it stands:", lines, staffed, coordinator)
 }
 
-fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>) -> String {
+fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>, coordinator: Option<&str>) -> String {
     let mut body = format!("{heading}\n{}", lines.join("\n"));
     match staffed {
         None => {}
@@ -914,6 +914,12 @@ fn team_body(heading: &str, lines: &[String], staffed: Option<&[MemberRole]>) ->
             let words: Vec<&str> = roles.iter().map(|role| role.word()).collect();
             body.push_str(&format!("\nStaffed delegatable roles now: {}.", words.join(", ")));
         }
+    }
+    if let Some(name) = coordinator {
+        body.push_str(&format!(
+            "\nWhen consulting Counsels: for the group's joint answer, write only to @{name} (never to the Counsels \
+             as well); for a Counsel's own view, write only to that Counsel."
+        ));
     }
     body
 }

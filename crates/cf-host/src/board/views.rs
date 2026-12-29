@@ -9,20 +9,22 @@ use cf_proto::{
 
 const PRIVATE_START_ERROR: &str = "terminal could not be started";
 
-/// Who a member's view is shown to, for what it says of a terminal that is not getting on.
+/// Who a member's view is shown to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Viewer {
     /// The person: told the `cf4` commands for what only the person can do.
     Person,
+    /// The Chief reading the board sees which Counsel is the Consensus Coordinator.
+    ChiefBoard,
     /// Any other agent: told only what it can do.
     Member,
 }
 
 impl Viewer {
-    /// How `caller` sees `member`.
-    pub(super) fn of(caller: &Caller, _member: &Member) -> Self {
+    fn for_board(caller: &Caller) -> Self {
         match caller {
             Caller::Person => Self::Person,
+            Caller::Member(member) if member.role == MemberRole::Chief => Self::ChiefBoard,
             Caller::Member(_) => Self::Member,
         }
     }
@@ -306,7 +308,7 @@ impl BoardRuntime {
             is_consensus_coordinator: member.is_consensus_coordinator,
             in_consensus: member.in_consensus,
         };
-        Ok(if viewer.for_the_person() { shown } else { scope_member(shown) })
+        Ok(if viewer.for_the_person() { shown } else { scope_board_member(shown, viewer) })
     }
 
     /// The board links of `member`'s terminals that have something to say ([`link_shown`]), in the
@@ -553,11 +555,12 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let team = ledger.members(project.id)?;
         let mut members = Vec::new();
+        let board_viewer = Viewer::for_board(caller);
         for member in &team {
             if matches!(caller, Caller::Member(viewer) if hidden_from(viewer, member)) {
                 continue;
             }
-            members.push(self.member_view(member, Viewer::of(caller, member))?);
+            members.push(self.member_view(member, board_viewer)?);
         }
         let raw_tasks = ledger.tasks(project.id)?;
         let mut tasks = self.board.task_views(project.id, &raw_tasks)?;
@@ -748,16 +751,18 @@ pub(super) fn mask_blind_reply(reply: &mut BoardReply) {
 /// `TaskView`, `TaskRefusalView` (no `_ =>` and no `..`) so any future variant or field fails to
 /// compile until explicitly classified.
 pub(super) fn scope_reply(caller: &Caller, reply: BoardReply) -> BoardReply {
-    scope_reply_for_flag(caller.reads_diagnostics(), reply)
+    if caller.reads_diagnostics() {
+        return reply;
+    }
+    scope_reply_non_diagnostic(reply, Viewer::for_board(caller))
 }
 
-/// Same projection as [`scope_reply`], keyed by a pre-computed `reads_diagnostics` audience flag
-/// (for deferred receipt finalization where the caller's permission was captured at request time).
+/// Deferred task receipts capture only the diagnostics permission, never a Chief's board access.
 pub(super) fn scope_reply_for_flag(reads_diagnostics: bool, reply: BoardReply) -> BoardReply {
     if reads_diagnostics {
         return reply;
     }
-    scope_reply_non_diagnostic(reply)
+    scope_reply_non_diagnostic(reply, Viewer::Member)
 }
 
 fn scope_status(status: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
@@ -771,6 +776,10 @@ fn scope_terminal(terminal: TerminalView) -> TerminalView {
 }
 
 fn scope_member(member: MemberView) -> MemberView {
+    scope_board_member(member, Viewer::Member)
+}
+
+fn scope_board_member(member: MemberView, viewer: Viewer) -> MemberView {
     let MemberView {
         name,
         role,
@@ -799,7 +808,7 @@ fn scope_member(member: MemberView) -> MemberView {
         mut availability,
         board_links,
         limit: _,
-        is_consensus_coordinator: _,
+        is_consensus_coordinator,
         in_consensus: _,
     } = member;
     if let Availability::Blocked { actions, .. } = &mut availability {
@@ -833,7 +842,7 @@ fn scope_member(member: MemberView) -> MemberView {
         availability,
         board_links,
         limit: None,
-        is_consensus_coordinator: false,
+        is_consensus_coordinator: viewer == Viewer::ChiefBoard && is_consensus_coordinator,
         in_consensus: false,
     }
 }
@@ -912,7 +921,7 @@ fn scope_task(task: cf_proto::TaskView) -> cf_proto::TaskView {
     }
 }
 
-fn scope_board(board: BoardView) -> BoardView {
+fn scope_board(board: BoardView, viewer: Viewer) -> BoardView {
     let BoardView {
         project,
         members,
@@ -926,7 +935,7 @@ fn scope_board(board: BoardView) -> BoardView {
     } = board;
     BoardView {
         project,
-        members: members.into_iter().map(scope_member).collect(),
+        members: members.into_iter().map(|member| scope_board_member(member, viewer)).collect(),
         tasks: tasks.into_iter().map(scope_task).collect(),
         unread_for_you,
         change,
@@ -958,7 +967,7 @@ fn scope_messages(mut messages: Vec<cf_proto::MessageView>) -> Vec<cf_proto::Mes
     messages
 }
 
-fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
+fn scope_reply_non_diagnostic(reply: BoardReply, board_viewer: Viewer) -> BoardReply {
     match reply {
         BoardReply::Projects { projects } => BoardReply::Projects { projects },
         BoardReply::Project { project } => BoardReply::Project { project },
@@ -996,7 +1005,7 @@ fn scope_reply_non_diagnostic(reply: BoardReply) -> BoardReply {
         BoardReply::MemberStarted { member, failed } => {
             BoardReply::MemberStarted { member: scope_member(member), failed }
         }
-        BoardReply::Board { board } => BoardReply::Board { board: scope_board(board) },
+        BoardReply::Board { board } => BoardReply::Board { board: scope_board(board, board_viewer) },
         BoardReply::Task { task } => BoardReply::Task { task: scope_task(task) },
         BoardReply::Message { message, queued_while_working } => BoardReply::Message { message, queued_while_working },
         BoardReply::ForYou { messages } => BoardReply::ForYou { messages },
@@ -1305,7 +1314,7 @@ mod tests {
                     let case = format!("{} beside: {sibling}, failed: {failed}, pane: {pane:?}", named(member, key));
                     let state = if failed { BoardLinkState::RestartFailed } else { BoardLinkState::Lost };
                     let word = if failed { "board link restart failed" } else { "board link lost" };
-                    for viewer in [Viewer::Person, Viewer::Member] {
+                    for viewer in [Viewer::Person, Viewer::ChiefBoard, Viewer::Member] {
                         let view = team.view(member, viewer);
                         let links = view.board_links.clone().unwrap();
                         let link = links.iter().find(|link| link.task == label(key)).unwrap();
@@ -1317,9 +1326,9 @@ mod tests {
                         let screen = format!("see: cf4 screen {}", named(member, key));
                         let action = match (viewer, pane) {
                             (Viewer::Person, Some(_)) => screen.as_str(),
-                            (Viewer::Member, Some(_)) => LOOK,
+                            (Viewer::ChiefBoard | Viewer::Member, Some(_)) => LOOK,
                             (Viewer::Person, None) => FOR_PERSON,
-                            (Viewer::Member, None) => FOR_AGENT,
+                            (Viewer::ChiefBoard | Viewer::Member, None) => FOR_AGENT,
                         };
                         // The member's own `held` is its first terminal's, with a pane or not.
                         let is_first = key != second;

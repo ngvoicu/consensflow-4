@@ -11,6 +11,10 @@ use cf_proto::{ConsensusCallKind, ConsensusEntryKind};
 use super::routines::{routine_instructions, NOTHING_TO_REPORT, UNATTENDED};
 use super::Channel;
 
+/// The Coordinator's role on the board and in team news.
+pub const CONSENSUS_COORDINATOR_LABEL: &str =
+    "consensus coordinator (asks the Counsels in its group, brings back one answer, has no vote)";
+
 /// What a message of a round is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsensusNote {

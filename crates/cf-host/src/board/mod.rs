@@ -2978,6 +2978,9 @@ impl BoardRuntime {
             .iter()
             .filter(|member| !hidden_from(viewer, member))
             .map(|member| {
+                if member.is_consensus_coordinator {
+                    return (member.name.clone(), text::CONSENSUS_COORDINATOR_LABEL.to_owned());
+                }
                 let mut line = member.role.effective().word().to_owned();
                 if member.role.effective().takes_tasks() {
                     let tier = member.tier.unwrap_or_default().word();
@@ -3012,10 +3015,17 @@ impl BoardRuntime {
             return None;
         }
         let staffed = staffed_in(&roster);
-        let restaffed = self.role_in(member, Some(key)).coordinates() && staffed_before.as_ref() != Some(&staffed);
+        let role = self.role_in(member, Some(key));
+        let restaffed = role.coordinates() && staffed_before.as_ref() != Some(&staffed);
         let staffed = restaffed.then_some(staffed.as_slice());
+        // Even a change to another seat needs the current address, never one from a removal line.
+        let coordinator = if role == MemberRole::Chief {
+            roster.iter().find_map(|(name, line)| (line == text::CONSENSUS_COORDINATOR_LABEL).then_some(name.as_str()))
+        } else {
+            None
+        };
         let body = if staffed_before.is_some() { text::team_changed_body } else { text::team_now_body };
-        Some(TeamNews { text: body(&lines, staffed), roster })
+        Some(TeamNews { text: body(&lines, staffed, coordinator), roster })
     }
 
     /// The conversation written down for `key`'s terminal, by name ([`TerminalSlot::team_told`]).

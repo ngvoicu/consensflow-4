@@ -1382,10 +1382,12 @@ async fn no_bare_start_is_advised_while_an_end_is_awaited() {
     let exited = |key: PaneKey| format!("terminal exited while {} is in progress", label(key));
     let advised = |key: PaneKey, viewer| match viewer {
         Viewer::Person => format!("{}; restart with: cf4 team start w1", exited(key)),
-        Viewer::Member => format!("{}; a message to @w1 about {} restarts it", exited(key), label(key)),
+        Viewer::ChiefBoard | Viewer::Member => {
+            format!("{}; a message to @w1 about {} restarts it", exited(key), label(key))
+        }
     };
 
-    for viewer in [Viewer::Person, Viewer::Member] {
+    for viewer in [Viewer::Person, Viewer::ChiefBoard, Viewer::Member] {
         let ordinary = || {
             awaited(None);
             let each = [first, second].map(|key| (label(key), Some(advised(key, viewer))));
@@ -1427,7 +1429,7 @@ async fn no_bare_start_is_advised_while_an_end_is_awaited() {
         let stopped = rt.board.ledger().member(w1.id).unwrap().unwrap();
         let before = |viewer, own: &str| match (key == first, viewer) {
             (true, Viewer::Person) => Some(format!("{unconfirmed}; {stop_start}; {own}")),
-            (true, Viewer::Member) => Some(format!("{unconfirmed}; {only_the_user}; {own}")),
+            (true, Viewer::ChiefBoard | Viewer::Member) => Some(format!("{unconfirmed}; {only_the_user}; {own}")),
             (false, _) => Some(own.to_owned()),
         };
         assert_eq!(shown.held, before(Viewer::Person, "stopped by you"));

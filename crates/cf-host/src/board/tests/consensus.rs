@@ -40,8 +40,8 @@ fn shown(reply: BoardReply) -> MemberView {
     }
 }
 
-/// Added, taken in and out, and removed by the person; every member sees the board with neither the
-/// marks nor the rounds.
+/// The person alone sees who takes part and the rounds. The Chief can identify the Coordinator
+/// on the board, while every Counsel sees only itself among the Counsels.
 #[tokio::test]
 async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
     let tmp = tempfile::tempdir().unwrap();
@@ -61,6 +61,7 @@ async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
     assert!(shown(call(set("c2", true)).unwrap()).in_consensus);
     assert!(!shown(call(set("c1", false)).unwrap()).in_consensus);
     assert!(matches!(call(set("lead", true)), Err(BoardError::Refused(_))));
+    member_on(&rt, &p, "w1", MemberRole::Worker, "mock", None);
 
     let marks = |view: &BoardView| -> Vec<(String, bool, bool)> {
         let of = |one: &MemberView| (one.name.clone(), one.is_consensus_coordinator, one.in_consensus);
@@ -76,7 +77,20 @@ async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
     for member in rt.board.ledger().members(p.id).unwrap() {
         let pass = at_its_terminal(&rt, &member);
         let view = board(Some(&pass));
-        assert!(marks(&view).is_empty() && view.consensus.is_none(), "{}: {view:?}", member.name);
+        assert!(view.consensus.is_none(), "{}: {view:?}", member.name);
+        if member.role == MemberRole::Chief {
+            assert_eq!(marks(&view), [("lead".to_owned(), true, false)]);
+            assert!(view.members.iter().any(|one| one.name == "c2"));
+            let reply =
+                views::scope_reply(&Caller::Member(member.clone()), BoardReply::Member { member: lead.clone() });
+            assert!(!shown(reply).is_consensus_coordinator);
+        } else {
+            assert!(marks(&view).is_empty(), "{}: {view:?}", member.name);
+        }
+        if member.role.is_counsel() {
+            let counsels = view.members.iter().filter(|one| one.role.is_counsel()).map(|one| &one.name);
+            assert_eq!(counsels.collect::<Vec<_>>(), [&member.name]);
+        }
         for tried in [set("c2", false), counsel("c9", false, true), BoardCall::MemberRemove { name: "lead".into() }] {
             let refused = rt.handle(Some(&pass), Some("p"), None, None, tried);
             assert!(matches!(refused, Err(BoardError::NotAllowed(_))), "{}: {refused:?}", member.name);
@@ -85,6 +99,35 @@ async fn the_person_sets_up_the_group_and_no_member_is_shown_it() {
 
     call(BoardCall::MemberRemove { name: "lead".to_owned() }).unwrap();
     assert_eq!(marks(&board(None)), [("c2".to_owned(), false, true)]);
+}
+
+#[tokio::test]
+async fn team_news_routes_only_the_chief_to_the_current_coordinator() {
+    let g = Group::new();
+    let news = |name: &str| super::team_news::turn_starts(&g.rt, &format!("rg-{name}")).unwrap();
+    let label = format!("@lead: {}", text::CONSENSUS_COORDINATOR_LABEL);
+    let chief = news("chief");
+    assert!(chief.contains(&label), "{chief}");
+    for name in ["c1", "c2", "c3"] {
+        assert!(chief.lines().any(|line| line == format!("@{name}: counsel")), "{chief}");
+        let counsel = news(name);
+        assert!(!counsel.contains("@lead") && !counsel.contains("When consulting Counsels"), "{counsel}");
+    }
+    let coordinator = news("lead");
+    assert!(coordinator.contains(&label) && !coordinator.contains("When consulting Counsels"), "{coordinator}");
+    assert!(!coordinator.contains("@c1"), "{coordinator}");
+
+    // The address is from the whole current roster even when only another seat changed.
+    g.call(None, counsel("c4", false, false)).unwrap();
+    let changed = news("chief");
+    assert!(changed.contains("+ @c4: counsel"), "{changed}");
+    for told in [chief, changed] {
+        assert_eq!(told.matches("When consulting Counsels").count(), 1, "{told}");
+        assert!(told.lines().last().unwrap().contains("write only to @lead "), "{told}");
+    }
+    g.call(None, BoardCall::MemberRemove { name: "lead".to_owned() }).unwrap();
+    let removed = news("chief");
+    assert!(removed.contains(&format!("- {label}")) && !removed.contains("When consulting Counsels"), "{removed}");
 }
 
 /// The same change sent again by its `op_id` is answered as it was, and undoes nothing done since.
@@ -694,6 +737,7 @@ async fn the_board_holds_the_last_rounds_and_a_search_finds_the_others() {
     };
     g.call(Some("lead"), start).unwrap();
     assert!(g.board(Some("lead")).consensus.is_none());
+    assert!(g.board(Some("chief")).consensus.is_none());
     g.call(None, BoardCall::ProjectClose).unwrap();
     let rounds = held();
     assert_eq!((rounds[0].number, rounds[1].number), (1, 4));

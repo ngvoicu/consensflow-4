@@ -382,7 +382,9 @@ export function HistoryDialog({
             <div className="history-title-group">
               <h2 id="history-title">History</h2>
               <span className="history-member-badge">@{member.name}</span>
-              <span className="history-role-tag">{roleName(member.role)}</span>
+              <span className="history-role-tag">
+                {member.isConsensusCoordinator ? "consensus coordinator" : roleName(member.role)}
+              </span>
               {hiredAs(member) ? (
                 <span className="history-role-origin" title={HIRED_AS_ADVISOR_TIP}>
                   {hiredAs(member)}

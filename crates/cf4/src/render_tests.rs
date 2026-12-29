@@ -1491,6 +1491,31 @@ fn worker_member() -> MemberView {
 }
 
 #[test]
+fn the_board_identifies_the_coordinator_to_the_chief_and_participants_only_to_the_person() {
+    let view = BoardView {
+        members: vec![
+            MemberView { is_consensus_coordinator: true, ..a_member("chair", MemberRole::Counsel) },
+            MemberView { in_consensus: true, ..a_member("c1", MemberRole::Counsel) },
+            a_member("c2", MemberRole::Counsel),
+        ],
+        ..a_board()
+    };
+    let label = format!("  chair  {CONSENSUS_COORDINATOR_LABEL}  ");
+    for channel in [Channel::Cli, Channel::Mcp] {
+        let person = board_for(&view, None, channel);
+        assert!(person.contains(&label), "{person}");
+        assert!(person.contains("  c1  counsel (in consensus)  ") && person.contains("  c2  counsel  "), "{person}");
+        let chief = board_for(&view, Some(MemberRole::Chief), channel);
+        assert!(chief.contains(&label), "{chief}");
+        assert!(chief.contains("  c1  counsel  ") && chief.contains("  c2  counsel  "), "{chief}");
+        for role in [MemberRole::Worker, MemberRole::Counsel] {
+            let agent = board_for(&view, Some(role), channel);
+            assert!(!agent.contains("consensus"), "{agent}");
+        }
+    }
+}
+
+#[test]
 fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
     let chief = MemberView {
         harness: "codex".into(),
