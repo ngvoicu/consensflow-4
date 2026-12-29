@@ -7,7 +7,7 @@ use super::*;
 /// How `harness` is told which one conversation to take up, where a member's own arguments
 /// have it take up the latest in its folder, or offer a pick of those there, naming none; none
 /// where they do not. By each harness's `--help`: `-c`/`--continue` takes up the latest; the
-/// `--resume` of Claude Code, Devin and agy (and agy's `--conversation`) names one by the id
+/// `--resume` of Claude Code, Devin, Grok Build and agy (and agy's `--conversation`) names one by the id
 /// beside it, and offers a pick without one; Pi's `--resume` always offers a pick. Codex and
 /// Muse Code, whose `-c` is a setting, read the word right after `resume` (or Codex's `fork`) as
 /// the session, unless it is `--last` or an option. What follows a bare `--` is no option.
@@ -33,7 +33,9 @@ fn names_none(harness: &str, own_args: &[String]) -> Option<&'static str> {
         })
     };
     match harness {
-        "claude" | "devin" => (given(&["-c", "--continue"]) || alone(&["-r", "--resume"])).then_some("--resume <id>"),
+        "claude" | "devin" | "grok" => {
+            (given(&["-c", "--continue"]) || alone(&["-r", "--resume"])).then_some("--resume <id>")
+        }
         "agy" => (given(&["-c", "--continue"]) || alone(&["-r", "--resume", "--conversation"]))
             .then_some("--conversation <id>"),
         "pi" => given(&["-c", "--continue", "-r", "--resume"]).then_some("--session <id>"),
@@ -103,6 +105,8 @@ mod tests {
             ("claude", &["-r", "--verbose"]),
             ("devin", &["--continue"]),
             ("devin", &["-r"]),
+            ("grok", &["-c"]),
+            ("grok", &["--resume", "--verbose"]),
             ("agy", &["-c", "--mode", "plan"]),
             ("agy", &["--resume"]),
             ("pi", &["-c"]),
@@ -128,6 +132,7 @@ mod tests {
             ("claude", &["--continued"]),
             ("claude", &[]),
             ("devin", &["-r", "four-fall"]),
+            ("grok", &["--resume", "4f1c2d3e"]),
             ("agy", &["--conversation", "x"]),
             ("agy", &["-r", "x"]),
             ("pi", &["--session", "x"]),

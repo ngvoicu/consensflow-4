@@ -2095,6 +2095,9 @@ fn task_conversation_archive_and_continuation_preserve_the_model_and_harness() {
     assert_eq!(store.conversation_of(1, Some(1)).unwrap(), None);
     assert_eq!(store.earlier_conversation_for_task(1, 1, "codex").unwrap().as_deref(), Some("sess-t1"));
     assert_eq!(store.earlier_conversation_for_task(1, 1, "claude").unwrap(), None);
+    let ran_on = |harness| store.earlier_conversation_ran_on(1, 1, harness).unwrap();
+    assert_eq!(ran_on("codex"), Some((Some("gpt-5.4".to_owned()), Some("high".to_owned()))));
+    assert_eq!(ran_on("claude"), None);
     let earlier = store.earlier_conversations(1).unwrap();
     assert_eq!(earlier.len(), 1);
     assert_eq!(earlier[0].task_id, Some(1));
@@ -2106,6 +2109,7 @@ fn task_conversation_archive_and_continuation_preserve_the_model_and_harness() {
     store.conversation_archive_for_task(1, 350, false).unwrap();
     assert_eq!(store.earlier_conversation_for_task(1, 1, "claude").unwrap().as_deref(), Some("sess-t1-b"));
     assert_eq!(store.earlier_conversation_for_task(1, 1, "codex").unwrap(), None);
+    assert_eq!((ran_on("claude"), ran_on("codex")), (Some((None, None)), None));
 
     // Task `continue_from_task_id` round-trips cleanly.
     store.task_set_continue_from(2, Some(1)).unwrap();

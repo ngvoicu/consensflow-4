@@ -158,7 +158,7 @@ outcome?: TaskOutcome,
 /**
  * Optional structured CF4 Memory contribution saved atomically with the finish (`[OE-06]`).
  */
-memory?: MemoryContribution, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, compacted?: boolean, starts?: boolean, } | { "call": "midTurnCheck" } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
+memory?: MemoryContribution, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "teamNews", told?: string, compacted?: boolean, starts?: boolean, ends?: boolean, } | { "call": "midTurnCheck" } | { "call": "logPage", task_id?: string, before_id?: string, limit?: number, find?: string, 
 /**
  * Return compact single-line previews instead of full message bodies (`ITCS-01`).
  */

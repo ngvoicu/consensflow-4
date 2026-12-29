@@ -4,10 +4,11 @@ import { Terminal } from "@xterm/headless";
 import { describe, expect, it } from "vitest";
 import { sendOnlyThePersonsInput } from "./personsInput";
 
-// What each of the six harnesses wrote to its terminal in one live task, byte for byte
+// What each of the seven harnesses wrote to its terminal in one live task, byte for byte
 // (`CF4_RECORD_DIR` on the live tests; the owner's address and name written over). This is
 // what a pane's history holds, and what the window writes into a terminal every time it
-// shows a pane.
+// shows a pane. Grok Build's is of a real Grok 2.0.25 on a stand-in model, up to its exit:
+// tool calls, a sub-agent, `/compact`, then `/new`.
 const folder = fileURLToPath(new URL("./replays/", import.meta.url));
 const replays = readdirSync(folder)
   .filter((name) => name.endsWith(".bin"))
@@ -26,8 +27,8 @@ function shown(bytes: Uint8Array, quiet: boolean): Promise<string[]> {
 }
 
 describe("a pane's history written into a terminal", () => {
-  it("is there for all six harnesses", () => {
-    expect(replays.map((replay) => replay.harness)).toEqual(["agy", "claude", "codex", "devin", "muse", "pi"]);
+  it("is there for all seven harnesses", () => {
+    expect(replays.map((replay) => replay.harness)).toEqual(["agy", "claude", "codex", "devin", "grok", "muse", "pi"]);
   });
 
   it("makes a terminal left as it comes answer old questions", async () => {
@@ -76,4 +77,67 @@ describe("a history that has lost its beginning", () => {
       expect(given.modes.bracketedPasteMode).toBe(true);
     });
   }
+});
+
+// Grok Build reports its terminal's status in plain records (OSC 7501), and beside them that of
+// each session (`s0`, then `s1` after `/new`) and each sub-agent (`s0/<id>`), named by an id. The
+// host takes a member's status from the plain ones alone (cf-panes, `ProgramStatusTable`).
+describe("the statuses in Grok Build's history", () => {
+  interface Told {
+    id: string | undefined;
+    state: string;
+  }
+
+  async function statusesIn(bytes: Uint8Array): Promise<Told[]> {
+    const terminal = new Terminal({ cols: 120, rows: 40, allowProposedApi: true });
+    const told: Told[] = [];
+    terminal.parser.registerOscHandler(7501, (record) => {
+      const fields = new Map(record.split(":").map((field) => field.split("=", 2) as [string, string]));
+      const state = fields.get("state");
+      if (state !== undefined) {
+        told.push({ id: fields.get("id"), state });
+      }
+      return true;
+    });
+    await new Promise<void>((done) => terminal.write(bytes, done));
+    return told;
+  }
+
+  it("tell the terminal's own in plain records, whatever its sessions and sub-agents report between them", async () => {
+    const told = await statusesIn(replays.find((replay) => replay.harness === "grok")!.bytes);
+
+    const main: string[] = [];
+    const beside: Array<{ id: string; state: string; main: string | undefined }> = [];
+    for (const { id, state } of told) {
+      if (id === undefined) {
+        main.push(state);
+      } else {
+        beside.push({ id, state, main: main.at(-1) });
+      }
+    }
+
+    expect(main).toEqual([
+      "idle",
+      ...["working", "working", "done"], // a tool call
+      ...["working", "working", "working", "done"], // a sub-agent
+      ...["working", "done"], // a command left running
+      ...["working", "done"], // that command's end
+      ...["working", "idle"], // `/compact`
+      ...["working", "done"],
+      ...["working", "done"], // after `/new`
+    ]);
+    const subAgent = "s0/336fc7f131524f9a868303f9b217a2b2";
+    expect(beside).toEqual([
+      { id: subAgent, state: "working", main: "working" },
+      { id: subAgent, state: "working", main: "working" },
+      { id: subAgent, state: "working", main: "working" },
+      // Taken for the terminal's own, this would end the turn while Grok still works.
+      { id: subAgent, state: "done", main: "working" },
+      { id: subAgent, state: "clear", main: "done" },
+      { id: "s0", state: "done", main: "done" },
+      { id: "s1", state: "idle", main: "done" },
+      { id: "s1", state: "working", main: "working" },
+      { id: "s1", state: "done", main: "done" },
+    ]);
+  });
 });

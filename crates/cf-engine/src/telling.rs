@@ -17,8 +17,8 @@ pub const ROLE_BOOT_HEAD: i64 = 0;
 
 /// How long a pane that was handed its line by a file has to start a turn.
 pub const DOOR_GRACE_MS: u64 = 10_000;
-/// How long a harness has to start a turn after Enter. All six report work within a second
-/// or two once they have had a turn; one that has not by now did not take the Enter. A first
+/// How long a harness has to start a turn after Enter. Each reports work within a second
+/// or two once it has had a turn; one that has not by now did not take the Enter. A first
 /// turn may take longer where the harness says so ([`Telling::with_first_turn_within_ms`]).
 pub const TYPED_GRACE_MS: u64 = 4_000;
 /// How many times Enter is pressed again for a typed line that started no turn. Muse Code

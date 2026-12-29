@@ -144,8 +144,11 @@ use crate::quota::QuotaStatusView;
 // `RuleSetDelete`, with `RuleSetView`. Removed `BoardCall::GlobalRulesGet` / `GlobalRulesSet` and
 // `BoardReply::GlobalRules`: a thread's rules are `BoardReply::ThreadRules`. `rules` left out of a
 // `ProjectStart` is none, and out of a `ProjectThreadStart` a copy of the source thread's.
-pub const PROTOCOL_VERSION: u32 = 33;
-pub const MIN_PROTOCOL_VERSION: u32 = 33;
+// 34: Grok Build adds `BoardCall::TeamNews.ends` for role and rule updates at turn end,
+// `NativeConfigSource::GrokConfigToml` for native capability detection, and `harness`, `model` and
+// `effort` of `PendingSwitchView`, which an edit of a member with a Switch waiting begins from.
+pub const PROTOCOL_VERSION: u32 = 34;
+pub const MIN_PROTOCOL_VERSION: u32 = 34;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
@@ -484,7 +487,7 @@ pub enum HostRequest {
         #[ts(optional)]
         scope_key: Option<String>,
     },
-    /// Reads per-host Browser Use / Computer Use settings and 6-harness status rows (`BCU-07`).
+    /// Reads per-host Browser Use / Computer Use settings and each harness's status row (`BCU-07`).
     /// Person-only.
     HostCapabilitiesGet,
     /// Updates per-host Browser Use / Computer Use settings (`BCU-07`).
@@ -671,7 +674,7 @@ pub enum HostResponse {
     QuotaStatus {
         view: QuotaStatusView,
     },
-    /// Per-host capability settings and 6-harness verification view (`BCU-07`).
+    /// Per-host capability settings and what was verified of each harness (`BCU-07`).
     HostCapabilities {
         view: HostCapabilitiesView,
     },
@@ -805,13 +808,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_33_refuses_a_32_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
-        assert_eq!(negotiate_protocol(32, 32, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "32 client, 33 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 32, 32), None, "33 client, 32 host");
+    fn protocol_34_refuses_a_33_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
+        assert_eq!(negotiate_protocol(33, 33, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "33 client, 34 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 33, 33), None, "34 client, 33 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(33)
+            Some(34)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -913,15 +916,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v33 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
+        // A v34 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":33, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":34, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(33)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(34)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1014,7 +1017,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (33, 33));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

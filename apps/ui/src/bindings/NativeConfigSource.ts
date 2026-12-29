@@ -3,4 +3,4 @@
 /**
  * Where a native source was detected, without paths or environment values.
  */
-export type NativeConfigSource = "builtIn" | "claudeJson" | "claudeProjectConfig" | "claudeSettingsJson" | "codexConfigToml" | "piMcpJson" | "agyMcpConfigJson" | "museSettingsJson" | "museEnv" | "devinConfigJson";
+export type NativeConfigSource = "builtIn" | "claudeJson" | "claudeProjectConfig" | "claudeSettingsJson" | "codexConfigToml" | "piMcpJson" | "agyMcpConfigJson" | "museSettingsJson" | "museEnv" | "devinConfigJson" | "grokConfigToml";

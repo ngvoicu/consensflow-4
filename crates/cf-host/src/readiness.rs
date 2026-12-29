@@ -130,6 +130,7 @@ mod tests {
         assert_eq!(login_command_for("claude"), Some(("claude", &["auth", "login"][..])));
         assert_eq!(login_command_for("codex"), Some(("codex", &["login"][..])));
         assert_eq!(login_command_for("muse"), Some(("muse", &["login"][..])));
+        assert_eq!(login_command_for("grok"), Some(("grok", &["login"][..])));
         assert_eq!(
             login_command_for("devin"),
             Some(("devin", &["--process-model", "in-process", "auth", "login"][..]))

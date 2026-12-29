@@ -48,9 +48,16 @@ const ROLES: [(MemberRole, bool); 5] = [
 /// The harnesses of the matrix, one for each way a session is told its role: Claude Code's launch
 /// carries it into every session, and its start hook speaks only once compacted; Codex's carries it
 /// too, but a conversation taken up keeps the one it began with, and its start hook speaks; Muse
-/// Code's start hook alone tells it; and so does Devin's, which runs at no compaction.
-fn harnesses() -> [Arc<dyn Harness>; 4] {
-    [Arc::new(cf_harness::Claude), Arc::new(cf_harness::Codex), Arc::new(cf_harness::Muse), Arc::new(cf_harness::Devin)]
+/// Code's start hook alone tells it; and so does Devin's, which runs at no compaction. Grok Build's
+/// launch carries it as Codex's does, but no start hook is heard, and no session says when it began.
+fn harnesses() -> [Arc<dyn Harness>; 5] {
+    [
+        Arc::new(cf_harness::Claude),
+        Arc::new(cf_harness::Codex),
+        Arc::new(cf_harness::Muse),
+        Arc::new(cf_harness::Devin),
+        Arc::new(cf_harness::Grok),
+    ]
 }
 
 /// The pane of a terminal the board started. Its program ends at once: this stands for one still
@@ -151,7 +158,9 @@ impl Seat {
         live.took_up = was.map(|_| taken_up(&self.session.lock().unwrap()));
         self.rt.slots().remove(&self.key);
         let brief = self.rt.brief_of(&self.member, self.key);
-        live.carried = if self.harness.tells_role_by_hook() { AckedRevisions::default() } else { brief.revisions() };
+        // Grok Build's launch counts for nothing in a session taken up, which keeps its first rules.
+        let tells_nothing = self.harness.tells_role_by_hook() || (self.is_grok() && was.is_some());
+        live.carried = if tells_nothing { AckedRevisions::default() } else { brief.revisions() };
         live.acked = brief::held_at_start(self.harness.as_ref(), live.carried, was);
         live.rules_of_its_task = brief.rules().filter(|_| !self.member.standing()).map(str::to_owned);
         self.rt.slots().insert(self.key, TerminalSlot { live: Some(live), ..Default::default() });
@@ -188,16 +197,24 @@ impl Seat {
         look(self.rt.slots().get_mut(&self.key).unwrap().live.as_mut().unwrap())
     }
 
+    fn is_grok(&self) -> bool {
+        self.harness.id() == "grok"
+    }
+
     /// What a hook is answered, and the revision it hands that on by.
     fn asks(&self, compacted: bool, starts: bool) -> (Option<String>, Option<String>) {
-        match self.calls(BoardCall::TeamNews { told: None, compacted, starts }) {
+        self.asks_when(compacted, starts, false)
+    }
+
+    fn asks_when(&self, compacted: bool, starts: bool, ends: bool) -> (Option<String>, Option<String>) {
+        match self.calls(BoardCall::TeamNews { told: None, compacted, starts, ends }) {
             BoardReply::TeamNews { news, revision } => (news, revision),
             other => panic!("expected TeamNews, got {other:?}"),
         }
     }
 
     fn says_handed_on(&self, revision: Option<String>) {
-        self.calls(BoardCall::TeamNews { told: Some(revision.unwrap()), compacted: false, starts: false });
+        self.calls(BoardCall::TeamNews { told: Some(revision.unwrap()), compacted: false, starts: false, ends: false });
     }
 
     /// A hook that hands on what it is answered.
@@ -209,10 +226,10 @@ impl Seat {
         self.given(said.as_deref())
     }
 
-    /// Whether its harness's start hook tells the role: a quiet one (Claude Code's) only names the
-    /// session.
+    /// Whether its harness's start hook tells the role: a quiet one (Claude Code's, Grok Build's) only
+    /// names the session.
     fn start_hook_speaks(&self) -> bool {
-        self.harness.id() != "claude"
+        self.harness.id() != "claude" && !self.is_grok()
     }
 
     /// The hook of a session that starts.
@@ -224,9 +241,10 @@ impl Seat {
         Nothing
     }
 
-    /// The hook of a session just compacted. Devin gives its model nothing of what that prints.
+    /// The hook of a session just compacted. Devin and Grok Build give their models nothing of what
+    /// that prints.
     fn is_compacted(&self) -> Given {
-        if self.harness.id() == "devin" {
+        if self.harness.id() == "devin" || self.is_grok() {
             self.asks(true, false);
             return Nothing;
         }
@@ -245,6 +263,19 @@ impl Seat {
         }
     }
 
+    /// The hook as a turn of Grok Build ends, which a task's terminal has none of.
+    fn turn_ends(&self) -> Given {
+        assert!(self.is_grok());
+        if !self.member.standing() {
+            return Nothing;
+        }
+        let (said, revision) = self.asks_when(false, false, true);
+        if said.is_some() {
+            self.calls(BoardCall::TeamNews { told: revision, compacted: false, starts: false, ends: true });
+        }
+        self.given(said.as_deref())
+    }
+
     /// An Inbox read, in a turn of its own.
     fn reads(&self) -> Given {
         let BoardReply::Inbox { brief, .. } = self.calls(BoardCall::Inbox) else { panic!("expected Inbox") };
@@ -252,9 +283,15 @@ impl Seat {
         self.given(brief.as_deref())
     }
 
-    /// `/new` or `/clear`: the next call names another session.
+    /// `/new` or `/clear`: the next call names another session. Where a session keeps the role it began
+    /// with and its name says when that was, this one says that it began in this terminal.
     fn begins_anew(&self) {
-        self.session.lock().unwrap().push('+');
+        let mut session = self.session.lock().unwrap();
+        *session = match self.harness.id() {
+            "codex" => format!("ffffffff-ffff-7{}", &Uuid::new_v4().to_string()[15..]),
+            "kept" => "began-20000".to_owned(),
+            _ => format!("{session}+"),
+        };
     }
 
     /// What `said` gives of its brief: a whole one always names it, and is said to replace another
@@ -298,21 +335,31 @@ fn save_blocks(rt: &Arc<BoardRuntime>, slug: &str, rules: GlobalRules) {
 }
 
 /// What a session is given step by step, on each of the [`harnesses`] in their order.
-type OnEach = [Vec<Given>; 4];
+type OnEach = [Vec<Given>; 5];
 
 /// Runs `event` in every role on every harness, and holds what each step gave against what a seat that
 /// `outlives` tasks, and one `at_a_task`, is to be given.
 fn matrix(event: impl Fn(&Seat) -> Vec<Given>, outlives: OnEach, at_a_task: OnEach) {
+    for ((harness, outlives), at_a_task) in harnesses().iter().zip(&outlives).zip(&at_a_task) {
+        in_every_role(harness, &event, outlives, at_a_task);
+    }
+}
+
+/// [`matrix`] on one harness.
+fn in_every_role(
+    harness: &Arc<dyn Harness>,
+    event: impl Fn(&Seat) -> Vec<Given>,
+    outlives: &[Given],
+    at_a_task: &[Given],
+) {
     for (role, coordinates) in ROLES {
-        let expected = if role.takes_tasks() { &at_a_task } else { &outlives };
-        for (harness, expected) in harnesses().into_iter().zip(expected) {
-            let seat = Seat::launched(role, coordinates, harness);
-            let case = format!("{role:?} (coordinates: {coordinates}) on {}", seat.harness.id());
-            assert_eq!(&event(&seat), expected, "{case}");
-            // Whatever happened, it was then given all there is: nothing is said twice.
-            assert_eq!([seat.turn(), seat.reads(), seat.turn()], [Nothing, Nothing, Nothing], "{case}: after");
-            assert_eq!(seat.live(|live| live.acked), seat.brief_now(), "{case}");
-        }
+        let expected = if role.takes_tasks() { at_a_task } else { outlives };
+        let seat = Seat::launched(role, coordinates, Arc::clone(harness));
+        let case = format!("{role:?} (coordinates: {coordinates}) on {}", harness.id());
+        assert_eq!(event(&seat), expected, "{case}");
+        // Whatever happened, it was then given all there is: nothing is said twice.
+        assert_eq!([seat.turn(), seat.reads(), seat.turn()], [Nothing, Nothing, Nothing], "{case}: after");
+        assert_eq!(seat.live(|live| live.acked), seat.brief_now(), "{case}");
     }
 }
 
@@ -327,7 +374,7 @@ async fn a_fresh_session_is_given_its_brief_once() {
     let event = |seat: &Seat| vec![seat.starts(), seat.turn(), seat.reads()];
     let given = || {
         let by_hook = vec![role("BLUE"), Nothing, Nothing];
-        [vec![Nothing; 3], vec![Nothing; 3], by_hook.clone(), by_hook]
+        [vec![Nothing; 3], vec![Nothing; 3], by_hook.clone(), by_hook, vec![Nothing; 3]]
     };
     matrix(event, given(), given());
 }
@@ -355,7 +402,8 @@ async fn rules_changed_live_are_given_with_the_next_read_but_to_no_task_under_wa
     matrix(event, alike(&[rules("GREEN"), Nothing]), alike(&[Nothing, Nothing]));
 }
 
-/// `/new` after the rules changed: what the launch still carries into the session is put right.
+/// `/new` after the rules changed: what the launch still carries into the session is put right. Grok
+/// Build's may as well be `/resume` onto a session of other rules: it is told to read its brief.
 #[tokio::test]
 async fn a_session_begun_anew_is_given_what_its_harness_does_not_bring_into_it() {
     let event = |seat: &Seat| {
@@ -363,16 +411,42 @@ async fn a_session_begun_anew_is_given_what_its_harness_does_not_bring_into_it()
         seat.saves("GREEN");
         seat.turn();
         seat.begins_anew();
-        vec![seat.starts(), seat.turn()]
+        vec![seat.starts(), seat.turn(), seat.reads()]
     };
-    let by_hook = |rules: &str| vec![role(rules), Nothing];
-    let outlives = [vec![Nothing, rules("GREEN")], vec![rules("GREEN"), Nothing], by_hook("GREEN"), by_hook("GREEN")];
-    let at_a_task = [vec![Nothing; 2], vec![Nothing; 2], by_hook("BLUE"), by_hook("BLUE")];
+    let by_hook = |rules: &str| vec![role(rules), Nothing, Nothing];
+    let groks = |rules: &str| vec![Nothing, Pointer, role(rules)];
+    let outlives = [
+        vec![Nothing, rules("GREEN"), Nothing],
+        vec![rules("GREEN"), Nothing, Nothing],
+        by_hook("GREEN"),
+        by_hook("GREEN"),
+        groks("GREEN"),
+    ];
+    let at_a_task = [vec![Nothing; 3], vec![Nothing; 3], by_hook("BLUE"), by_hook("BLUE"), groks("BLUE")];
     matrix(event, outlives, at_a_task);
 }
 
+/// `/new` once the terminal was started again: what that launch carried is in it, or it is told.
+#[tokio::test]
+async fn a_session_begun_anew_after_a_restart_is_given_what_its_harness_does_not_bring_into_it() {
+    let event = |seat: &Seat| {
+        seat.starts();
+        seat.saves("GREEN");
+        seat.is_started_again();
+        seat.starts();
+        seat.begins_anew();
+        vec![seat.starts(), seat.turn(), seat.reads()]
+    };
+    let given = || {
+        let by_hook = vec![role("GREEN"), Nothing, Nothing];
+        [vec![Nothing; 3], vec![Nothing; 3], by_hook.clone(), by_hook, vec![Nothing, Pointer, role("GREEN")]]
+    };
+    matrix(event, given(), given());
+}
+
 /// A compaction takes away all but what the harness brings back. Devin's hook can give its model
-/// nothing: its next step is told to read the brief, at a task too, until it does.
+/// nothing: its next step is told to read the brief, at a task too, until it does. Nor can Grok
+/// Build's, but its launch's brief is brought back: the next turn puts the rules right.
 #[tokio::test]
 async fn a_compacted_session_is_given_what_its_harness_does_not_bring_back() {
     let event = |seat: &Seat| {
@@ -385,8 +459,14 @@ async fn a_compacted_session_is_given_what_its_harness_does_not_bring_back() {
     let devins = |rules: &str| vec![Nothing, Pointer, Pointer, role(rules)];
     matrix(
         event,
-        [at_once(rules("GREEN")), at_once(rules("GREEN")), at_once(role("GREEN")), devins("GREEN")],
-        [at_once(Nothing), at_once(Nothing), at_once(role("BLUE")), devins("BLUE")],
+        [
+            at_once(rules("GREEN")),
+            at_once(rules("GREEN")),
+            at_once(role("GREEN")),
+            devins("GREEN"),
+            vec![Nothing, rules("GREEN"), Nothing, Nothing],
+        ],
+        [at_once(Nothing), at_once(Nothing), at_once(role("BLUE")), devins("BLUE"), at_once(Nothing)],
     );
 }
 
@@ -409,8 +489,8 @@ async fn a_conversation_taken_up_again_is_given_only_what_changed_since() {
     let nothing = || vec![Nothing; 3];
     matrix(
         unchanged,
-        [nothing(), nothing(), by_hook("GREEN"), by_hook("GREEN")],
-        [nothing(), nothing(), by_hook("BLUE"), by_hook("BLUE")],
+        [nothing(), nothing(), by_hook("GREEN"), by_hook("GREEN"), nothing()],
+        [nothing(), nothing(), by_hook("BLUE"), by_hook("BLUE"), nothing()],
     );
 
     let changed = |seat: &Seat| {
@@ -420,10 +500,12 @@ async fn a_conversation_taken_up_again_is_given_only_what_changed_since() {
         vec![seat.starts(), seat.turn(), seat.reads()]
     };
     let codexs = || vec![rules("GREEN"), Nothing, Nothing];
+    let with_a_turn = || vec![Nothing, rules("GREEN"), Nothing];
+    let with_a_read = || vec![Nothing, Nothing, rules("GREEN")];
     matrix(
         changed,
-        [vec![Nothing, rules("GREEN"), Nothing], codexs(), by_hook("GREEN"), by_hook("GREEN")],
-        [vec![Nothing, Nothing, rules("GREEN")], codexs(), by_hook("GREEN"), by_hook("GREEN")],
+        [with_a_turn(), codexs(), by_hook("GREEN"), by_hook("GREEN"), with_a_turn()],
+        [with_a_read(), codexs(), by_hook("GREEN"), by_hook("GREEN"), with_a_read()],
     );
 }
 
@@ -432,7 +514,10 @@ async fn a_conversation_taken_up_again_is_given_only_what_changed_since() {
 #[tokio::test]
 async fn a_session_whose_start_hook_never_ran_is_still_given_its_brief() {
     let event = |seat: &Seat| vec![seat.turn(), seat.reads()];
-    let given = || [vec![Nothing; 2], vec![Nothing; 2], vec![Pointer, role("BLUE")], vec![Pointer, role("BLUE")]];
+    let given = || {
+        let by_hook = vec![Pointer, role("BLUE")];
+        [vec![Nothing; 2], vec![Nothing; 2], by_hook.clone(), by_hook, vec![Nothing; 2]]
+    };
     matrix(event, given(), given());
 }
 
@@ -450,14 +535,16 @@ async fn what_a_hook_did_not_say_it_handed_on_is_given_again() {
     };
     let given = |then: Given| {
         let by_hook = vec![role("BLUE"), then.clone()];
-        [vec![Nothing, then.clone()], vec![Nothing, then], by_hook.clone(), by_hook]
+        let carried = vec![Nothing, then];
+        [carried.clone(), carried.clone(), by_hook.clone(), by_hook, carried]
     };
     matrix(event, given(rules("GREEN")), given(Nothing));
 }
 
 /// A brief past what a harness takes of a hook (`session_role::ANSWER_MOST`) is pointed to, and not
 /// taken for given until it is read; so are rules alone, but the longest a save takes always fit. No
-/// save makes a brief that long today: these rules are written past it.
+/// save makes a brief that long today: these rules are written past it. Grok Build takes less, and not
+/// every rules a save takes fit.
 #[tokio::test]
 async fn what_is_too_long_for_a_hook_is_pointed_to_until_it_is_read() {
     let long = "\"".repeat(8_000);
@@ -471,13 +558,15 @@ async fn what_is_too_long_for_a_hook_is_pointed_to_until_it_is_read() {
         seat.launches("rg-long", None);
         let mut given = vec![seat.starts(), seat.turn(), seat.reads()];
         seat.saves_in_each_block(&longest);
-        given.push(seat.turn());
+        given.extend([seat.turn(), seat.reads()]);
         given
     };
     let given = |last: Given| {
-        let carried = vec![Nothing, Nothing, Nothing, last.clone()];
-        let by_hook = vec![Pointer, Pointer, role(&long), last];
-        [carried.clone(), carried, by_hook.clone(), by_hook]
+        let carried = vec![Nothing, Nothing, Nothing, last.clone(), Nothing];
+        let by_hook = vec![Pointer, Pointer, role(&long), last.clone(), Nothing];
+        let pointed_to = if last == Nothing { Nothing } else { Pointer };
+        let groks = vec![Nothing, Nothing, Nothing, pointed_to, last];
+        [carried.clone(), carried, by_hook.clone(), by_hook, groks]
     };
     matrix(starts, given(rules(&longest)), given(Nothing));
 
@@ -487,6 +576,79 @@ async fn what_is_too_long_for_a_hook_is_pointed_to_until_it_is_read() {
         vec![seat.turn(), seat.turn(), seat.reads()]
     };
     matrix(changed_live, alike(&[Pointer, Pointer, rules(&long)]), alike(&[Nothing, Nothing, Nothing]));
+}
+
+/// What Grok Build is given as a turn ends, when no tool was used in it, is what the next one would be
+/// given: once, and to no task, whose terminal has no such hook.
+#[tokio::test]
+async fn a_turn_of_grok_that_ends_is_given_what_its_session_lacks() {
+    let grok: Arc<dyn Harness> = Arc::new(cf_harness::Grok);
+    let on_grok = |event: fn(&Seat), outlives: &[Given], at_a_task: &[Given]| {
+        let ends = |seat: &Seat| {
+            seat.starts();
+            event(seat);
+            vec![seat.turn_ends(), seat.turn_ends(), seat.reads()]
+        };
+        in_every_role(&grok, ends, outlives, at_a_task);
+    };
+    let nothing = [Nothing, Nothing, Nothing];
+    let green = [rules("GREEN"), Nothing, Nothing];
+    on_grok(|_| {}, &nothing, &nothing);
+    on_grok(|seat| seat.saves("GREEN"), &green, &nothing);
+    on_grok(
+        |seat| {
+            seat.saves("GREEN");
+            seat.turn();
+            seat.is_compacted();
+        },
+        &green,
+        &nothing,
+    );
+    on_grok(
+        |seat| {
+            seat.saves("GREEN");
+            seat.is_started_again();
+            seat.starts();
+        },
+        &green,
+        &[Nothing, Nothing, rules("GREEN")],
+    );
+    on_grok(
+        |seat| {
+            seat.begins_anew();
+            seat.starts();
+        },
+        &[Pointer, Pointer, role("BLUE")],
+        &[Nothing, Nothing, role("BLUE")],
+    );
+}
+
+/// The team is no news as a turn ends, or each session begun anew would answer its first plain
+/// question twice: the next tool call brings it.
+#[tokio::test]
+async fn a_turn_that_ends_is_not_told_the_team() {
+    let seat = Seat::launched(MemberRole::Chief, false, Arc::new(cf_harness::Grok));
+    seat.starts();
+    assert_eq!(seat.asks_when(false, false, true), (None, None));
+    let (said, _) = seat.asks(false, false);
+    assert!(said.is_some_and(|said| said.contains("our team as it stands")));
+}
+
+/// Grok Build cuts what its hooks say at some 10,000 characters: what fits every other harness's is
+/// pointed to there, by a tool call and as a turn ends, and not taken for given until it is read.
+#[tokio::test]
+async fn what_is_too_long_for_groks_hook_alone_is_pointed_to_there() {
+    let long = "a".repeat(9_500);
+    let changed = |seat: &Seat| {
+        seat.starts();
+        let rules = GlobalRules { all: long.clone(), ..GlobalRules::default() };
+        seat.rt.board.ledger().project_rules_set(seat.project.id, &rules).unwrap();
+        let by_the_turns_end = if seat.is_grok() { seat.turn_ends() } else { Nothing };
+        vec![by_the_turns_end, seat.turn(), seat.reads()]
+    };
+    let whole = || vec![Nothing, rules(&long), Nothing];
+    let outlives = [whole(), whole(), whole(), whole(), vec![Pointer, Pointer, rules(&long)]];
+    matrix(changed, outlives, alike(&[Nothing, Nothing, Nothing]));
 }
 
 /// The role file a save writes again is for the harness alone: one that could not be written keeps
@@ -566,7 +728,7 @@ async fn a_role_read_gives_its_brief_to_the_session_that_read_it_alone() {
     };
     let given = || {
         let after = |before: Given| vec![before, role("BLUE"), Nothing, Nothing];
-        [after(Nothing), after(Nothing), after(Pointer), after(Pointer)]
+        [after(Nothing), after(Nothing), after(Pointer), after(Pointer), after(Nothing)]
     };
     matrix(event, given(), given());
 }

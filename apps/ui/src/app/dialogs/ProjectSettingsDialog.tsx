@@ -37,7 +37,7 @@ import {
   trimmedSessionId,
 } from "../projectForms";
 import { slotWords } from "../SlotGrid";
-import { changeStarts, type MoveWords, restartPending, stoppedOrStartedBut, tryAgainWords } from "../words";
+import { changeStarts, type MoveWords, restartPending, stoppedOrStartedBut, switchOutcomeWords, tryAgainWords } from "../words";
 import { ConsensusPrivacyNote, COORDINATOR_HELP, InConsensus } from "./CounselDraftsEditor";
 import type { SaveState } from "./CapabilitiesSection";
 import { useHarnesses, useResetOnHostChange } from "./MemberFields";
@@ -320,6 +320,12 @@ export function ProjectSettingsDialog({
   };
 
   const reportMemberChange = (where: "leadership" | "slots", now: MemberView, renamedFrom: string | null) => {
+    if (now.pendingSwitch || now.switchingTo) {
+      // Its new model waits for the turn to end: until then the member is on the old one.
+      const { text, tone } = switchOutcomeWords(now, undefined, { skipHistory: now.pendingSwitch?.skipHistory ?? false });
+      setSaid({ where, tone, text: renamedFrom ? `Renamed @${renamedFrom} to @${now.name}. ${text}` : text });
+      return;
+    }
     const on = formatRunsOn(now);
     const renameNote = renamedFrom ? ` (renamed from @${renamedFrom})` : "";
     setSaid({
@@ -398,9 +404,7 @@ export function ProjectSettingsDialog({
   };
 
   const editedLeader = openLeader?.member !== null ? board.members.find((m) => m.name === openLeader?.member) : undefined;
-  const leaderOwn: Own = editedLeader
-    ? { harness: editedLeader.harness, model: editedLeader.modelName ?? editedLeader.model ?? "", effort: editedLeader.effort ?? "", read: null }
-    : null;
+  const leaderOwn: Own = editedLeader ? draftOf(editedLeader) : null;
   const rawLeaderWaits = openLeader ? pickWaits(openLeader.draft, models.reads[openLeader.draft.harness], leaderOwn) : null;
   const leaderWaits = rawLeaderWaits ? capitalize(rawLeaderWaits) : null;
 

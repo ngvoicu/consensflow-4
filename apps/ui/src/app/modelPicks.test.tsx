@@ -36,11 +36,12 @@ const PI: HarnessView = { id: "pi", displayName: "Pi", installed: true, supports
 /**
  * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
  * answered when the test lets it go, or at once; its harnesses likewise, when `harnessesHeld`.
- * A harness in `own` lists its own models instead.
+ * A harness in `own` lists its own models instead. A member's change is refused, or answered with
+ * the member as `changed` gives it.
  */
 function host(
   lists: Listed[],
-  { held = false, harnesses = [PI], harnessesHeld = false, own = {} }: { held?: boolean; harnesses?: HarnessView[]; harnessesHeld?: boolean; own?: Record<string, ModelChoice[]> } = {},
+  { held = false, harnesses = [PI], harnessesHeld = false, own = {}, changed }: { held?: boolean; harnesses?: HarnessView[]; harnessesHeld?: boolean; own?: Record<string, ModelChoice[]>; changed?: MemberView } = {},
 ) {
   const calls: BoardCall[] = [];
   const waiting: Array<() => void> = [];
@@ -77,6 +78,9 @@ function host(
       }
       if (request.call.call === "projectStart") {
         return { kind: "error", code: "refused", message: "seen" };
+      }
+      if (request.call.call === "memberChange" && changed) {
+        return { kind: "board", reply: { reply: "memberChanged", member: changed } };
       }
       if (request.call.call === "memberAdd" || request.call.call === "memberChange") {
         return { kind: "error", code: "refused", message: "seen" };
@@ -779,7 +783,7 @@ describe("Switch: the Chief or Counsel, to another harness or model", () => {
 describe("media designers choose a capable harness and use the same model, effort and tier pickers as other taking roles", () => {
   const harness = (id: string, displayName: string, installed = true): HarnessView => ({
     id, displayName, installed, supportsMcp: true,
-    canGenerateImages: id === "codex" || id === "agy" || id === "muse",
+    canGenerateImages: ["codex", "agy", "muse", "grok"].includes(id),
     canGenerateVideos: id === "muse",
   });
   const allHarnesses = [
@@ -789,8 +793,9 @@ describe("media designers choose a capable harness and use the same model, effor
     harness("devin", "Devin"),
     harness("muse", "Muse Code"),
     harness("agy", "Antigravity"),
+    harness("grok", "Grok Build"),
   ];
-  const NEEDS_IMAGES = "An image designer needs a harness that generates images itself: choose Codex, Muse Code or Antigravity.";
+  const NEEDS_IMAGES = "An image designer needs a harness that generates images itself: choose Codex, Muse Code, Antigravity or Grok Build.";
   const options = (at: HTMLElement, label: string) => [...(field(at, label) as HTMLSelectElement).options].map((one) => [one.value, one.textContent]);
   const card = (at: HTMLElement, name: string) => at.querySelector(`.slot-card[data-member='${name}'] .member-meta`)?.textContent;
   const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
@@ -823,7 +828,7 @@ describe("media designers choose a capable harness and use the same model, effor
   it.each([
     { source: "missing flags", harnesses: allHarnesses.map(({ canGenerateVideos: _, ...one }) => one as HarnessView) },
     { source: "all false flags", harnesses: allHarnesses.map((one) => ({ ...one, canGenerateVideos: false })) },
-  ])("explains the empty video picker after loading $source, even with Codex, Muse and Antigravity present", async ({ harnesses }) => {
+  ])("explains the empty video picker after loading $source, even with Codex, Muse, Antigravity and Grok present", async ({ harnesses }) => {
     const { bridge, answerHarnesses } = host([[luna]], { harnesses, harnessesHeld: true });
     const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire standard video designer").click());
@@ -882,6 +887,7 @@ describe("media designers choose a capable harness and use the same model, effor
       ["codex", "Codex"],
       ["muse", "Muse Code"],
       ["agy", "Antigravity"],
+      ["grok", "Grok Build"],
     ]);
     // Unpicked harness waits just like Worker; picking Codex waits on Codex's model read.
     expect(at.textContent).not.toContain(NEEDS_IMAGES);
@@ -913,6 +919,7 @@ describe("media designers choose a capable harness and use the same model, effor
   it.each([
     ["codex", "r.3"],
     ["muse", "r.5"],
+    ["grok", "r.7"],
   ])("is hired on %s in Project settings with its model, effort and read", async (harness, read) => {
     const pi = host([[luna, fable]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
@@ -922,6 +929,7 @@ describe("media designers choose a capable harness and use the same model, effor
       ["codex", "Codex"],
       ["muse", "Muse Code"],
       ["agy", "Antigravity"],
+      ["grok", "Grok Build"],
     ]);
     set(field(at, "Harness for the new team member"), harness);
     await act(async () => undefined);
@@ -985,7 +993,7 @@ describe("media designers choose a capable harness and use the same model, effor
     const pi = host([[luna]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Hire standard frontend designer").click());
-    expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "pi", "claude", "codex", "devin", "muse", "agy"]);
+    expect(options(at, "Harness for the new team member").map(([id]) => id)).toEqual(["", "pi", "claude", "codex", "devin", "muse", "agy", "grok"]);
   });
 
   it("explains an empty image designer picker on a host with only Pi", async () => {
@@ -1011,12 +1019,13 @@ describe("media designers choose a capable harness and use the same model, effor
       ["codex", "Codex"],
       ["muse", "Muse Code"],
       ["agy", "Antigravity"],
+      ["grok", "Grok Build"],
       ["claude", "Claude Code (cannot generate images here)"],
     ]);
     expect(document.getElementById(select.getAttribute("aria-describedby") ?? "")?.textContent).toBe(NEEDS_IMAGES);
 
     set(select, "codex");
-    expect(options(at, "Harness for d1").map(([id]) => id)).toEqual(["codex", "muse", "agy"]);
+    expect(options(at, "Harness for d1").map(([id]) => id)).toEqual(["codex", "muse", "agy", "grok"]);
     expect(at.textContent).not.toContain(NEEDS_IMAGES);
     expect(select.hasAttribute("aria-describedby")).toBe(false);
     await send(at);
@@ -1031,5 +1040,96 @@ describe("media designers choose a capable harness and use the same model, effor
     await pi.answerHarnesses();
     expect(options(at, "Harness for d1").at(-1)).toEqual(["gone", "gone (not found on this computer)"]);
     expect(at.textContent).toContain(NEEDS_IMAGES);
+  });
+});
+
+// A conversation of Grok Build's keeps the model it began with: a new one is a Switch, which waits for
+// the turn to end. Until then the member is still on the old model.
+describe("a member of Grok Build given another model in Project settings, which waits as a Switch", () => {
+  const GROK: HarnessView = { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: false };
+  const one: ModelChoice = { id: "m-1", label: "One", efforts: ["low", "high"], defaultEffort: "low", markedDefault: true };
+  const two: ModelChoice = { ...one, id: "m-2", label: "Two", markedDefault: false };
+  const chief: MemberView = {
+    name: "chief", role: "chief", harness: "grok", model: "m-1", modelName: "m-1", effort: "low", args: ["--verbose"], paneId: "p1", running: true, status: null, unread: 0,
+    held: null, stopped: false, startedOn: null, restartsAtRest: false, isConsensusCoordinator: false, inConsensus: false, switchingTo: null, atRest: false, note: null,
+    availability: { state: "available" }, terminals: [], tier: null,
+  };
+  const toTwo = { switchingTo: "grok (m-2 · high)", pendingSwitch: { to: "grok (m-2 · high)", harness: "grok", model: "m-2", effort: "high", skipHistory: false, waitingOn: "working" } };
+  const board = (member: MemberView): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [member], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 0 });
+  const edit = async (member: MemberView, options: { changed?: MemberView; held?: boolean } = {}) => {
+    const grok = host([[one, two]], { harnesses: [GROK], ...options });
+    const at = await page(() => <ProjectSettingsDialog bridge={grok.bridge} board={board(member)} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, `Edit ${member.name}`).click());
+    return { ...grok, at };
+  };
+  const banner = (at: HTMLElement) => at.querySelector<HTMLElement>(".dialog-note[data-tone]");
+
+  it.each(["chief", "counsel"] as const)("says that the %s switches after its turn, not that it is updated to the old model", async (role) => {
+    const member: MemberView = { ...chief, name: role, role };
+    const { at, calls } = await edit(member, { changed: { ...member, ...toTwo } });
+    set(field(at, `Model for ${role}`), "m-2");
+    set(field(at, `Effort for ${role}`), "high");
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: role, harness: "grok", model: "m-2", effort: "high", args: ["--verbose"] }]);
+    expect(banner(at)?.textContent).toBe(`Switching @${role} to grok (m-2 · high) after the current turn ends — working.`);
+    expect(banner(at)?.dataset.tone).toBe("pending");
+    expect(at.textContent).not.toContain("Updated @");
+  });
+
+  it("says the same where the host names only what it switches to", async () => {
+    const { at } = await edit(chief, { changed: { ...chief, switchingTo: "grok (m-2)" } });
+    await send(at);
+    expect(banner(at)?.textContent).toBe("Switching @chief to grok (m-2) after the current turn ends.");
+  });
+
+  it("keeps saying that a Switch asked for without a handover has none", async () => {
+    const fresh: MemberView = { ...chief, ...toTwo, pendingSwitch: { ...toTwo.pendingSwitch, skipHistory: true } };
+    const { at } = await edit(fresh, { changed: { ...fresh, args: [] } });
+    await act(async () => button(at, "Clear the arguments of chief").click());
+    await send(at);
+    expect(banner(at)?.textContent).toBe("Switching @chief to grok (m-2 · high) after the current turn ends, with no handover — working.");
+  });
+
+  // Only the form of a team slot has a name to change.
+  it("says a new name first", async () => {
+    const w1: MemberView = { ...chief, name: "w1", role: "worker", tier: "standard" };
+    const { at, calls } = await edit(w1, { changed: { ...w1, name: "ana", ...toTwo } });
+    set(field(at, "Name for w1"), "ana");
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: "w1", new_name: "ana" }]);
+    expect(banner(at)?.textContent).toBe("Renamed @w1 to @ana. Switching @ana to grok (m-2 · high) after the current turn ends — working.");
+  });
+
+  it("opens on the model that waits, and sends it again with other arguments: the old one would take the Switch back", async () => {
+    const waiting: MemberView = { ...chief, ...toTwo };
+    const { at, calls, answer } = await edit(waiting, { held: true, changed: { ...waiting, args: [] } });
+    // As it is on the board, it waits on no read of the list.
+    expect(value(at, "Model for chief")).toBe("m-2");
+    expect((field(at, "Effort for chief") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("high");
+    expect(button(at, "Save").disabled).toBe(false);
+    await answer();
+    await act(async () => button(at, "Clear the arguments of chief").click());
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: "chief", harness: "grok", model: "m-2", effort: "high", args: [] }]);
+    expect(banner(at)?.textContent).toBe("Switching @chief to grok (m-2 · high) after the current turn ends — working.");
+  });
+
+  it("does so too where the harness's own model waits", async () => {
+    const waiting: MemberView = { ...chief, switchingTo: "grok", pendingSwitch: { to: "grok", harness: "grok", skipHistory: false } };
+    const { at, calls } = await edit(waiting);
+    expect((field(at, "Model for chief") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("the harness's own (none named)");
+    await act(async () => button(at, "Clear the arguments of chief").click());
+    expect(button(at, "Save").disabled).toBe(false);
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: "chief", model: null, effort: null, args: [] }]);
+  });
+
+  it("sends the model it runs on now when that is picked again, which takes the Switch back", async () => {
+    const { at, calls } = await edit({ ...chief, ...toTwo }, { changed: chief });
+    set(field(at, "Model for chief"), "m-1");
+    expect(value(at, "Effort for chief")).toBe("low");
+    await send(at);
+    expect(sent(calls, "memberChange")).toMatchObject([{ name: "chief", model: "m-1", effort: "low" }]);
+    expect(at.querySelector(".leadership-grid ~ .dialog-note[role=status]")?.textContent).toBe("Updated @chief to Grok Build · m-1 · low · args: --verbose from its next start.");
   });
 });

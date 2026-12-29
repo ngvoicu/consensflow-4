@@ -128,7 +128,7 @@ read -r line
             Some(&project.slug),
             None,
             None,
-            BoardCall::TeamNews { told: None, compacted: false, starts: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
         )
         .unwrap();
     assert!(matches!(reply,BoardReply::TeamNews{news:Some(ref text),..} if text.contains("@helper")));
@@ -353,7 +353,7 @@ async fn a_devin_chief_runs_on_a_private_copy_of_the_config_deleted_with_its_ter
             Some("demo"),
             Some(hooked),
             None,
-            BoardCall::TeamNews { told: None, compacted: false, starts: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
         )
         .unwrap();
         assert_eq!(selection(), before);
@@ -514,7 +514,7 @@ async fn new_sessions_in_devin(late: bool) {
     let hook = |session: &str, call| rt.handle(Some(&grant), Some("demo"), Some(session), None, call).unwrap();
     let asked = |session: &str, starts| {
         let BoardReply::TeamNews { news, revision } =
-            hook(session, BoardCall::TeamNews { told: None, compacted: false, starts })
+            hook(session, BoardCall::TeamNews { told: None, compacted: false, starts, ends: false })
         else {
             panic!("no team news");
         };
@@ -522,7 +522,7 @@ async fn new_sessions_in_devin(late: bool) {
     };
     let turn = |session: &str| asked(session, false);
     let handed_on = |session: &str, revision| {
-        drop(hook(session, BoardCall::TeamNews { told: revision, compacted: false, starts: false }))
+        drop(hook(session, BoardCall::TeamNews { told: revision, compacted: false, starts: false, ends: false }))
     };
     let begins = |session: &str| {
         let (brief, revision) = asked(session, true);

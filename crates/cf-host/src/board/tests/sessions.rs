@@ -299,8 +299,10 @@ async fn member_switch_now_and_switch_start_outcomes() {
         member.pending_switch,
         Some(cf_proto::PendingSwitchView {
             to: "good (next-model)".to_owned(),
+            harness: Some("good".to_owned()),
+            model: Some("next-model".to_owned()),
+            effort: None,
             skip_history: false,
-
             waiting_on: Some(Hold::Working.reason().to_owned()),
         })
     );

@@ -8,7 +8,7 @@ use cf_ledger::Party;
 use cf_proto::{Availability, MessageKind, TaskState};
 
 /// [`Ends`] for a worker on `stand`, its model and effort said, with `plain` to change it to.
-fn worker() -> (Ends, Arc<super::teardown::Stand>) {
+pub(super) fn worker() -> (Ends, Arc<super::teardown::Stand>) {
     let mut e = Ends::new(MemberRole::Worker);
     let plain = e.add_plain();
     e.rt.board.ledger().member_change(e.seat, "stand", Some("m-1"), Some("high"), None, &["--own".to_owned()]).unwrap();
@@ -67,14 +67,14 @@ fn made(e: &Ends, call: BoardCall) {
 }
 
 /// What `key`'s live terminal was started on: its harness, model, effort and own arguments.
-fn started_on(e: &Ends, key: PaneKey) -> (String, Option<String>, Option<String>, Vec<String>) {
+pub(super) fn started_on(e: &Ends, key: PaneKey) -> (String, Option<String>, Option<String>, Vec<String>) {
     e.live(key, |live| {
         let (harness, runs) = live.started_on.clone();
         (harness, runs.model, runs.effort, runs.args)
     })
 }
 
-fn on(
+pub(super) fn on(
     harness: &str,
     model: &str,
     effort: Option<&str>,
@@ -84,12 +84,12 @@ fn on(
     (harness.to_owned(), Some(model.to_owned()), effort.map(str::to_owned), args)
 }
 
-fn conversation(e: &Ends, key: PaneKey) -> Option<(String, String)> {
+pub(super) fn conversation(e: &Ends, key: PaneKey) -> Option<(String, String)> {
     e.rt.board.ledger().conversation_of(key.member, key.task).unwrap()
 }
 
 /// The harness, name and task of each conversation the seat was in before.
-fn earlier(e: &Ends) -> Vec<(String, Option<String>, Option<i64>)> {
+pub(super) fn earlier(e: &Ends) -> Vec<(String, Option<String>, Option<i64>)> {
     let all = e.rt.board.ledger().earlier_conversations(e.seat).unwrap();
     all.into_iter().map(|one| (one.harness, one.name, one.task_id)).collect()
 }

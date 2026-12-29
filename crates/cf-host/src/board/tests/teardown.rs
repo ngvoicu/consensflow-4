@@ -79,6 +79,11 @@ pub(super) struct Stand {
     on_launch: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// When set, `record_entries` parses `person|agent|tool\t<ms>\t<text>` TSV lines from records.
     parse_tsv_entries: std::sync::atomic::AtomicBool,
+    /// Its conversations go on with the model and effort they began with, as Grok Build's do.
+    keeps_first_model: std::sync::atomic::AtomicBool,
+    /// How many times its list of models was asked for, none of which can be read. None where it has
+    /// no list, and every model is taken as it is given.
+    unread_lists: Mutex<Option<usize>>,
 }
 
 impl Stand {
@@ -109,6 +114,23 @@ impl Stand {
         self.parse_tsv_entries.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    pub fn keeps_first_model(&self) {
+        self.keeps_first_model.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// It lists its models from now on, but the list cannot be read.
+    pub fn lists_unreadably(&self) {
+        *self.unread_lists.lock().unwrap() = Some(0);
+    }
+
+    pub fn unread_lists(&self) -> Option<usize> {
+        *self.unread_lists.lock().unwrap()
+    }
+
+    pub fn takes_up_on_any_model(&self) {
+        self.keeps_first_model.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn on_launch(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.on_launch.lock().unwrap() = Some(Box::new(hook));
     }
@@ -136,6 +158,29 @@ impl Harness for Stand {
 
     fn board_link(&self) -> bool {
         !self.plain
+    }
+
+    fn keeps_first_model_when_taken_up(&self) -> bool {
+        self.keeps_first_model.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn model_read(&self, place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+        let mut unread_lists = self.unread_lists.lock().unwrap();
+        let asked = unread_lists.as_mut()?;
+        // Asked without an environment, it only says whether it has a list.
+        *asked += usize::from(place.env.is_some());
+        Some(cf_harness::models::ModelRead {
+            program: "cf4-test-not-installed".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
+            bound_ms: 1_000,
+            how: "stand",
+            exchange: Box::new(cf_harness::models::Whole::new(1, "stand", |_, _| Err("never run".to_owned()))),
+        })
     }
 
     // Stand's own equivalents of resume and fork.
@@ -478,6 +523,7 @@ impl Ends {
         live.supports_mcp = true;
         live.telling.status(0, Some(ProgramState::Idle));
         live.link = Some(MemberLink::pending(run_gen, role, rt.wall_now()));
+        live.seat = cf_engine::text::BriefRole::of(&member, role);
         live.started_on = (member.harness, runs);
         rt.slots().entry(key).or_default().live = Some(live);
         ControlledPane::new(key, run_gen, pass, role, handle)

@@ -133,7 +133,7 @@ describe("the preview's usage", () => {
     };
     const before = await read({ op: "quotaStatusGet" });
     expect(before.sources.map(({ harness, atThreshold }) => [harness, atThreshold])).toEqual([["claude", false], ["codex", false]]);
-    expect(before.capabilities).toHaveLength(6);
+    expect(before.capabilities).toHaveLength(7);
 
     const scope_key = before.sources[0]!.scopeKey;
     const set = await read({ op: "quotaThresholdSet", scope_key, enabled: true, threshold_pct: 80 });

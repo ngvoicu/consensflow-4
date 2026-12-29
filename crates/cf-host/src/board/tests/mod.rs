@@ -44,6 +44,8 @@ mod held_assignment;
 mod history;
 mod image_designer;
 mod inspection;
+#[cfg(unix)]
+mod kept_models;
 mod member_retries;
 mod memory_checks_blind;
 mod mid_turn;
@@ -85,7 +87,7 @@ fn noop_args() -> Vec<String> {
     }
 }
 
-struct MockHarness(&'static str);
+pub(super) struct MockHarness(pub(super) &'static str);
 
 impl Harness for MockHarness {
     fn id(&self) -> &'static str {

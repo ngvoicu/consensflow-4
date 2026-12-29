@@ -425,6 +425,7 @@ const NATIVE_CONFIG_NAMES: Record<NativeConfigSource, string | null> = {
   museSettingsJson: "settings.json",
   museEnv: "MUSE_EXPERIMENTAL_CUA",
   devinConfigJson: "config.json",
+  grokConfigToml: "config.toml",
 };
 
 const configNameOf = (source: NativeConfigSource): string | null =>
@@ -1080,8 +1081,8 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
 
 /**
  * Settings → Capabilities: how the agents of one host get Browser Use and Computer Use. Two
- * choices and no more, each Native or ConsensFlow, kept on the host for every project and all
- * six harnesses. Picking one saves it: the save carries that one choice, and the host answers
+ * choices and no more, each Native or ConsensFlow, kept on the host for every project and every
+ * harness. Picking one saves it: the save carries that one choice, and the host answers
  * with what each harness now gets, so the choice shown and the table under it never disagree.
  *
  * Under a choice set to ConsensFlow, what that needs on this host, and only that. For Browser

@@ -6,6 +6,7 @@ import type { Bridge } from "../../host/bridge";
 import { useReadOnReconnect } from "../hooks";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, readWords, revalidated, useModels } from "../models";
 import {
+  continuesOutsideSessions,
   type MemberDraft,
   SESSION_ID_HINT,
   sessionIdPlaceholder,
@@ -388,7 +389,7 @@ export function MemberFields({
         </select>
       </label>
       {argsLine}
-      {allowSessionId ? (() => {
+      {allowSessionId && continuesOutsideSessions(draft.harness) ? (() => {
         const sessionInputId = `${idPrefix}-session-id`;
         const sessionHintId = `${idPrefix}-session-hint`;
         const sessionErrorId = `${idPrefix}-session-error`;

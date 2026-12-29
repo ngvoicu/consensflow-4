@@ -38,7 +38,13 @@ fn standing_seat(
 /// it was handed on by.
 fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>) {
     match rt
-        .handle(Some(grant), Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, starts: false })
+        .handle(
+            Some(grant),
+            Some("p"),
+            None,
+            None,
+            BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
+        )
         .unwrap()
     {
         BoardReply::TeamNews { news, revision } => (news, revision),
@@ -48,7 +54,7 @@ fn asked(rt: &Arc<BoardRuntime>, grant: &str) -> (Option<String>, Option<String>
 
 /// The turn's hook saying it handed on the news of `revision`: nothing is answered.
 fn handed_on(rt: &Arc<BoardRuntime>, grant: &str, revision: &str) {
-    let told = BoardCall::TeamNews { told: Some(revision.to_owned()), compacted: false, starts: false };
+    let told = BoardCall::TeamNews { told: Some(revision.to_owned()), compacted: false, starts: false, ends: false };
     let reply = rt.handle(Some(grant), Some("p"), None, None, told).unwrap();
     assert_eq!(reply, BoardReply::TeamNews { news: None, revision: None });
 }
@@ -447,7 +453,7 @@ async fn the_turns_hook_names_its_session_and_one_begun_anew_is_told_the_team_wh
             Some("p"),
             Some(session),
             None,
-            BoardCall::TeamNews { told, compacted: false, starts: false },
+            BoardCall::TeamNews { told, compacted: false, starts: false, ends: false },
         )
         .unwrap()
     {
@@ -574,8 +580,13 @@ async fn a_counsels_turn_is_handed_nothing_of_a_sibling_counsel() {
     assert!(told.contains("+ @w2: worker (standard)") && !told.contains("counsel"), "{told}");
 
     // The person: not for it. A worker, and a seat with no terminal: no news.
-    let person =
-        rt.handle(None, Some("p"), None, None, BoardCall::TeamNews { told: None, compacted: false, starts: false });
+    let person = rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
+    );
     assert!(matches!(person, Err(BoardError::NotAllowed(_))), "{person:?}");
     let w1 = rt.board.ledger().member_by_name(p.id, "w1").unwrap().unwrap();
     standing_seat(&rt, &p, &w1, "rg-w1", false);
@@ -595,7 +606,7 @@ async fn the_turns_news_is_of_the_members_own_project_wherever_its_hook_runs() {
     let (_p, _chief, _) = told_chief(&rt, tmp.path());
     rt.handle(None, Some("p"), None, None, add("w2", MemberRole::Worker)).unwrap();
     let launch_folder = tmp.path().join("launches/chief/role");
-    let call = BoardCall::TeamNews { told: None, compacted: false, starts: false };
+    let call = BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false };
     let reply = rt.handle(Some("rg-chief"), Some(&launch_folder.to_string_lossy()), Some("c-1"), None, call).unwrap();
     let BoardReply::TeamNews { news: Some(news), revision: Some(_) } = reply else {
         panic!("expected news, got {reply:?}");
@@ -777,7 +788,7 @@ async fn a_session_begun_anew_before_the_first_idle_is_told_the_team_whole() {
             Some("p"),
             Some(session),
             None,
-            BoardCall::TeamNews { told, compacted: false, starts: false },
+            BoardCall::TeamNews { told, compacted: false, starts: false, ends: false },
         )
         .unwrap()
     {
@@ -867,7 +878,7 @@ async fn a_compacted_session_is_told_the_team_whole_again_though_nothing_changed
     rt.board.ledger().conversation_set(chief.id, None, "mock", "c-1", 1_000).unwrap();
     rt.told_kept(key);
     let compacted = |grant: &str| {
-        let call = BoardCall::TeamNews { told: None, compacted: true, starts: false };
+        let call = BoardCall::TeamNews { told: None, compacted: true, starts: false, ends: false };
         match rt.handle(Some(grant), Some("p"), None, None, call).unwrap() {
             BoardReply::TeamNews { news, revision } => (news, revision),
             other => panic!("expected TeamNews, got {other:?}"),
@@ -924,7 +935,7 @@ async fn a_compacted_devin_session_is_told_to_read_its_role_with_the_team_whole(
     assert_eq!(asked(&rt, "rg-chief"), (None, None));
 
     // Its hook prints nothing of the answer, and so says nothing was handed on.
-    let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false };
+    let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false, ends: false };
     rt.handle(Some("rg-chief"), Some("p"), None, None, compacted).unwrap();
     let read_first = text::read_role_brief_first(text::Channel::Cli);
     let team = "Your team as it stands:\n@chief: chief\n\

@@ -1891,6 +1891,10 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
         BoardReply::MemberRemoved { name } => format!("{name} is taken off the team.\n"),
         BoardReply::History { text, .. } => text.clone(),
         BoardReply::MemberSwitched { member, start } => switch_reply(member, start.as_ref(), None, reader),
+        // A change that needs a new conversation (another model on Grok Build) waits as a Switch.
+        BoardReply::MemberChanged { member } if member.switching_to.is_some() => {
+            switch_reply(member, None, None, reader)
+        }
         BoardReply::MemberChanged { member } => {
             let on = runs_on(member);
             if member.restarts_at_rest {

@@ -1461,7 +1461,7 @@ async fn a_blind_tasks_hooks_are_given_its_own_brief_and_nothing_of_the_team() {
     let live = LivePane { pane_id: "p-stands-for-it".to_owned(), ..live };
     rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
     let hook = |told: Option<String>, compacted: bool, starts: bool| {
-        let call = BoardCall::TeamNews { told, compacted, starts };
+        let call = BoardCall::TeamNews { told, compacted, starts, ends: false };
         match rt.handle(Some(&grant), None, Some("s-1"), None, call).unwrap() {
             BoardReply::TeamNews { news, revision } => (news, revision),
             other => panic!("expected TeamNews, got {other:?}"),

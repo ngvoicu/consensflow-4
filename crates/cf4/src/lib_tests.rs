@@ -983,6 +983,7 @@ async fn a_call_that_changes_the_board_with_no_op_id_or_is_refused_is_never_sent
 }
 
 const TEAM_NEWS: &str = "The team changed since you last saw it:\n+ @w2: worker";
+const IN_A_TURN: Moment = Moment { compacted: false, starts: false, ends: false };
 
 /// `BCC-05`: a turn's hook asks for its team news with its session, prints it as its harness
 /// reads it, and only then says it was handed on, by the revision it was given.
@@ -1000,7 +1001,7 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
     let mut out = Vec::new();
     let answer = |news: &str| cf_harness::session_role::turn_answer(event, news);
     let handed =
-        async { hand_on(&line, news_for(&line, false, false).await.unwrap().unwrap(), false, answer, &mut out).await };
+        async { hand_on(&line, news_for(&line, IN_A_TURN).await.unwrap().unwrap(), IN_A_TURN, answer, &mut out).await };
     let handed = tokio::time::timeout(std::time::Duration::from_secs(5), handed);
     assert_eq!(handed.await.unwrap(), Some(()));
     assert_eq!(String::from_utf8(out).unwrap(), cf_harness::session_role::turn_answer(event, TEAM_NEWS).unwrap());
@@ -1015,8 +1016,11 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
     assert_eq!(
         asked,
         [
-            (BoardCall::TeamNews { told: None, compacted: false, starts: false }, session.clone()),
-            (BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false }, session)
+            (BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false }, session.clone()),
+            (
+                BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false, ends: false },
+                session
+            )
         ]
     );
     // What could not be printed, or not written out whole, is not said to have been handed on.
@@ -1030,9 +1034,65 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
         }
     }
     let news = || News { text: TEAM_NEWS.to_owned(), revision: "r-1".to_owned() };
-    assert!(hand_on(&line, news(), false, answer, &mut Full).await.is_none());
-    assert!(hand_on(&line, news(), true, |_| None, &mut Vec::new()).await.is_none());
+    assert!(hand_on(&line, news(), IN_A_TURN, answer, &mut Full).await.is_none());
+    assert!(hand_on(&line, news(), Moment { starts: true, ..IN_A_TURN }, |_| None, &mut Vec::new()).await.is_none());
     assert!(all(&mut heard).is_empty());
+}
+
+/// `cf4 session-role --turn` given `event`: how it ended, and what it called of the host.
+#[cfg(unix)]
+fn turn_hook(does: Does, event: &str) -> ((u8, String, String), Vec<BoardCall>) {
+    let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let host = socket_host_telling(does, 1, tell);
+    let ran = cf4_on(&host, Some("rg-chief"), &["session-role", "--turn"], event);
+    let calls = all(&mut heard)
+        .into_iter()
+        .map(|request| match request {
+            HostRequest::Board { call, .. } => call,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (ran, calls)
+}
+
+/// Grok Build runs the same after a tool call and as a turn ends: the host is told which, and the
+/// agent that goes on at its end is told whose words these are. The host is not called at all as a
+/// session ends, in the turn that went on with an answer, nor for a sub-agent.
+#[cfg(unix)]
+#[test]
+fn session_role_turn_answers_grok_after_a_tool_call_and_once_as_its_turn_ends() {
+    let grok = |event: &str, more: &str| {
+        format!(r#"{{"hook_event_name":"{event}","sessionId":"s-1","session_id":"s-1"{more}}}"#)
+    };
+    let tool = grok("PostToolUse", r#","tool_name":"run_terminal_command""#);
+    let stop = |reason: &str, active: bool| {
+        grok("Stop", &format!(r#","reason":"{reason}","stopHookActive":{active},"stop_hook_active":{active}"#))
+    };
+    let news = Does::News { news: TEAM_NEWS };
+    for (event, name, ends) in [(tool.clone(), "PostToolUse", false), (stop("end_turn", false), "Stop", true)] {
+        let ((code, out, err), calls) = turn_hook(news, &event);
+        assert_eq!((code, err.as_str()), (0, ""), "{event}");
+        let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(said["hookSpecificOutput"]["hookEventName"], name);
+        let text = said["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(
+            text.contains(TEAM_NEWS) && text.starts_with("<cf4-board>\nFrom the ConsensFlow board") == ends,
+            "{text}"
+        );
+        let asked = BoardCall::TeamNews { told: None, compacted: false, starts: false, ends };
+        let told = BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false, ends };
+        assert_eq!(calls, [asked, told], "{event}");
+    }
+    let helper = |event: &str| event.replace('}', r#","subagentType":"explore","agent_type":"explore"}"#);
+    for event in [
+        stop("shutdown", false),
+        stop("end_turn", true),
+        grok("Stop", ""),
+        helper(&stop("end_turn", false)),
+        helper(&tool),
+    ] {
+        assert_eq!(turn_hook(news, &event), ((0, String::new(), String::new()), Vec::new()), "{event}");
+    }
 }
 
 /// `BCC-05`, as each harness runs it: `cf4 session-role --turn` prints Claude Code's (and
@@ -1043,26 +1103,13 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
 #[cfg(unix)]
 #[test]
 fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_none() {
-    let turn = |does: Does, event: &str| {
-        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let host = socket_host_telling(does, 1, tell);
-        let ran = cf4_on(&host, Some("rg-chief"), &["session-role", "--turn"], event);
-        let calls: Vec<BoardCall> = all(&mut heard)
-            .into_iter()
-            .map(|request| match request {
-                HostRequest::Board { call, .. } => call,
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        (ran, calls)
-    };
     let news = Does::News { news: TEAM_NEWS };
     let asked_and_told = [
-        BoardCall::TeamNews { told: None, compacted: false, starts: false },
-        BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false },
+        BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
+        BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts: false, ends: false },
     ];
     let claude = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"hi"}"#;
-    let ((code, out, err), calls) = turn(news, claude);
+    let ((code, out, err), calls) = turn_hook(news, claude);
     assert_eq!((code, err.as_str()), (0, ""));
     let said: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(said["hookSpecificOutput"]["additionalContext"], TEAM_NEWS);
@@ -1070,7 +1117,7 @@ fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_non
     assert_eq!(calls, asked_and_told);
     let agy =
         |number: u32| format!(r#"{{"hookEventName":"PreInvocation","conversationId":"c-1","invocationNum":{number}}}"#);
-    let ((code, out, err), calls) = turn(news, &agy(0));
+    let ((code, out, err), calls) = turn_hook(news, &agy(0));
     assert_eq!((code, err.as_str()), (0, ""));
     let said: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(said, serde_json::json!({ "injectSteps": [{ "systemMessage": { "systemMessage": TEAM_NEWS } }] }));
@@ -1078,12 +1125,15 @@ fn session_role_turn_prints_each_harnesses_answer_and_nothing_where_there_is_non
     // Asked nothing at all.
     let helper = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-2","agent_id":"a-1"}"#;
     for event in [agy(2).as_str(), helper] {
-        assert_eq!(turn(news, event), ((0, String::new(), String::new()), Vec::new()), "{event}");
+        assert_eq!(turn_hook(news, event), ((0, String::new(), String::new()), Vec::new()), "{event}");
     }
     // No news: asked, nothing printed, nothing said back.
     assert_eq!(
-        turn(Does::Answers, claude),
-        ((0, String::new(), String::new()), vec![BoardCall::TeamNews { told: None, compacted: false, starts: false }])
+        turn_hook(Does::Answers, claude),
+        (
+            (0, String::new(), String::new()),
+            vec![BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false }]
+        )
     );
     // No host there: nothing, at once.
     let home = tempfile::tempdir().unwrap();
@@ -1139,8 +1189,9 @@ fn a_start_hook_prints_what_the_host_says_its_session_lacks_and_then_says_so() {
         assert_eq!(said["hookSpecificOutput"]["hookEventName"], "SessionStart");
         said["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_owned()
     };
-    let asks = |compacted: bool, starts: bool| BoardCall::TeamNews { told: None, compacted, starts };
-    let handed_on = |starts: bool| BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts };
+    let asks = |compacted: bool, starts: bool| BoardCall::TeamNews { told: None, compacted, starts, ends: false };
+    let handed_on =
+        |starts: bool| BoardCall::TeamNews { told: Some("r-1".to_owned()), compacted: false, starts, ends: false };
     let host = Does::News { news: TEAM_NEWS };
     let helper = |event: &str| event.replace('}', r#","agent_id":"a-1"}"#);
     let unnamed = |event: &str| event.replace(r#","session_id":"s-1""#, "");
@@ -1170,10 +1221,11 @@ fn a_start_hook_prints_what_the_host_says_its_session_lacks_and_then_says_so() {
     let (out, calls) = ran(host, "--quiet", &unnamed(&start("compact")));
     assert_eq!((added(&out).as_str(), calls), (TEAM_NEWS, vec![asks(true, false), handed_on(false)]));
     assert_eq!(ran(host, "--quiet", &unnamed(&start("startup"))), nothing());
-    // Devin gives its model nothing this hook prints: the board is told, and nothing is said to have
-    // been handed on, for the next turn to give.
+    // Devin and Grok Build give their models nothing this hook prints: the board is told, and nothing
+    // is said to have been handed on, for the next turn to give.
     let devin = r#"{"hook_event_name":"PostCompaction","summary":"So far.","session_id":"s-1"}"#;
-    for event in [devin.to_owned(), unnamed(devin)] {
+    let grok = r#"{"hookEventName":"post_compact","hook_event_name":"PostCompact","source":"auto","session_id":"s-1"}"#;
+    for event in [devin.to_owned(), unnamed(devin), grok.to_owned()] {
         assert_eq!(ran(host, "--quiet", &event), (String::new(), vec![asks(true, false)]), "{event}");
     }
 

@@ -1,4 +1,4 @@
-//! Per-host capability settings (`Browser Use` / `Computer Use`), 6-harness verification view,
+//! Per-host capability settings (`Browser Use` / `Computer Use`), 7-harness verification view,
 //! authenticated CF4 browser handover/viewer contracts, and single vendor-neutral browser control
 //! wire types (`BCU-07`, `BCU-08`).
 
@@ -129,6 +129,7 @@ pub enum NativeConfigSource {
     MuseSettingsJson,
     MuseEnv,
     DevinConfigJson,
+    GrokConfigToml,
 }
 
 /// What happens to this source when the owner selects ConsensFlow.
@@ -157,7 +158,7 @@ pub struct HarnessNativeSource {
     pub on_switch_to_consensflow: NativeSwitchBehavior,
 }
 
-/// One row in the host's 6-harness × 2-capability (12-row) status table.
+/// One row in the host's 7-harness × 2-capability (14-row) status table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -243,7 +244,7 @@ pub struct BrowserRuntimeStatusView {
     pub detail: Option<String>,
 }
 
-/// Complete per-host capability settings & 12-row verification snapshot returned by
+/// Complete per-host capability settings & 14-row verification snapshot returned by
 /// `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, `HostCapabilitiesVerify`, and
 /// `HostBrowserProvision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -820,6 +821,14 @@ mod tests {
         }]);
         assert_eq!(serde_json::to_value(&row).unwrap(), wire);
         assert_eq!(serde_json::from_value::<HarnessCapabilityRow>(wire).unwrap(), row);
+    }
+
+    #[test]
+    fn grok_config_source_round_trips() {
+        let source = NativeConfigSource::GrokConfigToml;
+        let wire = serde_json::json!("grokConfigToml");
+        assert_eq!(serde_json::to_value(source).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<NativeConfigSource>(wire).unwrap(), source);
     }
 
     #[test]

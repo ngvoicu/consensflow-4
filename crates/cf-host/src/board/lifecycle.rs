@@ -1690,12 +1690,7 @@ impl BoardRuntime {
         if live_still_attached && !prep.already_ended && !self.end_pane(key) {
             return Err(refused(STOP_NOT_CONFIRMED));
         }
-        let next = RunsOn {
-            model: switch.model.clone(),
-            model_name: switch.model_name.clone(),
-            effort: switch.effort.clone(),
-            args: Vec::new(),
-        };
+        let next = RunsOn::after(&switch);
         // The conversation the Switch ends: what was said in it to the last is copied after.
         let mut ended = ledger.conversation_of(member_id, None)?;
         let began = ledger.conversation_began(member_id, None)?;
@@ -2699,7 +2694,8 @@ impl BoardRuntime {
     ///
     /// Uses `pre_checked` when it matches the candidate name (so production callers run zero disk
     /// lookups under `self.turn`). A missing record starts fresh with zero note, keeping any
-    /// copied conversation of a standing seat in History.
+    /// copied conversation of a standing seat in History. So does one that ran on another model or
+    /// effort than the member does now, where its harness goes on with those it began with.
     pub(super) fn conversation_to_take_up(
         &self,
         project: &Project,
@@ -2762,7 +2758,9 @@ impl BoardRuntime {
                     crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
                 }),
             };
-        if prev_task.is_some() {
+        let runs = self.runs_on(member);
+        let keeps_its_model = harness.keeps_first_model_when_taken_up();
+        if let Some(prev_id) = prev_task {
             // Defense-in-depth (`B2`): a blind task never adopts an earlier task's archived conversation.
             if let Some(tid) = of_task {
                 if ledger.task(tid).map_err(|e| e.to_string())?.is_some_and(|t| t.blind == Some(true)) {
@@ -2772,15 +2770,24 @@ impl BoardRuntime {
             if !exists {
                 return Ok(None);
             }
+            let ran_on =
+                ledger.earlier_conversation_ran_on(member.id, prev_id, &member.harness).map_err(|e| e.to_string())?;
+            if keeps_its_model && ran_on.is_some_and(|(model, effort)| !runs.is_on(model.as_deref(), effort.as_deref()))
+            {
+                return Ok(None);
+            }
             ledger
                 .conversation_set(member.id, of_task, &member.harness, &name, self.board.now())
                 .map_err(|e| e.to_string())?;
         }
         let began_at_ms = ledger.conversation_began(member.id, of_task).map_err(|e| e.to_string())?;
         let mut take_up = TakeUp { name, began_at_ms, model: None, effort: None };
+        // A task begun is on what it began on ([`Self::member_at`]).
+        let mut on_another_model = false;
         if of_task.is_none() {
-            let runs = self.runs_on(member);
             let launched = ledger.conversation_launched_on(member.id, None).map_err(|e| e.to_string())?;
+            on_another_model = keeps_its_model
+                && launched.as_ref().is_some_and(|last| !runs.is_on(last.model.as_deref(), last.effort.as_deref()));
             let (model, effort) = match launched {
                 Some(last) => (last.model, last.effort),
                 None => (runs.model.clone(), runs.effort),
@@ -2788,7 +2795,7 @@ impl BoardRuntime {
             take_up.model = if model == runs.model { runs.model_name.or(model) } else { model };
             take_up.effort = effort;
         }
-        if !exists {
+        if !exists || on_another_model {
             let key = PaneKey { member: member.id, task: of_task };
             take_up.retire(self, key, &member.harness, None).map_err(|e| e.to_string())?;
             return Ok(None);
@@ -3114,6 +3121,10 @@ impl BoardRuntime {
         self.programs().settings_copies.retain(|_, copy| !copy.is_in(&launch_dir));
         let settings_copy = crate::launch_files::SettingsCopy::among(&spec.files, &**harness, &launch_dir);
         for file in &spec.files {
+            // One outside the launch folder (Grok Build's hooks) may be being read by another terminal.
+            if std::fs::read(&file.path).is_ok_and(|there| there == file.contents.as_bytes()) {
+                continue;
+            }
             if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
                 warn_err("revoke_grant_write_file", ledger.run_grant_revoke_token(&grant, self.board.now()));
                 return Err(format!("{} could not be written: {e}", file.path.display()));
@@ -3546,6 +3557,7 @@ fn pane_config_for_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::tests::{make_runtime_with, member_on, project_of, MockHarness};
     use cf_base::env::Env;
 
     #[test]
@@ -3630,6 +3642,53 @@ mod tests {
             "CF4_MACHINE is always stripped on member launch: {:?}",
             enabled.env
         );
+    }
+
+    /// Its launches share a file outside their own folders, as Grok Build's share their hooks. What it
+    /// says is the member's model.
+    struct SharesAFile;
+
+    impl cf_harness::Harness for SharesAFile {
+        fn id(&self) -> &'static str {
+            "shares"
+        }
+        fn flags(&self) -> &'static [cf_harness::Flag] {
+            &[]
+        }
+        fn launch(&self, member: &cf_harness::MemberLaunch<'_>) -> cf_harness::LaunchSpec {
+            let path = member.launch_dir.with_file_name(".shared").join("hooks.json");
+            cf_harness::LaunchSpec {
+                files: vec![cf_harness::LaunchFile { path, contents: member.model.unwrap_or_default().to_owned() }],
+                ..MockHarness("shares").launch(member)
+            }
+        }
+    }
+
+    /// A launch leaves a file that says what it would write as it is: another member's harness may be
+    /// reading it as it starts.
+    #[tokio::test]
+    async fn a_launch_does_not_write_a_file_that_is_unchanged() {
+        use cf_proto::MemberRole::{Chief, Counsel};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(cf_base::time::ManualClock::at(10_000));
+        let rt = make_runtime_with(tmp.path(), clock, vec![Arc::new(SharesAFile)]);
+        let project = project_of(&rt, tmp.path(), "p");
+        let shared = rt.cfg.launches_root.join("p").join(".shared").join("hooks.json");
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for (name, role, model, written) in [
+            ("chief", Chief, "m-1", true),
+            ("counsel1", Counsel, "m-1", false),
+            ("counsel2", Counsel, "m-2", true),
+            ("counsel3", Counsel, "m-2", false),
+        ] {
+            let member = member_on(&rt, &project, name, role, "shares", Some(model));
+            rt.try_start(&member, PaneKey::own(member.id), None, &ConvCheck::Unchecked).unwrap();
+            assert_eq!(std::fs::read_to_string(&shared).unwrap(), model, "{name}");
+            let modified = std::fs::metadata(&shared).unwrap().modified().unwrap();
+            assert_eq!(modified != long_ago, written, "{name}");
+            std::fs::File::options().write(true).open(&shared).unwrap().set_modified(long_ago).unwrap();
+        }
     }
 
     #[cfg(unix)]

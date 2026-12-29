@@ -945,15 +945,21 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
     let session = cf_harness::session_role::session_id_of(&event).or_else(|| session_from_env(env));
     let compacted = cf_harness::session_role::is_compaction(&event);
     match mode {
-        // What a turn of a Chief's or a Counsel's terminal is handed as it starts
-        // (`BCC-05`). Nothing is printed where there is no news, no host is reached, or the news
-        // would not fit a hook's answer; news printed and not said to have been handed on is
-        // given again, by the next turn's hook or with the next read.
+        // What a turn of a Chief's or a Counsel's terminal is handed as it starts, or, on Grok
+        // Build, after a tool call and as it ends (`BCC-05`). Nothing is printed where there is no
+        // news, no host is reached, or the news would not fit a hook's answer; news printed and not
+        // said to have been handed on is given again, by the next turn's hook or with the next read.
+        // The host is not even told the session of a `Stop` that takes no answer: it may be one left.
         SessionRoleMode::Turn => {
+            let ends = cf_harness::session_role::is_stop(&event);
+            if ends && !cf_harness::session_role::stop_takes_an_answer(&event) {
+                return;
+            }
             on_the_hooks_line(env, invocation, cwd, session, async |line| {
-                let news = news_for(line, compacted, false).await??;
+                let moment = Moment { compacted, ends, ..Moment::default() };
+                let news = news_for(line, moment).await??;
                 let answer = |news: &str| cf_harness::session_role::turn_answer(&event, news);
-                hand_on(line, news, false, answer, out).await
+                hand_on(line, news, moment, answer, out).await
             });
             return;
         }
@@ -963,9 +969,10 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         SessionRoleMode::Quiet | SessionRoleMode::Notify => {
             if compacted {
                 on_the_hooks_line(env, invocation, cwd, session, async |line| {
-                    let news = news_for(line, compacted, false).await??;
+                    let moment = Moment { compacted, ..Moment::default() };
+                    let news = news_for(line, moment).await??;
                     let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
-                    hand_on(line, news, false, answer, out).await
+                    hand_on(line, news, moment, answer, out).await
                 });
             } else if session.is_some() {
                 on_the_hooks_line(env, invocation, cwd, session, async |line| line.call(BoardCall::Started).await.ok());
@@ -986,10 +993,11 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
     // rest is, so that the role is never printed twice.
     let mut answered = false;
     on_the_hooks_line(env, invocation, cwd, session, async |line| {
-        let news = news_for(line, compacted, true).await?;
+        let moment = Moment { compacted, starts: true, ends: false };
+        let news = news_for(line, moment).await?;
         answered = true;
         let answer = |news: &str| cf_harness::session_role::start_answer(&event, news);
-        hand_on(line, news?, true, answer, out).await
+        hand_on(line, news?, moment, answer, out).await
     });
     if answered {
         return;
@@ -1058,10 +1066,18 @@ struct News {
     revision: String,
 }
 
+/// When a hook asks, as [`BoardCall::TeamNews`] says it: in a turn, where it is none of these.
+#[derive(Clone, Copy, Default)]
+struct Moment {
+    compacted: bool,
+    starts: bool,
+    ends: bool,
+}
+
 /// Asks `line`'s host what its session is not known to have been told ([`BoardCall::TeamNews`]). None
 /// where the host did not answer; an answer may be that there is nothing.
-async fn news_for(line: &Line, compacted: bool, starts: bool) -> Option<Option<News>> {
-    match line.call(BoardCall::TeamNews { told: None, compacted, starts }).await.ok()? {
+async fn news_for(line: &Line, Moment { compacted, starts, ends }: Moment) -> Option<Option<News>> {
+    match line.call(BoardCall::TeamNews { told: None, compacted, starts, ends }).await.ok()? {
         BoardReply::TeamNews { news, revision } => {
             Some(news.zip(revision).map(|(text, revision)| News { text, revision }))
         }
@@ -1074,14 +1090,14 @@ async fn news_for(line: &Line, compacted: bool, starts: bool) -> Option<Option<N
 async fn hand_on(
     line: &Line,
     news: News,
-    starts: bool,
+    Moment { starts, ends, .. }: Moment,
     answer: impl FnOnce(&str) -> Option<String>,
     out: &mut dyn Write,
 ) -> Option<()> {
     let said = answer(&news.text)?;
     out.write_all(said.as_bytes()).ok()?;
     out.flush().ok()?;
-    let told = BoardCall::TeamNews { told: Some(news.revision), compacted: false, starts };
+    let told = BoardCall::TeamNews { told: Some(news.revision), compacted: false, starts, ends };
     line.call(told).await.ok().map(drop)
 }
 

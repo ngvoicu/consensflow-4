@@ -1636,6 +1636,25 @@ impl RunsOn {
         }
     }
 
+    /// What a member runs on once `switch` is done, its own arguments aside.
+    fn after(switch: &cf_ledger::Switch) -> Self {
+        Self {
+            model: switch.model.clone(),
+            model_name: switch.model_name.clone(),
+            effort: switch.effort.clone(),
+            args: Vec::new(),
+        }
+    }
+
+    /// Whether this is `model`, by its name or as its list names it, at `effort`.
+    fn is_on(&self, model: Option<&str>, effort: Option<&str>) -> bool {
+        let same_model = match model {
+            Some(model) => [&self.model, &self.model_name].into_iter().any(|own| own.as_deref() == Some(model)),
+            None => self.model.is_none(),
+        };
+        same_model && self.effort.as_deref() == effort
+    }
+
     /// "pi (openai/gpt-5.6-luna · low)", as a terminal started on it is said to run.
     fn words(&self, harness: &str) -> String {
         let model = self.model_name.as_deref().or(self.model.as_deref());
@@ -3189,9 +3208,10 @@ impl BoardRuntime {
     /// A member's model and effort, checked as its harness lists them: against the read the
     /// pick was made from while it is kept, else against a new read; what its launch passes,
     /// its effort, and the model's listed name. None of them is the harness's own. A harness
-    /// this host reads no list of keeps what it is given, as it is. `was`: the member's own,
-    /// kept as it is when it is picked again unchanged (its list may not be readable now, or may
-    /// no longer list it), with no read of the list at all.
+    /// this host reads no list of keeps what it is given, as it is. `was`: the member's own, or
+    /// what a Switch of its that waits goes to, kept as it is when it is picked again unchanged
+    /// (its list may not be readable now, or may no longer list it), with no read of the list at
+    /// all.
     fn checked(
         &self,
         harness: &str,
@@ -3228,10 +3248,11 @@ impl BoardRuntime {
         Ok((Some(checked.launch), checked.effort, Some(checked.name)))
     }
 
-    /// What `was` runs on, where `harness`, `model` and `effort` say just that (the model by its
-    /// listed name or by what its launch passes; none where it runs on its harness's own): kept
-    /// as it is, never checked against a read of the list. As it runs: a model or an effort its
-    /// own arguments name is its own too.
+    /// What `was` runs on, or is to once its Switch within `harness` that waits is done, where
+    /// `harness`, `model` and `effort` say just that (the model by its listed name or by what its
+    /// launch passes; none where it runs on its harness's own): kept as it is, never checked
+    /// against a read of the list. As it runs: a model or an effort its own arguments name is its
+    /// own too.
     fn runs_unchanged(
         &self,
         was: &Member,
@@ -3242,13 +3263,13 @@ impl BoardRuntime {
         if was.harness != harness {
             return None;
         }
-        let runs = self.runs_on(was);
-        let named = runs.model_name.as_deref().or(runs.model.as_deref());
-        let same_model = match model {
-            Some(model) => named == Some(model) || runs.model.as_deref() == Some(model),
-            None => runs.model.is_none(),
+        let is_picked = |runs: &RunsOn| runs.is_on(model, effort);
+        let waits_for = || {
+            let switch = self.board.ledger().switch_of(was.id).ok().flatten()?;
+            (switch.harness == harness).then(|| RunsOn::after(&switch))
         };
-        (same_model && runs.effort.as_deref() == effort).then_some((runs.model, runs.effort, runs.model_name))
+        let kept = Some(self.runs_on(was)).filter(is_picked).or_else(|| waits_for().filter(is_picked))?;
+        Some((kept.model, kept.effort, kept.model_name))
     }
 
     /// Runs any required `models_of` subprocess reads BEFORE `self.turn` is acquired (`ARCH-09`)
@@ -3293,7 +3314,8 @@ impl BoardRuntime {
             | BoardCall::MemberSwitch { name, harness, model, effort, read, .. }
                 if needs_read(harness, model.as_deref(), read.as_deref()) =>
             {
-                // Not read onto what it runs on now (a new session): kept as it is ([`Self::checked`]).
+                // Not read onto what it runs on now (a new session), nor onto what its Switch that
+                // waits goes to: kept as it is ([`Self::checked`]).
                 let was = self
                     .project_for(caller, project)
                     .ok()
@@ -3657,13 +3679,14 @@ impl BoardRuntime {
             slot.last_team_told = live.team_told.clone().map(|roster| (session.to_owned(), roster));
         } else {
             live.begin_untold();
-            // One that began before this terminal did was not begun in it (Codex's `/resume`): where
-            // its harness sends a conversation the role text it began with, nothing is known of it.
-            let began_elsewhere = self.harnesses.get(live.started_on.0.as_str()).is_some_and(|harness| {
+            // One that began before this terminal did was not begun in it (`/resume`): where its
+            // harness sends a conversation the role text it began with, nothing is known of it. Nor is
+            // it where the name does not say when it began (Grok Build's; Codex's always does).
+            let may_have_begun_elsewhere = self.harnesses.get(live.started_on.0.as_str()).is_some_and(|harness| {
                 harness.keeps_first_role_when_taken_up()
-                    && harness.session_began_ms(session).is_some_and(|began| began < live.launched_at_ms.as_u64())
+                    && harness.session_began_ms(session).is_none_or(|began| began < live.launched_at_ms.as_u64())
             });
-            if began_elsewhere {
+            if may_have_begun_elsewhere {
                 live.acked = AckedRevisions::default();
             }
             slot.last_team_told = None;

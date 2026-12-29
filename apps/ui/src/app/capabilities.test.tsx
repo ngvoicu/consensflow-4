@@ -80,7 +80,7 @@ async function press(target: HTMLElement | null | undefined): Promise<void> {
   await settle();
 }
 
-const HARNESSES = ["claude", "codex", "pi", "devin", "muse", "agy"] as const;
+const HARNESSES = ["claude", "codex", "pi", "devin", "muse", "agy", "grok"] as const;
 const KINDS: readonly CapabilityKind[] = ["browserUse", "computerUse"];
 const MACHINE = "mac (macos/aarch64)";
 /** What the host notes of every harness left to its own integration: nothing to act on. */
@@ -522,7 +522,7 @@ describe("Settings → Capabilities", () => {
     await press(button(page, "Try again"));
     expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }, { op: "hostCapabilitiesGet" }]);
     expect(alertOf(page)).toBeNull();
-    expect(harnessesOf(page)).toHaveLength(6);
+    expect(harnessesOf(page)).toHaveLength(HARNESSES.length);
   });
 
   it("waits, at Close, for a choice that is sent and not answered, then closes", async () => {
@@ -569,8 +569,8 @@ describe("Settings → Capabilities: what each harness uses", () => {
     const table = page.querySelector(".capability-table");
     expect(table?.getAttribute("role")).toBe("table");
     expect([...(table?.querySelectorAll('[role="columnheader"]') ?? [])].map((one) => one.textContent)).toEqual(["Harness", "Browser", "Computer"]);
-    expect(table?.querySelectorAll('[role="row"]')).toHaveLength(7);
-    expect([...(table?.querySelectorAll('[role="rowheader"]') ?? [])].map((one) => one.textContent)).toEqual(["Claude Code", "Codex", "Pi", "Devin", "Muse Code", "Antigravity"]);
+    expect(table?.querySelectorAll('[role="row"]')).toHaveLength(8);
+    expect([...(table?.querySelectorAll('[role="rowheader"]') ?? [])].map((one) => one.textContent)).toEqual(["Claude Code", "Codex", "Pi", "Devin", "Muse Code", "Antigravity", "Grok Build"]);
     for (const harness of HARNESSES) {
       expect(harnessOf(page, harness)?.querySelectorAll('[role="cell"]')).toHaveLength(2);
       for (const kind of KINDS) {
@@ -595,7 +595,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(table).not.toContain(NATIVE_NOTE);
     expect(panel(page)?.textContent).not.toContain("What to do");
     expect(panel(page)?.textContent).not.toContain("Nothing local and free can prove it works");
-    expect(linesOf(diagnostic(page, "notes"))).toEqual([`Claude Code, Codex, Pi, Devin, Muse Code and Antigravity: ${NATIVE_NOTE}`]);
+    expect(linesOf(diagnostic(page, "notes"))).toEqual([`Claude Code, Codex, Pi, Devin, Muse Code, Antigravity and Grok Build: ${NATIVE_NOTE}`]);
   });
 
   it("names the harnesses that are not installed in one quiet line, with no row of their own", async () => {
@@ -611,7 +611,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
         ),
     });
     const page = await openCapabilities(host);
-    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin"]);
+    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin", "grok"]);
     expect(page.querySelector(".capability-absent")?.textContent).toBe("Not installed: Muse Code, Antigravity");
     // Nothing to do about them is urged, here or under Details.
     expect(panel(page)?.textContent).not.toContain("to enable this harness");
@@ -671,6 +671,14 @@ describe("Settings → Capabilities: what each harness uses", () => {
     row("agy", "browserUse", { chosen: "consensflow", effectiveIntegration: "consensflow", state: "working", reason: "verified" }),
     // A reason this window has no words for is shown as the host wrote it.
     row("agy", "computerUse", { chosen: "consensflow", state: "unavailable", reason: "Its launcher is pinned by policy.", remediation: "Ask whoever manages this machine." }),
+    row("grok", "browserUse", { chosen: "consensflow", effectiveIntegration: "consensflow", state: "working", reason: "verified" }),
+    row("grok", "computerUse", {
+      chosen: "consensflow",
+      state: "unavailable",
+      reason: "personalServerNotDisableable",
+      remediation: "Remove my-cua from Grok Build's own settings, or keep Native.",
+      detectedConflicts: ["mcp:my-cua"],
+    }),
   ];
   const bothChosen = { browserUse: "consensflow", computerUse: "consensflow" } as const;
 
@@ -699,9 +707,9 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(diagnostic(page, "checks")?.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-17T12:53:07.000Z");
     expect(linesOf(diagnostic(page, "checks"))[1]).toMatch(/^Last run .+\.$/);
     expect(diagnostic(page, "checks")?.textContent).not.toContain("Not run since host start");
-    // Codex twice, Pi, Devin and Antigravity; what is not installed is not counted.
-    expect(statusOf(page)).toBe("Checks complete. 5 need attention.");
-    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin", "agy"]);
+    // Codex twice, Pi, Devin, Antigravity and Grok Build; what is not installed is not counted.
+    expect(statusOf(page)).toBe("Checks complete. 6 need attention.");
+    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin", "agy", "grok"]);
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesVerify"]);
     expect(panel(page)?.textContent).not.toMatch(/verif/i);
   });
@@ -744,6 +752,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
       "Pi: Browser not covered (its launch surface was not probed) · Computer not available",
       "Devin: Browser not covered (its launch surface was not probed) · Computer not supported",
       "Antigravity: Browser passed · Computer not available",
+      "Grok Build: Browser passed · Computer not available",
     ]);
     expect(linesOf(diagnostic(page, "checks")).slice(0, 1)).toEqual([PROBES]);
   });
@@ -787,7 +796,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(saidIn(cellOf(page, "agy", "computerUse"))).toEqual({ integration: "Native", problem: "Its launcher is pinned by policy.", fix: "Ask whoever manages this machine." });
 
     const quiet = [...page.querySelectorAll<HTMLElement>(".capability-cell")].filter((one) => one.dataset.attention === undefined);
-    expect(quiet).toHaveLength(5);
+    expect(quiet).toHaveLength(6);
     expect(quiet.every((one) => one.querySelector(".capability-problem, .capability-fix") === null)).toBe(true);
     // No "What to do:" in yellow, anywhere.
     expect(panel(page)?.textContent).not.toContain("What to do");
@@ -802,6 +811,7 @@ describe("Settings → Capabilities: what each harness uses", () => {
       "Pi: Pi's own browser server still starts with it, and is not used.",
       "Pi: Native conflicts: mcp:cua-driver.",
       "Devin: Run the host in a session with a display.",
+      "Grok Build: Native conflicts: mcp:my-cua.",
     ]);
     // What a row says for itself is not said twice.
     expect(diagnostic(page, "notes")?.textContent).not.toContain("cua-driver in Pi's mcp.json");
@@ -1959,7 +1969,7 @@ describe("the preview's made-up host", () => {
     expect(linesOf(diagnostic(page, "desktop"))[2]).toBe("Accessibility granted · Screen Recording not granted (optional) · granted to ConsensFlow.app");
   });
 
-  it("has four of the six harnesses installed, each with what the host would plan for it, and a note of nothing to act on", async () => {
+  it("has five of the seven harnesses installed, each with what the host would plan for it, and a note of nothing to act on", async () => {
     const view = await viewOf(fixtureLink(), { op: "hostCapabilitiesGet" });
     expect(got(view)).toEqual({
       "claude:browserUse": "native nativeNotProbed",
@@ -1974,6 +1984,8 @@ describe("the preview's made-up host", () => {
       "muse:computerUse": "none harnessNotInstalled",
       "agy:browserUse": "none harnessNotInstalled",
       "agy:computerUse": "none harnessNotInstalled",
+      "grok:browserUse": "native nativeNotProbed",
+      "grok:computerUse": "none noNativeIntegration",
     });
     expect(view.rows.find((one) => one.reason === "nativeNotProbed")?.remediation).toBe(NATIVE_NOTE);
   });
@@ -1986,9 +1998,9 @@ describe("the preview's made-up host", () => {
     expect(view.rows.filter((one) => one.reason !== "harnessNotInstalled").every((one) => one.effectiveIntegration === "consensflow" && one.state === "working")).toBe(true);
 
     const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
-    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin"]);
+    expect(harnessesOf(page)).toEqual(["claude", "codex", "pi", "devin", "grok"]);
     expect(ticks(page)).toEqual([]);
-    expect(coverage(page)).toEqual(["Claude Code", "Codex", "Pi", "Devin"].map((name) => `${name}: Browser passed · Computer passed`));
+    expect(coverage(page)).toEqual(["Claude Code", "Codex", "Pi", "Devin", "Grok Build"].map((name) => `${name}: Browser passed · Computer passed`));
     expect(page.querySelector('[data-attention="true"], .capability-coupled, .capability-problem')).toBeNull();
     expect(page.querySelector(".capability-absent")?.textContent).toBe("Not installed: Muse Code, Antigravity");
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
@@ -2483,6 +2495,13 @@ describe("Settings → Capabilities: Native source tooltips", () => {
             { name: "ext-pw", kind: "personalMcp", configSource: "agyMcpConfigJson", onSwitchToConsensflow: "manualDisableRequired" },
           ],
         }),
+        // Grok Build personalMcp in config.toml: a denied browser server still starts, a desktop one has to be removed
+        row("grok", "browserUse", {
+          nativeSources: [{ name: "grok-pw", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "grokConfigToml", onSwitchToConsensflow: "toolsExcludedServerStarts" }],
+        }),
+        row("grok", "computerUse", {
+          nativeSources: [{ name: "grok-cua", classifier: "cua-driver", kind: "personalMcp", configSource: "grokConfigToml", onSwitchToConsensflow: "manualDisableRequired" }],
+        }),
         // Claude global in .claude.json via agy computer slot check
         row("agy", "computerUse", {
           nativeSources: [{ name: "claude-in-chrome", kind: "builtInEnabledGlobal", configSource: "claudeJson", onSwitchToConsensflow: "autoDisabled" }],
@@ -2543,6 +2562,12 @@ describe("Settings → Capabilities: Native source tooltips", () => {
     expect(tipText("agy", "browserUse")).toContain("Personal MCP ext-pw — enabled in mcp_config.json.");
     expect(tipText("agy", "computerUse")).toContain("Built-in claude-in-chrome — enabled globally in .claude.json.");
 
+    // Grok Build config.toml
+    expect(tipText("grok", "browserUse")).toContain("Personal MCP grok-pw (@playwright/mcp) — enabled in config.toml.");
+    expect(tipText("grok", "browserUse")).toContain("Switching to ConsensFlow excludes its tools automatically at launch (the server still starts passively, unused).");
+    expect(tipText("grok", "computerUse")).toContain("Personal MCP grok-cua (cua-driver) — enabled in config.toml.");
+    expect(tipText("grok", "computerUse")).toContain("disable or remove it in config.toml first.");
+
     // Global invariants still hold with all 6 kinds and 5 switch behaviors rendered.
     expect(panel(page)?.textContent).not.toMatch(/verif/i);
     expect(panel(page)?.textContent).not.toContain("What to do");
@@ -2564,5 +2589,6 @@ describe("Settings → Capabilities: Native source tooltips", () => {
     expect(tipOf(codexBrowser)?.textContent).toContain("Plugin chrome — enabled in config.toml.");
     expect(tipOf(codexBrowser)?.textContent).toContain("Built-in cua_repl — enabled globally in config.toml.");
     expect(tipOf(devinBrowser)?.textContent).toContain("Personal MCP playwright (@playwright/mcp) — enabled in config.json.");
+    expect(tipOf(triggerOf(page, "grok", "browserUse"))?.textContent).toContain("Personal MCP playwright (@playwright/mcp) — enabled in config.toml.");
   });
 });

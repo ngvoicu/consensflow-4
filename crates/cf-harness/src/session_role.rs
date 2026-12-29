@@ -22,6 +22,11 @@
 //! `UserPromptSubmit` or `PostToolUse` hook, agy's `PreInvocation` or the Pi extension's own event.
 //! None asks the board anything between turns.
 //!
+//! Grok Build gives its model nothing its `SessionStart` and `UserPromptSubmit` hooks print (2.0.25,
+//! 2026-12-29). Its `--turn` runs after each tool call instead, and as a turn ends (`Stop`): the agent
+//! then goes on in the same turn with what that says, which Grok keeps as if the person had typed it, so
+//! it is marked as the board's ([`stop_takes_an_answer`]).
+//!
 //! An agy terminal has one that runs as each turn ends, `cf4 session-role --stop`
 //! ([`crate::agy::stop_answer`]), which asks no host.
 //!
@@ -103,7 +108,9 @@ fn valid_session_id(id: &str) -> bool {
 }
 
 fn object_is_helper(object: &Value) -> bool {
-    if field_given(object, "agent_id") || field_given(object, "parent_session_id") {
+    // Grok Build's sub-agent events name the sub-agent's own session, and say whose they are by these
+    // last two alone. An `agent_type` alone says nothing: the terminal's own agent may have one.
+    if ["agent_id", "parent_session_id", "subagentType", "subagent_type"].iter().any(|key| field_given(object, key)) {
         return true;
     }
     // Codex runs `notify` as a sub-agent's turn ends too, with the sub-agent's thread. It names its
@@ -170,6 +177,34 @@ fn invocation_after_first(event: &Value) -> bool {
     number.unwrap_or(0) > 0
 }
 
+fn event_name(event: &Value) -> Option<&str> {
+    event.get("hook_event_name").and_then(Value::as_str)
+}
+
+/// Whether `event` is a `Stop`: a turn ended, or the session did.
+pub fn is_stop(event: &[u8]) -> bool {
+    own_event(event).is_some_and(|event| event_name(&event) == Some("Stop"))
+}
+
+/// Whether the agent goes on with what a `Stop` hook answers `event`: only as a turn of its own ends.
+/// Not in the turn an earlier answer made it go on with, nor as Grok Build exits, when it says `Stop`
+/// (`reason: shutdown`) of every session its process had, those left by `/new` too.
+pub fn stop_takes_an_answer(event: &[u8]) -> bool {
+    own_event(event).is_some_and(|event| {
+        event_name(&event) == Some("Stop")
+            && event.get("reason").and_then(Value::as_str) == Some("end_turn")
+            && event.get("stop_hook_active").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+/// `text` as a `Stop` hook hands it on. [`crate::Grok`]'s record is read without what the mark holds.
+fn marked_as_the_boards(text: &str) -> String {
+    format!(
+        "<cf4-board>\nFrom the ConsensFlow board, not the user. Take this in for what you do next; do not repeat \
+         your answer.\n\n{text}\n</cf4-board>"
+    )
+}
+
 /// Whether `event` is agy's `PreInvocation`, before each call of its model.
 fn before_a_model_call(event: &Value) -> bool {
     ["hookEventName", "hook_event_name"]
@@ -189,15 +224,20 @@ fn adding(event: &Value, answers: &str, text: &str) -> String {
     .to_string()
 }
 
-/// What `cf4 session-role --turn` prints to hand `news` to the turn that starts (`BCC-05`). Nothing
-/// for empty news, a helper agent's event, a later model call of an agy turn, an event that is no
-/// JSON, or an answer past [`ANSWER_MOST`]: the news is then told with the next read.
+/// What `cf4 session-role --turn` prints to hand `news` to the turn that starts (`BCC-05`), or to one
+/// under way, by a hook after a tool call or as the turn ends. Nothing for empty news, a helper agent's
+/// event, a later model call of an agy turn, an event that is no JSON, or an answer past
+/// [`ANSWER_MOST`]: the news is then told with the next read.
 pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
     let event = own_event(event)?;
     if news.trim().is_empty() || invocation_after_first(&event) {
         return None;
     }
-    let said = adding(&event, "UserPromptSubmit", news);
+    let said = match event_name(&event) {
+        Some("Stop") => adding(&event, "Stop", &marked_as_the_boards(news)),
+        Some("PostToolUse") => adding(&event, "PostToolUse", news),
+        _ => adding(&event, "UserPromptSubmit", news),
+    };
     (said.len() <= ANSWER_MOST).then_some(said)
 }
 
@@ -341,24 +381,30 @@ pub fn start_answer(event: &[u8], text: &str) -> Option<String> {
     Some(answer(text)).filter(|said| said.len() <= ANSWER_MOST)
 }
 
-/// Whether an answer can give `text`, whichever event it is for: what the host gives a hook to hand on.
-pub fn fits_a_hook(text: &str) -> bool {
-    adding(&Value::Null, "UserPromptSubmit", text).len() <= ANSWER_MOST
+/// Whether an answer of at most `most` bytes ([`crate::Harness::hook_answer_most`]) can give `text`,
+/// whichever event it is for, a turn that `ends` or another: what the host gives a hook to hand on.
+pub fn fits_a_hook(text: &str, ends: bool, most: usize) -> bool {
+    let said = if ends {
+        adding(&Value::Null, "Stop", &marked_as_the_boards(text))
+    } else {
+        adding(&Value::Null, "UserPromptSubmit", text)
+    };
+    said.len() <= most
 }
 
 fn starts_a_session(event: &Value) -> bool {
-    event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+    event_name(event) == Some("SessionStart")
 }
 
 /// Whether `event` says the terminal's own session was just compacted: a `SessionStart` whose
-/// `source` is `compact`, Devin's `PostCompaction`, or Pi's door saying so (`compacted`). agy says
-/// it nowhere: by its own hooks guide (1.6.2), its `SessionStart` is a new conversation's alone and
-/// names no source.
+/// `source` is `compact`, Devin's `PostCompaction`, Grok Build's `PostCompact`, or Pi's door saying so
+/// (`compacted`). agy says it nowhere: by its own hooks guide (1.6.2), its `SessionStart` is a new
+/// conversation's alone and names no source.
 pub fn is_compaction(event: &[u8]) -> bool {
     own_event(event).is_some_and(|event| {
         let source = event.get("source").and_then(Value::as_str);
         (starts_a_session(&event) && source == Some("compact"))
-            || event.get("hook_event_name").and_then(Value::as_str) == Some("PostCompaction")
+            || matches!(event_name(&event), Some("PostCompaction" | "PostCompact"))
             || event.get("compacted").and_then(Value::as_bool) == Some(true)
     })
 }
@@ -555,13 +601,15 @@ mod tests {
     }
 
     /// A compaction is told by a `SessionStart` of the terminal's own whose source says so, by
-    /// Devin's `PostCompaction`, or by Pi's door: not by another start, another event, or a helper agent's.
+    /// Devin's `PostCompaction`, Grok Build's `PostCompact`, or by Pi's door: not by another start,
+    /// another event, or a helper agent's.
     #[test]
     fn a_compaction_is_told_from_every_other_event() {
         let start = |source: &str| json!({ "hook_event_name": "SessionStart", "source": source, "session_id": "s-1" });
         for event in [
             start("compact"),
             json!({ "hook_event_name": "PostCompaction", "summary": "s", "session_id": "d-1" }),
+            json!({ "hookEventName": "post_compact", "source": "manual", "hook_event_name": "PostCompact", "session_id": "g-1" }),
             json!({ "session_id": "pi-1", "compacted": true }),
             json!({ "compacted": true }),
         ] {
@@ -577,6 +625,8 @@ mod tests {
             json!({ "hook_event_name": "SessionStart", "session_id": "s-1" }),
             json!({ "hook_event_name": "UserPromptSubmit", "source": "compact", "session_id": "s-1" }),
             json!({ "hook_event_name": "PreCompact", "trigger": "manual", "session_id": "d-1" }),
+            json!({ "hookEventName": "pre_compact", "source": "manual", "hook_event_name": "PreCompact", "session_id": "g-1" }),
+            json!({ "hook_event_name": "PostCompact", "session_id": "g-2", "subagentType": "general-purpose" }),
             json!({ "hookEventName": "SessionStart", "conversationId": "agy-1" }),
             json!({ "session_id": "pi-1", "compacted": false }),
             json!({ "session_id": "pi-1", "compacted": "true" }),
@@ -603,15 +653,89 @@ mod tests {
     /// then left unsaid for its length.
     #[test]
     fn what_fits_a_hook_is_answered_to_every_event() {
-        let most = (0..ANSWER_MOST).rev().find(|&most| fits_a_hook(&"a".repeat(most))).unwrap();
-        let text = "a".repeat(most);
+        let longest = |ends| {
+            let most = (0..ANSWER_MOST).rev().find(|&most| fits_a_hook(&"a".repeat(most), ends, ANSWER_MOST));
+            "a".repeat(most.unwrap())
+        };
         let start = json!({ "hook_event_name": "SessionStart", "source": "startup" }).to_string();
         let turn = json!({ "hook_event_name": "UserPromptSubmit" }).to_string();
         let agys = json!({ "hookEventName": "PreInvocation", "invocationNum": 0 }).to_string();
+        let after_a_call = json!({ "hook_event_name": "PostToolUse" }).to_string();
+        let text = longest(false);
         assert!(start_answer(start.as_bytes(), &text).is_some());
-        assert!(turn_answer(turn.as_bytes(), &text).is_some());
-        assert!(turn_answer(agys.as_bytes(), &text).is_some());
+        for event in [&turn, &agys, &after_a_call] {
+            assert!(turn_answer(event.as_bytes(), &text).is_some(), "{event}");
+        }
         assert_eq!(turn_answer(turn.as_bytes(), &(text + "a")), None);
+        // What a turn that ends is given is marked, which takes room too.
+        let stop = json!({ "hook_event_name": "Stop" }).to_string();
+        let text = longest(true);
+        assert_eq!(turn_answer(stop.as_bytes(), &text).map(|said| said.len()), Some(ANSWER_MOST));
+        assert_eq!(turn_answer(stop.as_bytes(), &(text + "a")), None);
+        // A harness that takes less is given less.
+        assert!(fits_a_hook(&"a".repeat(9_000), true, 9_500) && !fits_a_hook(&"a".repeat(9_500), false, 9_500));
+    }
+
+    /// Grok Build's events as 2.0.25 handed them (2026-12-29), which name the event and the session in
+    /// two spellings each.
+    fn groks(event: &str, more: Value) -> String {
+        let mut said = json!({
+            "hookEventName": "its own spelling", "sessionId": "g-1",
+            "hook_event_name": event, "session_id": "g-1", "permission_mode": "bypassPermissions",
+        });
+        said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        said.to_string()
+    }
+
+    /// The agent goes on with what is said as its turn ends, once, and with nothing said as its session
+    /// does.
+    #[test]
+    fn only_the_first_end_of_a_turn_takes_an_answer() {
+        let stop = |reason: &str, active: bool| {
+            groks("Stop", json!({ "reason": reason, "stopHookActive": active, "stop_hook_active": active }))
+        };
+        for (event, is_one, takes_an_answer) in [
+            (stop("end_turn", false), true, true),
+            (stop("end_turn", true), true, false),
+            (stop("shutdown", false), true, false),
+            (groks("Stop", json!({})), true, false),
+            (groks("PostToolUse", json!({ "reason": "end_turn", "stop_hook_active": false })), false, false),
+            (stop("end_turn", false).replace('}', r#","subagentType":"explore"}"#), false, false),
+            ("not json".to_owned(), false, false),
+        ] {
+            let said = (is_stop(event.as_bytes()), stop_takes_an_answer(event.as_bytes()));
+            assert_eq!(said, (is_one, takes_an_answer), "{event}");
+        }
+    }
+
+    /// Grok Build reads an answer by the event it names. What it is told as a turn ends it keeps as the
+    /// person's words: the agent is told whose they are, and its record is read without them.
+    #[test]
+    fn a_turn_under_way_is_answered_by_its_event_and_its_end_is_marked_as_the_boards() {
+        const NEWS: &str = "The user's rules are now:\nSay \"hi\".";
+        let said = |event: &str| -> Value {
+            serde_json::from_str(&turn_answer(groks(event, json!({})).as_bytes(), NEWS).unwrap()).unwrap()
+        };
+        assert_eq!(
+            said("PostToolUse"),
+            json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": NEWS } })
+        );
+        let ending = said("Stop");
+        assert_eq!(ending["hookSpecificOutput"]["hookEventName"], "Stop");
+        let text = ending["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<cf4-board>\nFrom the ConsensFlow board, not the user. Take this in for what you do next; do not \
+                 repeat your answer.\n\n{NEWS}\n</cf4-board>"
+            )
+        );
+        let kept = |text: &str| {
+            let text = format!("<user_query>\n{text}\n</user_query>");
+            let line = json!({ "role": "user", "message": { "content": [{ "type": "text", "text": text }] } });
+            crate::Harness::record_entries(&crate::Grok, &line.to_string()).len()
+        };
+        assert_eq!((kept(text), kept("Say hi.")), (0, 1));
     }
 
     /// The hooks of the person's settings, with the board's `groups` in them, as a launch carries
@@ -844,6 +968,18 @@ mod tests {
         }
         assert!(is_helper_event(br#"{"conversation_id":"child","root_conversation_id":"root"}"#));
         assert!(is_helper_event(br#"{"payload":{"agent_id":"sub-1"}}"#));
+        // Grok Build's, of a sub-agent's tool call; a kind of agent alone may be the terminal's own.
+        for (more, helper) in [
+            (json!({ "subagentType": "general-purpose", "agent_type": "general-purpose" }), true),
+            (json!({ "subagent_type": "explore" }), true),
+            (json!({ "agent_type": "general-purpose" }), false),
+            (json!({ "subagentType": null, "subagent_type": "" }), false),
+        ] {
+            let event = groks("PostToolUse", more);
+            assert_eq!(is_helper_event(event.as_bytes()), helper, "{event}");
+            assert_eq!(session_id_of(event.as_bytes()).is_none(), helper, "{event}");
+            assert_eq!(turn_answer(event.as_bytes(), "news").is_none(), helper, "{event}");
+        }
         assert!(!is_helper_event(br#"{"conversation_id":"root","root_conversation_id":"root"}"#));
         assert_eq!(
             answer_to(

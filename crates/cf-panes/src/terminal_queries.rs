@@ -543,6 +543,45 @@ mod tests {
         assert!(table.root().is_some());
     }
 
+    /// Grok Build reports each session (`s0`, and `s1` after `/new`) and sub-agent (`s0/<id>`) beside
+    /// its terminal's own status. However its recorded output is cut into reads, the plain records
+    /// alone say what the terminal is at.
+    #[test]
+    fn groks_sessions_and_sub_agents_never_change_the_terminals_own_status() {
+        use ProgramState::{Done, Idle, Working};
+        let recorded = include_bytes!("../../../apps/ui/src/terminal/replays/grok.bin");
+        for size in [1, 7, 64, 4096, recorded.len()] {
+            let (mut scanner, mut table) = (QueryScanner::new(), ProgramStatusTable::default());
+            let (mut own, mut beside) = (Vec::new(), std::collections::BTreeSet::new());
+            for update in recorded.chunks(size).flat_map(|read| scanner.feed(read).status_updates) {
+                let id = match &update {
+                    Osc7501State::Record(record) => record.id.clone(),
+                    Osc7501State::Clear { id } => id.clone(),
+                };
+                let before = (table.root(), table.prompt_epoch());
+                table.apply(update);
+                if let Some(id) = id {
+                    assert_eq!((table.root(), table.prompt_epoch()), before, "{id}, in reads of {size}");
+                    beside.insert(id);
+                } else {
+                    own.push(table.root().unwrap().state);
+                }
+            }
+            let turns = [
+                &[Idle][..],
+                &[Working, Working, Done],          // a tool call
+                &[Working, Working, Working, Done], // a sub-agent
+                &[Working, Done],                   // a command left running
+                &[Working, Done],                   // that command's end
+                &[Working, Idle],                   // `/compact`
+                &[Working, Done],
+                &[Working, Done], // after `/new`
+            ];
+            assert_eq!(own, turns.concat(), "in reads of {size}");
+            assert_eq!(beside.iter().collect::<Vec<_>>(), ["s0", "s0/336fc7f131524f9a868303f9b217a2b2", "s1"]);
+        }
+    }
+
     /// Feeds `table` one root report, `state[,kind][:msg]` (or `clear`), and says whether what it
     /// reports changed.
     fn fed(table: &mut ProgramStatusTable, report: &str) -> bool {

@@ -1,5 +1,5 @@
-//! Per-host capability settings (`Browser Use` / `Computer Use`), read-only 6-harness config
-//! scanning, zero-cost local `Verify` probes, browser runtime provisioning, and 12-row status view
+//! Per-host capability settings (`Browser Use` / `Computer Use`), read-only 7-harness config
+//! scanning, zero-cost local `Verify` probes, browser runtime provisioning, and 14-row status view
 //! (`BCU-07` — Stream A Track 1, `m-5361`).
 //!
 //! `server.rs` delegates `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`,
@@ -479,10 +479,11 @@ fn collect_host_scan(
         .unwrap_or_else(|| PathBuf::from(&identity.home_dir).join(".consensflow4").join("launches"));
     let launch_dir_has_percent = cf_harness::agy::hook_path_unsupported(&launches_root, identity.os == "windows");
 
-    let mut harnesses = Vec::with_capacity(6);
+    let all = cf_harness::all_meta();
+    let mut harnesses = Vec::with_capacity(all.len());
     let mut per_harness_fingerprints = BTreeMap::new();
     let desktop_str = format!("{desktop:?}");
-    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(12);
+    let mut fp_parts: Vec<(&str, String)> = Vec::with_capacity(6 + all.len());
     fp_parts.push(("desktop", desktop_str));
     fp_parts.push(("browser_runtime", runtime_fp));
     // Runtime state, Playwright version, Chromium revisions, and the persistent browser this host
@@ -495,7 +496,7 @@ fn collect_host_scan(
     fp_parts.push(("computer_runtime_binary", computer_runtime_fp));
     fp_parts.push(("agy_hook_path", if launch_dir_has_percent { "unsupported" } else { "ok" }.to_owned()));
 
-    for meta in cf_harness::all_meta() {
+    for meta in all {
         let binary = crate::found::program(env, meta.program);
         let scan = folders
             .as_ref()
@@ -523,7 +524,7 @@ fn collect_host_scan(
     }
 }
 
-/// Builds the fixed 12-row (`6 harnesses × 2 capabilities`) [`HostCapabilitiesView`] from settings,
+/// Builds the fixed 14-row (`7 harnesses × 2 capabilities`) [`HostCapabilitiesView`] from settings,
 /// a host scan, the verification that holds for that scan (if any), and the live panes.
 fn view_of(
     settings: HostCapabilitiesSettings,
@@ -540,7 +541,7 @@ fn view_of(
     let computer_self_test_passed = verified.is_some_and(|v| v.computer_self_test_passed);
     let engine = snapshot.engine(&identity.os, env, browser_self_test, computer_self_test_passed);
 
-    let mut rows = Vec::with_capacity(12);
+    let mut rows = Vec::with_capacity(2 * snapshot.harnesses.len());
     for scanned in &snapshot.harnesses {
         let machine = MachineFacts {
             os: identity.os.clone(),
@@ -870,7 +871,7 @@ fn provision_refused(err: BrowserProvisionError) -> HostResponse {
     HostResponse::Error { code: code.to_owned(), message }
 }
 
-/// Runs zero-cost local surface probes for all 6 harnesses (`eval-bcu-06.md` §3.3).
+/// Runs zero-cost local surface probes for all 7 harnesses (`eval-bcu-06.md` §3.3).
 ///
 /// Strictly enforces forbidden-probe invariants:
 /// - Never runs any model turn.
@@ -920,7 +921,7 @@ fn run_verify_probes(
                     Some(bin) => probe_claude_surface(bin, env, &scanned.scan, &pre_plan),
                     None => SurfaceProbeOutcome { verified: true, ..SurfaceProbeOutcome::default() },
                 },
-                // Pi, Muse, Devin: no zero-cost local surface probe (row 9b -> `Unverified`).
+                // Pi, Muse, Devin, Grok: no zero-cost local surface probe (row 9b -> `Unverified`).
                 _ => SurfaceProbeOutcome { verified: true, ..SurfaceProbeOutcome::default() },
             }
         };
@@ -1713,11 +1714,11 @@ mod tests {
 
         let identity = mac_identity();
         let view = build_view(HostCapabilitiesSettings::default(), &identity, &linux_headless);
-        assert_eq!(view.rows.len(), 12);
+        assert_eq!(view.rows.len(), 14);
         assert_eq!(view.host_platform, "macos/aarch64");
         assert!(view.auth_browser_supported);
         let harnesses: Vec<&str> = view.rows.iter().step_by(2).map(|r| r.harness.as_str()).collect();
-        assert_eq!(harnesses, ["claude", "codex", "pi", "devin", "muse", "agy"]);
+        assert_eq!(harnesses, ["claude", "codex", "pi", "devin", "muse", "agy", "grok"]);
         for pair in view.rows.chunks_exact(2) {
             assert_eq!(pair[0].capability, CapabilityKind::BrowserUse);
             assert_eq!(pair[1].capability, CapabilityKind::ComputerUse);
@@ -1860,10 +1861,11 @@ exit 99
             ),
         );
 
-        // Fake `agy`, `muse`, `devin`: present on PATH so all 6 harnesses are installed.
+        // Fake `agy`, `muse`, `devin`, `grok`: present on PATH so all 7 harnesses are installed.
         write_executable(&bin, "agy", "#!/bin/sh\nexit 0\n");
         write_executable(&bin, "muse", "#!/bin/sh\nexit 0\n");
         write_executable(&bin, "devin", "#!/bin/sh\nexit 0\n");
+        write_executable(&bin, "grok", "#!/bin/sh\nexit 0\n");
 
         let path_val = format!("{}:/usr/bin:/bin", bin.display());
         let env = Env::from_pairs([
@@ -1938,7 +1940,7 @@ exit 99
         assert_eq!(row_of(&after_set, "claude", CapabilityKind::ComputerUse).reason, "engineMissing");
 
         // 3. Run Verify under ConsensFlow -> Claude (stream-json), Codex (mcp list --json), Agy (hook self-test)
-        //    all reach Working; Pi/Muse/Devin stay Unverified; pi is STILL never invoked; Computer Use stays Unavailable.
+        //    all reach Working; Pi/Muse/Devin/Grok stay Unverified; pi is STILL never invoked; Computer Use stays Unavailable.
         let HostResponse::HostCapabilities { view: verified } =
             handle_request(HostRequest::HostCapabilitiesVerify, Some(&board), board.browser(), &identity, &env)
         else {
@@ -1957,6 +1959,7 @@ exit 99
         assert_eq!(row_of(&verified, "pi", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Unverified);
         assert_eq!(row_of(&verified, "muse", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Unverified);
         assert_eq!(row_of(&verified, "devin", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Unverified);
+        assert_eq!(row_of(&verified, "grok", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Unverified);
         // Computer Use NEVER falsely claims Working in alpha.35!
         for meta in cf_harness::all_meta() {
             let cu = row_of(&verified, meta.id, CapabilityKind::ComputerUse);
@@ -2429,7 +2432,7 @@ esac
             panic!("expected HostCapabilities");
         };
         assert_eq!(view.settings, HostCapabilitiesSettings::default());
-        assert_eq!(view.rows.len(), 12);
+        assert_eq!(view.rows.len(), 14);
         assert_eq!(view.verified_at_ms, None);
         assert!(view.computer_runtime.is_some(), "capabilities view carries computer_runtime");
 
@@ -2453,7 +2456,7 @@ esac
             panic!("expected HostCapabilities");
         };
         assert!(view.verified_at_ms.is_some());
-        assert_eq!(view.rows.len(), 12);
+        assert_eq!(view.rows.len(), 14);
         assert!(view.browser_runtime.is_some(), "every capabilities view carries the browser runtime");
 
         // Provisioning reaches the capabilities handler; this host has no Node.js, so it is refused
@@ -3952,7 +3955,7 @@ done
             ),
         );
         write_executable(&bin, "codex", "#!/bin/sh\nprintf '[{\"name\":\"cf-board\",\"enabled\":true}]\\n'\n");
-        for name in ["pi", "devin", "muse", "agy"] {
+        for name in ["pi", "devin", "muse", "agy", "grok"] {
             write_executable(&bin, name, "#!/bin/sh\nexit 0\n");
         }
 

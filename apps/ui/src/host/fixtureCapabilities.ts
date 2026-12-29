@@ -52,7 +52,7 @@ const NO_DESKTOP_ENGINE: DesktopReadinessView = {
 };
 
 /**
- * The six harnesses as the made-up host finds them: four installed, and which of the two
+ * The seven harnesses as the made-up host finds them: five installed, and which of the two
  * capabilities each has an integration of its own for. Codex's own two come as one plugin.
  */
 export const HARNESSES: ReadonlyArray<{
@@ -103,6 +103,16 @@ export const HARNESSES: ReadonlyArray<{
   },
   { id: "muse", name: "Muse Code", installed: false, native: [] },
   { id: "agy", name: "Antigravity", installed: false, native: [] },
+  {
+    id: "grok",
+    name: "Grok Build",
+    installed: true,
+    // It has neither of its own: only what the person added to it.
+    native: ["browserUse"],
+    nativeSources: {
+      browserUse: [{ name: "playwright", classifier: "@playwright/mcp", kind: "personalMcp", configSource: "grokConfigToml", onSwitchToConsensflow: "toolsExcludedServerStarts" }],
+    },
+  },
 ];
 const CAPABILITY_KINDS: readonly CapabilityKind[] = ["browserUse", "computerUse"];
 const MACHINE_LABEL = "demo (macos/aarch64)";

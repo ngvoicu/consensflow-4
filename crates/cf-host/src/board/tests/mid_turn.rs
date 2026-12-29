@@ -127,9 +127,11 @@ async fn until_its_hook_asks_the_next_reply_the_agent_reads_says_it_once_for_eac
     let w = at_work();
     let first = w.note("Use tabs.");
     // Read by a hook, or by the board's server as it starts: not by the agent.
-    for call in
-        [BoardCall::RoleBrief, BoardCall::Started, BoardCall::TeamNews { told: None, compacted: false, starts: false }]
-    {
+    for call in [
+        BoardCall::RoleBrief,
+        BoardCall::Started,
+        BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
+    ] {
         assert_eq!(w.beside("rg-first", call.clone()), 0, "{call:?}");
     }
     assert_eq!([w.beside("rg-first", LOOK), w.beside("rg-first", LOOK)], [1, 0]);

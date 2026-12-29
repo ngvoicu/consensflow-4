@@ -38,6 +38,8 @@ pub struct Options {
 pub struct PickFlags {
     /// Options that take the model: `--model m` or `--model=m`.
     pub model: &'static [&'static str],
+    /// A short model option whose value can directly follow it (`-mNAME`).
+    pub attached_model: Option<&'static str>,
     /// Options that take the effort.
     pub effort: &'static [&'static str],
     /// An option naming where the harness looks the model up, read with the model only (Pi's
@@ -230,6 +232,11 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
         if let Some((value, took)) = value_at(&args[..end], at, flags.model) {
             model = Some(value.to_owned());
             at += took;
+        } else if let Some(value) =
+            flags.attached_model.and_then(|flag| args[at].strip_prefix(flag)).filter(|value| !value.is_empty())
+        {
+            model = Some(value.to_owned());
+            at += 1;
         } else if let Some((value, took)) = value_at(&args[..end], at, flags.effort) {
             effort = Some(value.to_owned());
             at += took;
@@ -294,6 +301,7 @@ mod tests {
 
     const FLAGS: PickFlags = PickFlags {
         model: &["--model", "-m"],
+        attached_model: None,
         effort: &["--effort"],
         provider: Some("--provider"),
         setting: &["-c", "--config"],

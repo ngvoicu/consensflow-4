@@ -910,14 +910,14 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
         let now = brief_now(&rt, &chief);
         assert_eq!(brief_with_read(&rt, &chief, &grant), (!briefed).then(|| replacing(&now)), "{like}");
         assert_eq!(brief_with_read(&rt, &chief, &grant), None, "{like}: once");
-        rt.on_session_switched(key, "thread-2");
+        rt.on_session_switched(key, "began-20000");
         assert_eq!(brief_with_read(&rt, &chief, &grant), (!carries_role).then_some(now), "{like}: begun anew");
 
         set_rules(&rt, None, Some(""), &[]);
         let no_rules = rules_now(&rt, &chief);
         assert_eq!(no_rules, "No user's rules apply to you now. Any you were given before no longer apply.");
         assert_eq!(brief_with_read(&rt, &chief, &grant).as_ref(), Some(&no_rules), "{like}");
-        rt.on_session_switched(key, "thread-3");
+        rt.on_session_switched(key, "began-30000");
         let given = if carries_role { no_rules } else { brief_now(&rt, &chief) };
         assert_eq!(brief_with_read(&rt, &chief, &grant), Some(given), "{like}");
     }
@@ -926,7 +926,8 @@ async fn a_conversation_taken_up_without_the_launchs_brief_is_given_it_with_its_
 /// A thread taken up inside a running terminal (Codex's `/resume`) began before that terminal did,
 /// and is sent the role text it began with: its first read brings the brief as it is now, said to
 /// replace that one, once. One begun in the terminal (`/new`) has the launch's and is given none.
-/// A harness that sends every session the launch's is given none either way.
+/// A name that does not say when its thread began (Grok Build's) may be of either, so its first read
+/// brings the brief too. A harness that sends every session the launch's is given none either way.
 #[tokio::test]
 async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_read() {
     let codex_keeps = cf_harness::Codex.keeps_first_role_when_taken_up();
@@ -956,9 +957,10 @@ async fn a_thread_taken_up_inside_a_terminal_is_given_the_brief_with_its_first_r
         // And a thread begun in it after that.
         rt.on_session_switched(key, "began-30000");
         assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: begun in it again");
-        // A name that says nothing of when it began is taken for one begun in it, as before.
+        // One whose name says nothing of when it began is not known to hold anything.
         rt.on_session_switched(key, "thread-9");
-        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: unknown");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), given, "{like}: unknown");
+        assert_eq!(brief_with_read(&rt, &chief, "rg-chief"), None, "{like}: unknown, once");
     }
 }
 

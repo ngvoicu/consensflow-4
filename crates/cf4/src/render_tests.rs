@@ -1527,6 +1527,7 @@ fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
             to: "new-model".into(),
             skip_history: false,
             waiting_on: Some("finishing a turn".into()),
+            ..Default::default()
         }),
         note: Some("Kept model picked via /model: note-model".into()),
         launch_warning: Some("Codex runs without the board's hooks.".into()),
@@ -3967,7 +3968,7 @@ fn a_task_assigns_reply_says_moved_in_line_or_blocked_as_the_host_sent_it() {
 }
 
 /// A change of what a member runs on says from when: a task-taking one's next task, now where a
-/// limit holds its work, and a standing seat's next start.
+/// limit holds its work, and a standing seat's next start, or what it is switched to for it.
 #[test]
 fn a_changed_member_says_from_when_it_runs_on_that() {
     let said = |member: MemberView| {
@@ -3981,6 +3982,20 @@ fn a_changed_member_says_from_when_it_runs_on_that() {
     assert_eq!(
         said(plain("chief", MemberRole::Chief)),
         "chief runs on pi from its next start. The terminal it has now goes on as it was started.\n"
+    );
+    let to = "grok (grok-5 · high)".to_owned();
+    let switched = MemberView {
+        harness: "grok".to_owned(),
+        model: Some("grok-4".to_owned()),
+        switching_to: Some(to.clone()),
+        pending_switch: Some(cf_proto::PendingSwitchView { to, ..Default::default() }),
+        ..plain("chief", MemberRole::Chief)
+    };
+    assert_eq!(
+        said(switched),
+        "chief is switched to grok (grok-5 · high) once its turn ends: its terminal is then closed, and a new \
+         conversation is started there and handed what is open. To switch now, cutting the turn off: cf4 team \
+         switch chief --now.\n"
     );
 }
 
@@ -4274,6 +4289,7 @@ fn switch_start_variants_member_switch_now_off_starting_and_pending_waiting_reas
             to: "codex (gpt-6)".to_owned(),
             skip_history: false,
             waiting_on: Some("it is working on a turn".to_owned()),
+            ..Default::default()
         }),
         ..plain("chief", MemberRole::Chief)
     };

@@ -137,6 +137,7 @@ mod tests {
             ("muse", home.join(".local").join("bin")),
             ("agy", home.join(".local").join("bin")),
             ("devin", home.join(".local").join("bin")),
+            ("grok", home.join(".grok").join("bin")),
         ] {
             let file = put(&folder, name);
             assert_eq!(found(&env, name, &[]), Some(file), "{name}");

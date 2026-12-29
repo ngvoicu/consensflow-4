@@ -485,6 +485,7 @@ impl AsAdapter {
             "devin" => "as-devin",
             "muse" => "as-muse",
             "agy" => "as-agy",
+            "grok" => "as-grok",
             other => panic!("a new adapter, {other}: add it to this test"),
         };
         Self { id, adapter, seen: Arc::clone(seen) }
@@ -636,7 +637,7 @@ async fn opted_in_launch_marks_member_mcp() {
 }
 
 /// BC-A19, BC-A26 (`.specs/board-connection`). Only Codex starts the board's MCP server in
-/// member mode and gets a link. The other five adapters, the mocks and the fixture panes
+/// member mode and gets a link. The other six adapters, the mocks and the fixture panes
 /// keep their original launches, for a task's terminal and a standing seat alike.
 #[tokio::test]
 async fn not_opted_in_launch_is_unchanged() {
@@ -701,11 +702,12 @@ async fn not_opted_in_launch_is_unchanged() {
             ("pi", mcp()),
             ("devin", mcp()),
             ("muse", mcp()),
-            ("agy", mcp())
+            ("agy", mcp()),
+            ("grok", mcp())
         ]
     );
-    // Twelve adapter launches and four mock launches recorded the server.
-    assert_eq!(seen.lock().unwrap().len(), 16);
+    // Fourteen adapter launches and four mock launches recorded the server.
+    assert_eq!(seen.lock().unwrap().len(), 18);
 
     // The fixture panes have no link.
     let pane = dummy_live_pane("p-1", "rg-1", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));

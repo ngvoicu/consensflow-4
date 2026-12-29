@@ -397,7 +397,7 @@ function SourceThresholdCard({
 
 /**
  * Settings → Quota: per-source reserve threshold configuration (disabled by default) and the
- * read-only 6-harness capability matrix.
+ * read-only 7-harness capability matrix.
  */
 export function QuotaSection({
   bridge,

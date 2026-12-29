@@ -5,7 +5,7 @@ import type { HarnessCapabilityRow } from "./HarnessCapabilityRow";
 import type { HostCapabilitiesSettings } from "./HostCapabilitiesSettings";
 
 /**
- * Complete per-host capability settings & 12-row verification snapshot returned by
+ * Complete per-host capability settings & 14-row verification snapshot returned by
  * `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, `HostCapabilitiesVerify`, and
  * `HostBrowserProvision`.
  */

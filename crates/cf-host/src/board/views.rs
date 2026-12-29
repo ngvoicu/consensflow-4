@@ -177,15 +177,7 @@ impl BoardRuntime {
         let rest_blocker = self.slot_rest_blocker_for(first, uptime, viewer.for_the_person());
         let at_rest = rest_blocker.is_none();
         let saved_switch = self.board.ledger().switch_of(member.id)?;
-        let switching_to = saved_switch.as_ref().map(|switch| {
-            RunsOn {
-                model: switch.model.clone(),
-                model_name: switch.model_name.clone(),
-                effort: switch.effort.clone(),
-                args: Vec::new(),
-            }
-            .words(&switch.harness)
-        });
+        let switching_to = saved_switch.as_ref().map(|switch| RunsOn::after(switch).words(&switch.harness));
         let pending_switch = saved_switch.map(|switch| {
             let to = switching_to.clone().unwrap_or_default();
             let waiting_on = if first == own_key {
@@ -193,7 +185,14 @@ impl BoardRuntime {
             } else {
                 self.slot_rest_blocker_for(own_key, uptime, viewer.for_the_person())
             };
-            cf_proto::PendingSwitchView { to, skip_history: switch.skip_history, waiting_on }
+            cf_proto::PendingSwitchView {
+                to,
+                harness: Some(switch.harness),
+                model: switch.model_name.or(switch.model),
+                effort: switch.effort,
+                skip_history: switch.skip_history,
+                waiting_on,
+            }
         });
         // Said only of a terminal that runs on something else than the member does now.
         let started_on = self
@@ -1834,9 +1833,9 @@ mod tests {
                 chief.id,
                 &cf_ledger::Switch {
                     harness: "pi".to_owned(),
-                    model: Some("openai/gpt-5.6-luna".to_owned()),
+                    model: Some("what-its-launch-passes".to_owned()),
                     effort: Some("low".to_owned()),
-                    model_name: None,
+                    model_name: Some("openai/gpt-5.6-luna".to_owned()),
                     asked_at_ms: AT,
                     skip_history: true,
                 },
@@ -1854,6 +1853,9 @@ mod tests {
             busy.pending_switch,
             Some(cf_proto::PendingSwitchView {
                 to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+                harness: Some("pi".to_owned()),
+                model: Some("openai/gpt-5.6-luna".to_owned()),
+                effort: Some("low".to_owned()),
                 skip_history: true,
                 waiting_on: Some(Hold::Working.reason().to_owned()),
             })
@@ -1871,6 +1873,9 @@ mod tests {
             rested.pending_switch,
             Some(cf_proto::PendingSwitchView {
                 to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+                harness: Some("pi".to_owned()),
+                model: Some("openai/gpt-5.6-luna".to_owned()),
+                effort: Some("low".to_owned()),
                 skip_history: true,
                 waiting_on: None,
             })

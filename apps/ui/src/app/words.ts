@@ -795,6 +795,7 @@ const HARNESSES: Record<string, string> = {
   devin: "Devin",
   muse: "Muse Code",
   agy: "Antigravity",
+  grok: "Grok Build",
 };
 
 export function harnessName(harness: string, known?: ReadonlyArray<{ id: string; displayName?: string }>): string {

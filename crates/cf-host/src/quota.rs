@@ -1967,7 +1967,7 @@ mod tests {
 
     #[test]
     fn both_boundaries_are_inclusive_only_for_fresh_measured_sources() {
-        assert_eq!(capabilities().len(), 6);
+        assert_eq!(capabilities().len(), 7);
         for (harness, bound) in [("claude", 90), ("codex", 80), ("agy", 80)] {
             for delta in [-0.01, 0.0, 0.01] {
                 let mut row = sample(harness, "scope", f64::from(bound) + delta);

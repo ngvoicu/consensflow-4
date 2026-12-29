@@ -1,6 +1,6 @@
 //! Tier 1 (`A2-23`): Zero-token, always-on Harness × Role × Batch-Shim test matrix.
 //!
-//! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 6 built-in
+//! 1. Verifies every `(harness, role, via_batch_shim)` combination across all 7 built-in
 //!    harnesses, every role and a Counsel's two places in the Consensus Group: exact member handle,
 //!    zero worktree mentions, the one way its brief is given ([`BriefPath`]), the whole Windows command
 //!    line (program, quoting and all) well under `CreateProcess`'s 32,767 characters, and
@@ -91,6 +91,8 @@ fn the_windows_command_line_is_counted_with_its_program_and_its_quotes() {
 enum BriefPath {
     /// Its harness's own instructions, given on the command line after this setting.
     Setting(&'static str),
+    /// Its harness's own instructions, given on the command line after this option.
+    Argument(&'static str),
     /// Its harness's own instructions, read from the role file this option names.
     FileOption(&'static str),
     /// A rule its harness reads in each session, in the folder `--add-dir` names.
@@ -107,8 +109,9 @@ fn brief_path(harness: &str, via_batch_shim: bool) -> BriefPath {
         "claude" => BriefPath::FileOption("--append-system-prompt-file"),
         "pi" => BriefPath::FileOption("--append-system-prompt"),
         // `cmd.exe` would read a long text of its own on a batch file's command line.
-        "codex" if via_batch_shim => BriefPath::FirstInbox,
+        "codex" | "grok" if via_batch_shim => BriefPath::FirstInbox,
         "codex" => BriefPath::Setting("developer_instructions="),
+        "grok" => BriefPath::Argument("--rules"),
         "agy" => BriefPath::Rule,
         "devin" => BriefPath::StartHook("devin-config.json"),
         "muse" => BriefPath::StartHook("muse-hooks.json"),
@@ -129,15 +132,17 @@ fn assert_gives_the_brief(harness: &dyn Harness, req: &MemberLaunch<'_>, spec: &
     let brief = req.role_brief;
     let role_file = req.launch_dir.join("role.md");
     let writes = |path: &Path, contents: &str| spec.files.iter().any(|f| f.path == path && f.contents == contents);
-    let follows = |option: &str| {
+    let given = |option: &str| {
         let at = spec.args.iter().position(|arg| arg == option);
-        Path::new(&spec.args[at.unwrap_or_else(|| panic!("no {option}: {:?}", spec.args)) + 1]).to_owned()
+        spec.args[at.unwrap_or_else(|| panic!("no {option}: {:?}", spec.args)) + 1].as_str()
     };
+    let follows = |option: &str| Path::new(given(option)).to_owned();
     match path {
         BriefPath::Setting(name) => {
             let given = spec.args.iter().find_map(|arg| arg.strip_prefix(name)).expect(name);
             assert_eq!(serde_json::from_str::<String>(given).unwrap(), brief);
         }
+        BriefPath::Argument(option) => assert_eq!(given(option), brief),
         BriefPath::FileOption(option) => {
             assert_eq!(follows(option), role_file);
             assert!(writes(&role_file, brief));
@@ -167,7 +172,7 @@ fn assert_gives_the_brief(harness: &dyn Harness, req: &MemberLaunch<'_>, spec: &
     }
     // On the command line only where that is its way: it is long, and there is a most.
     let on_the_command_line = spec.args.iter().any(|arg| arg.contains("You are **@"));
-    assert_eq!(on_the_command_line, matches!(path, BriefPath::Setting(_)));
+    assert_eq!(on_the_command_line, matches!(path, BriefPath::Setting(_) | BriefPath::Argument(_)));
     assert_eq!(spec.briefed, *path != BriefPath::FirstInbox);
     assert_eq!(harness.tells_role_by_hook(), matches!(path, BriefPath::StartHook(_)));
     let warned = harness.launch_warning(req);
@@ -188,7 +193,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
     };
 
     let harnesses = cf_harness::all();
-    assert_eq!(harnesses.len(), 6, "expected all 6 built-in harnesses");
+    assert_eq!(harnesses.len(), 7, "expected all 7 built-in harnesses");
 
     let members = members();
     for held in [MemberRole::Counsel.into(), MemberRole::Video.into(), BriefRole::ConsensusCoordinator] {

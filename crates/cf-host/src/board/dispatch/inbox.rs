@@ -79,7 +79,9 @@ impl BoardRuntime {
         let &OnProject { caller, pass, .. } = on;
         match call {
             BoardCall::Inbox => self.inbox(on, changes),
-            BoardCall::TeamNews { told, compacted, starts } => self.hook_news(on, told.as_deref(), compacted, starts),
+            BoardCall::TeamNews { told, compacted, starts, ends } => {
+                self.hook_news(on, told.as_deref(), compacted, starts, ends)
+            }
             // Between the tool calls of a turn: how many messages wait, and no more (`m-8191`).
             BoardCall::MidTurnCheck => match caller {
                 Caller::Member(member) => self.waits_mid_turn(member, pass),
@@ -256,13 +258,16 @@ impl BoardRuntime {
     /// A session that `starts` is given its role brief itself. In a turn, where a brief would take the
     /// place of what the person asked, it is told where to read it, at each turn until it has. The
     /// rules alone are given as they are, either way. A session just `compacted` is told anew as one
-    /// begun anew is ([`TerminalSlot::compacted`]).
+    /// begun anew is ([`TerminalSlot::compacted`]). As a turn `ends`, the agent goes on in it with what
+    /// it is given: only its role and rules, as the team, news to every session begun anew, would have
+    /// each answer its first plain question twice.
     fn hook_news(
         &self,
         on: &OnProject<'_>,
         told: Option<&str>,
         compacted: bool,
         starts: bool,
+        ends: bool,
     ) -> Result<BoardReply, BoardError> {
         let &OnProject { caller, pass, project, .. } = on;
         let Caller::Member(member) = caller else {
@@ -293,23 +298,24 @@ impl BoardRuntime {
             self.acked_kept(key);
         }
         let brief = self.brief_of(member, key);
-        let team = if starts && !compacted { None } else { self.team_news(project, member, key) };
+        let team = if ends || (starts && !compacted) { None } else { self.team_news(project, member, key) };
         let mut slots = self.slots();
         let Some(live) = slots.get_mut(&key).filter(|slot| own(slot)).and_then(|slot| slot.live.as_mut()) else {
             return Ok(nothing);
         };
         let channel = channel_of(live.supports_mcp);
+        let harness = self.harnesses.get(live.started_on.0.as_str());
+        let most = harness.map_or(session_role::ANSWER_MOST, |harness| harness.hook_answer_most());
+        let fits = |text: &str| session_role::fits_a_hook(text, ends, most);
         let (lacks, acked) = match brief.owed(live) {
             None => (None, None),
             Some(Owed::Whole(_)) if !starts => (Some(text::read_role_brief_first(channel).to_owned()), None),
-            Some(Owed::Whole(text) | Owed::Rules(text)) if session_role::fits_a_hook(&text) => {
-                (Some(text), Some(brief.revisions()))
-            }
+            Some(Owed::Whole(text) | Owed::Rules(text)) if fits(&text) => (Some(text), Some(brief.revisions())),
             Some(_) => (Some(text::role_brief_too_long_for_a_hook(channel).to_owned()), None),
         };
         // Where the two are too long together, the team is told with the next turn.
         let together = |news: &TeamNews| lacks.iter().chain([&news.text]).cloned().collect::<Vec<_>>().join("\n\n");
-        let team = team.map(|news| (together(&news), news.roster)).filter(|(said, _)| session_role::fits_a_hook(said));
+        let team = team.map(|news| (together(&news), news.roster)).filter(|(said, _)| fits(said));
         let (said, roster) = team.map_or((lacks, None), |(said, roster)| (Some(said), Some(roster)));
         // What it is offered now, alone: what was offered before and not handed on is old, even
         // with nothing to tell now (the team back to what it was told).

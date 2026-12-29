@@ -147,8 +147,8 @@ impl Hold {
 /// Whether a status report ends a turn of the agent's: `in_turn` says whether one was under
 /// way (it began with work, and went on through a question or an error in the middle).
 ///
-/// All six harnesses report `done` when a turn ends. Going from working back to idle is not
-/// a turn: Codex does it by itself each time it starts.
+/// Every harness reports `done` when a turn ends. Going from working back to idle is not a turn:
+/// Codex does it by itself each time it starts, and Grok Build as it compacts.
 pub fn turn_ended(in_turn: bool, now: ProgramState) -> bool {
     in_turn && now == ProgramState::Done
 }

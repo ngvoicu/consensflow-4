@@ -9,6 +9,11 @@ export type PendingSwitchView = {
  */
 to: string, 
 /**
+ * The same, each on its own: the harness, the model as the harness's list names it, and the
+ * effort. An older host leaves them out; no model or effort is the harness's own.
+ */
+harness?: string, model?: string, effort?: string, 
+/**
  * Whether the Switch skips writing a hand-over (`Start fresh`).
  */
 skipHistory: boolean, 

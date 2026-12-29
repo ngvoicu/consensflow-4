@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
-  COUNSEL_CAP, draftOf, groupOfParent, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
+  continuesOutsideSessions, COUNSEL_CAP, draftOf, groupOfParent, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
   nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, projectGroup, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
   routedAs, selectParentThreads, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
   trimmedSessionId,
@@ -15,6 +15,19 @@ describe("a member in a dialog", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], role: "worker", tier: "complex" });
     // Devin's launch id holds the effort; the picker shows the model as Devin lists it.
     expect(draftOf({ ...member, harness: "devin", model: "swe-2-low", modelName: "swe-2", effort: "low" })).toMatchObject({ model: "swe-2", effort: "low" });
+  });
+
+  it("is shown with the pick of a Switch that waits on its own harness, and of no other", () => {
+    const grok: MemberView = { ...member, name: "chief", role: "chief", harness: "grok", model: "m-1", modelName: "m-1", effort: "low" };
+    const waiting = { to: "grok (m-2 · high)", harness: "grok", model: "m-2", effort: "high", skipHistory: false };
+    expect(draftOf(grok)).toMatchObject({ model: "m-1", effort: "low" });
+    expect(draftOf({ ...grok, pendingSwitch: waiting })).toMatchObject({ harness: "grok", model: "m-2", effort: "high", read: null, args: ["-a", "never"] });
+    // To the harness's own model, or a model at its own effort.
+    expect(draftOf({ ...grok, pendingSwitch: { to: "grok", harness: "grok", skipHistory: false } })).toMatchObject({ model: "", effort: "" });
+    expect(draftOf({ ...grok, pendingSwitch: { to: "grok (m-2)", harness: "grok", model: "m-2", skipHistory: false } })).toMatchObject({ model: "m-2", effort: "" });
+    // To another harness: the form keeps the member's own, and so its pick. An older host does not say which.
+    expect(draftOf({ ...grok, pendingSwitch: { ...waiting, to: "pi (m-2 · high)", harness: "pi" } })).toMatchObject({ harness: "grok", model: "m-1", effort: "low" });
+    expect(draftOf({ ...grok, pendingSwitch: { to: "grok (m-2 · high)", skipHistory: false } })).toMatchObject({ model: "m-1", effort: "low" });
   });
 
   it("is sent with its model, its effort, and the read the model was picked from", () => {
@@ -252,7 +265,7 @@ describe("Architect / Advisor, one role under either word", () => {
   });
 });
 
-describe("optional Session ID helpers across all 6 harnesses", () => {
+describe("optional Session ID helpers", () => {
   const UUID_V4 = "0d6f4f3e-1111-4222-8333-444455556666";
   const UUID_V7 = "019bca11-1234-7abc-8000-0123456789ab";
 
@@ -273,6 +286,11 @@ describe("optional Session ID helpers across all 6 harnesses", () => {
       { member: "counsel2", sessionId: "my.pi_session-1" },
     ]);
     expect(sessionSpecsOf([{ name: "chief", sessionId: "" }])).toEqual([]);
+  });
+
+  it("knows every harness but Grok Build to continue a session begun outside ConsensFlow", () => {
+    const harnesses = ["", "claude", "codex", "pi", "devin", "muse", "agy", "grok"];
+    expect(harnesses.filter((harness) => !continuesOutsideSessions(harness))).toEqual(["grok"]);
   });
 
   it("validates UUID harnesses (Claude Code, Codex, Antigravity, Muse) against host syntax rules", () => {

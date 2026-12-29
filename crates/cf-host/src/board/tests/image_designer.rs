@@ -11,7 +11,7 @@ use super::designers::{
 use super::*;
 
 const DESIGNERS: TeamSlot = TeamSlot { role: MemberRole::Designer, tier: Tier::Standard };
-const DRAW: [&str; 3] = ["agy", "codex", "muse"];
+const DRAW: [&str; 4] = ["agy", "codex", "grok", "muse"];
 const DRAW_NOT: [(&str, &str); 3] = [("claude", "Claude Code"), ("devin", "Devin"), ("pi", "Pi")];
 
 fn designer(name: &str, harness: &str) -> MemberSpec {
@@ -25,7 +25,7 @@ fn designer_with_model(rt: &BoardRuntime, name: &str, harness: &str) -> MemberSp
 fn why_not(display_name: &str) -> String {
     format!(
         "an image designer runs only on a harness that generates images itself, and {display_name} does not: \
-         choose Antigravity, Codex or Muse Code"
+         choose Antigravity, Codex, Grok Build or Muse Code"
     )
 }
 
@@ -80,7 +80,7 @@ async fn an_image_designer_is_not_switched_to_any_harness() {
 
 #[tokio::test]
 async fn an_image_designer_runs_on_each_image_harness_with_a_model_and_an_effort() {
-    for (harness, other) in [("codex", "agy"), ("agy", "muse"), ("muse", "codex")] {
+    for (harness, other) in [("codex", "agy"), ("agy", "muse"), ("muse", "grok"), ("grok", "codex")] {
         let tmp = tempfile::tempdir().unwrap();
         let rt = every_harness(tmp.path());
         let runs = Some(("m-1", "high"));

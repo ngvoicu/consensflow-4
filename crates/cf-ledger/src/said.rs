@@ -80,6 +80,9 @@ type LineKey = (String, String, Option<i64>);
 /// Who said a line, and when.
 type SaidBy = (String, Option<i64>);
 
+/// The model and the effort a conversation ran on.
+type RanOn = (Option<String>, Option<String>);
+
 /// Sets a row apart from the record's order: by its words, and, kept masked, by who and when.
 fn set_apart(
     apart: &mut HashMap<LineKey, BinaryHeap<Reverse<i64>>>,
@@ -142,6 +145,12 @@ const ARCHIVE: &str = "INSERT INTO earlier_conversations
              WHEN c.harness = m.harness THEN m.effort END,
         c.began_at_ms, ?1, ?2, NULLIF(c.task_id, 0)
     FROM conversations c JOIN members m ON m.id = c.member_id";
+
+/// The conversation member `?1`'s task `?2` ended in, where that was on harness `?3`.
+const ENDED_IN: &str = "(SELECT * FROM earlier_conversations
+                          WHERE member_id = ?1 AND task_id = ?2 AND name IS NOT NULL
+                          ORDER BY id DESC LIMIT 1)
+    WHERE harness = ?3";
 
 impl Ledger {
     /// Writes down what a harness calls the conversation a member is in: the member's own
@@ -347,14 +356,22 @@ impl Ledger {
         task_id: i64,
         harness: &str,
     ) -> Result<Option<String>, LedgerError> {
-        self.one(
-            "SELECT name FROM (SELECT harness, name FROM earlier_conversations
-                                WHERE member_id = ?1 AND task_id = ?2 AND name IS NOT NULL
-                                ORDER BY id DESC LIMIT 1)
-              WHERE harness = ?3",
-            params![member_id, task_id, harness],
-            |row| Ok(Ok(row.get(0)?)),
-        )
+        self.one(&format!("SELECT name FROM {ENDED_IN}"), params![member_id, task_id, harness], |row| {
+            Ok(Ok(row.get(0)?))
+        })
+    }
+
+    /// What [`Self::earlier_conversation_for_task`]'s conversation ran on: the model, by its name or
+    /// as its harness's list names it, and the effort.
+    pub fn earlier_conversation_ran_on(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        harness: &str,
+    ) -> Result<Option<RanOn>, LedgerError> {
+        self.one(&format!("SELECT model, effort FROM {ENDED_IN}"), params![member_id, task_id, harness], |row| {
+            Ok(Ok((row.get(0)?, row.get(1)?)))
+        })
     }
 
     /// Forgets every conversation of a member: it is switched, and starts afresh.

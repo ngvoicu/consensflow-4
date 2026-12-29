@@ -45,6 +45,7 @@ const bridge: Bridge = {
             { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false },
             { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: true },
             { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false, canGenerateVideos: false },
+            { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: false },
           ],
         },
       };
@@ -362,6 +363,7 @@ describe("the New project form and each harness's models", () => {
       ["agy", false],
       ["codex", false],
       ["muse", false],
+      ["grok", false],
     ]);
     set(field(page, "directory"), "/work/p");
     // No field for the harness's own arguments.
@@ -409,6 +411,7 @@ describe("the New project form and each harness's models", () => {
       ["agy", false],
       ["codex", false],
       ["muse", false],
+      ["grok", false],
       ["pi", true],
     ]);
   });
@@ -450,8 +453,8 @@ describe("Project settings and a member's model", () => {
   });
 });
 
-describe("optional Session ID on New Project across all 6 harnesses", () => {
-  const ALL_SIX = [
+describe("optional Session ID on New Project", () => {
+  const WITH_SESSION_ID = [
     { id: "claude", displayName: "Claude Code", sample: "0d6f4f3e-1111-4222-8333-444455556666" },
     { id: "codex", displayName: "Codex", sample: "019bca11-1234-7abc-8000-0123456789ab" },
     { id: "agy", displayName: "Antigravity", sample: "11111111-2222-4333-8444-555555555555" },
@@ -459,10 +462,12 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     { id: "devin", displayName: "Devin", sample: "devin_session-42" },
     { id: "muse", displayName: "Muse Code", sample: "019bca22-aaaa-7bbb-8ccc-dddddddddddd" },
   ] as const;
+  /** A session of its own begun outside ConsensFlow cannot be continued. */
+  const GROK = { id: "grok", displayName: "Grok Build" } as const;
 
-  function makeSixHarnessHost(onStart?: (call: Extract<BoardCall, { call: "projectStart" }>) => HostResponse) {
+  function makeHarnessHost(onStart?: (call: Extract<BoardCall, { call: "projectStart" }>) => HostResponse) {
     const recorded: BoardCall[] = [];
-    const sixBridge: Bridge = {
+    const harnessBridge: Bridge = {
       onEvent: () => () => undefined,
       request: async (request): Promise<HostResponse> => {
         if (request.op !== "board") return { kind: "ok" };
@@ -475,7 +480,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse", canGenerateVideos: h.id === "muse" })),
+              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse", canGenerateVideos: h.id === "muse" })),
             },
           };
         }
@@ -501,7 +506,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
         return { kind: "error", code: "refused", message: "refused in test" };
       },
     };
-    return { recorded, sixBridge };
+    return { recorded, harnessBridge };
   }
 
   const hostNamed = (hostId: string) => ({
@@ -522,15 +527,15 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     });
   };
 
-  it("shows optional Session ID across all 6 harnesses (including Muse) on Chief and multiple Counsels, never on workers or with a Fork toggle", async () => {
-    const { recorded, sixBridge } = makeSixHarnessHost();
+  it("shows optional Session ID for every harness but Grok Build on Chief and multiple Counsels, never on workers or with a Fork toggle", async () => {
+    const { recorded, harnessBridge } = makeHarnessHost();
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
     await act(async () =>
       root?.render(
         <NewProjectDialog
-          bridge={sixBridge}
+          bridge={harnessBridge}
           host={hostNamed("host-a")}
           onStarted={() => undefined}
           onClose={() => undefined}
@@ -546,14 +551,21 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     expect(page.textContent).not.toMatch(/\bfork\b/i);
     expect(page.querySelector(".session-id-hint")?.textContent).toMatch(/pre-CF4 history/i);
 
-    // Every one of the 6 harnesses enables Session ID and resets it when switching to the next harness.
-    for (const h of ALL_SIX) {
+    // Each of the 6 harnesses that continue a session enables Session ID and resets it when switching to the next harness.
+    for (const h of WITH_SESSION_ID) {
       set(field(page, "Harness for the Chief"), h.id);
       expect(chiefSession().disabled, h.id).toBe(false);
       expect(chiefSession().value, `reset on switch to ${h.id}`).toBe("");
       set(chiefSession(), `  ${h.sample}  `);
       expect(chiefSession().value).toBe(`  ${h.sample}  `);
     }
+
+    // Grok Build shows no field, and the ID typed for the harness before it is gone.
+    set(field(page, "Harness for the Chief"), GROK.id);
+    expect(page.querySelector(".session-id-field")).toBeNull();
+    set(field(page, "Harness for the Chief"), "muse");
+    expect(chiefSession().value).toBe("");
+    set(chiefSession(), "  019bca22-aaaa-7bbb-8ccc-dddddddddddd  ");
 
     // Add two Counsels independently (Muse on Chief, blank whitespace on Counsel 1, Pi on Counsel 2).
     press(page, "Hire Counsel");
@@ -580,12 +592,12 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
   });
 
   it("omits ProjectStart.sessions when all Session IDs are blank or whitespace", async () => {
-    const { recorded, sixBridge } = makeSixHarnessHost();
+    const { recorded, harnessBridge } = makeHarnessHost();
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} onStarted={() => undefined} onClose={() => undefined} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} onStarted={() => undefined} onClose={() => undefined} />),
     );
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "claude");
@@ -600,14 +612,14 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
   });
 
   it("resets Session IDs on Counsel removal and host switch, and preserves them across a same-host reconnect", async () => {
-    const { sixBridge } = makeSixHarnessHost();
+    const { harnessBridge } = makeHarnessHost();
     const hostA = hostNamed("host-a");
     const hostB = hostNamed("host-b");
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
     );
     set(field(page, "Harness for the Chief"), "muse");
     set(field(page, "Session ID for the Chief"), "019bca22-aaaa-7bbb-8ccc-dddddddddddd");
@@ -627,24 +639,24 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
 
     // Brief disconnect and reconnect to the SAME host preserves Session IDs.
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} host={undefined} onStarted={() => undefined} onClose={() => undefined} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} host={undefined} onStarted={() => undefined} onClose={() => undefined} />),
     );
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} host={hostA} onStarted={() => undefined} onClose={() => undefined} />),
     );
     expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("019bca22-aaaa-7bbb-8ccc-dddddddddddd");
     expect((field(page, "Session ID for Counsel 1") as HTMLInputElement).value).toBe("devin_session-42");
 
     // Switching to a DIFFERENT host resets every seat's Session ID.
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} host={hostB} onStarted={() => undefined} onClose={() => undefined} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} host={hostB} onStarted={() => undefined} onClose={() => undefined} />),
     );
     expect((field(page, "Session ID for the Chief") as HTMLInputElement).value).toBe("");
     expect((field(page, "Session ID for Counsel 1") as HTMLInputElement).value).toBe("");
   });
 
   it("defers syntax feedback until blur/submit and surfaces host validation refusals cleanly without clearing the form", async () => {
-    const { recorded, sixBridge } = makeSixHarnessHost(() => ({
+    const { recorded, harnessBridge } = makeHarnessHost(() => ({
       kind: "error",
       code: "refused",
       message: "chief: Muse session 019bca22-aaaa-7bbb-8ccc-dddddddddddd belongs to /work/other, not /work/p",
@@ -654,7 +666,7 @@ describe("optional Session ID on New Project across all 6 harnesses", () => {
     document.body.append(page);
     root = createRoot(page);
     await act(async () =>
-      root?.render(<NewProjectDialog bridge={sixBridge} onStarted={() => undefined} onClose={() => (closed = true)} />),
+      root?.render(<NewProjectDialog bridge={harnessBridge} onStarted={() => undefined} onClose={() => (closed = true)} />),
     );
     set(field(page, "directory"), "/work/p");
     set(field(page, "name"), "My App");

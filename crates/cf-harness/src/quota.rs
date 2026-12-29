@@ -104,6 +104,7 @@ pub const CAPABILITY_MATRIX: &[QuotaCapabilitySpec] = &[
     unsupported("pi"),
     unsupported("devin"),
     unsupported("muse"),
+    unsupported("grok"),
 ];
 
 #[cfg(test)]
@@ -120,7 +121,7 @@ mod tests {
             let expected = match id {
                 "codex" | "agy" => QuotaSupport::ActivePoll,
                 "claude" => QuotaSupport::PassiveLive,
-                "pi" | "devin" | "muse" => QuotaSupport::Unsupported,
+                "pi" | "devin" | "muse" | "grok" => QuotaSupport::Unsupported,
                 _ => panic!("missing quota policy for {id}"),
             };
             assert_eq!(spec.support, expected);

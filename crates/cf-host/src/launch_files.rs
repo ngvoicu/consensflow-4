@@ -393,26 +393,28 @@ mod tests {
     }
 
     #[test]
-    fn codex_and_claude_launch_argv_stay_safely_within_os_bounds() {
+    fn codex_claude_and_grok_launch_argv_stay_safely_within_os_bounds() {
         // A launch's whole command line stays within `ARGV_SAFE_BOUND` (`A2-05`, `#40`), every role
         // at its longest with both blocks of the user's rules full, in both channels
         // (`GR-06`). Rules a person writes leave Codex briefed on its command line; rules of only
         // quotes, backslashes and line ends, which TOML doubles, may leave its brief off, for the
-        // first inbox to give. Claude Code is handed a file, briefed either way.
-        use cf_harness::{argv_bytes, Claude, Codex, Harness, ARGV_SAFE_BOUND};
+        // first inbox to give. Claude Code is handed a file, and Grok Build the text as it is: both are
+        // briefed either way.
+        use cf_harness::{argv_bytes, Claude, Codex, Grok, Harness, ARGV_SAFE_BOUND};
         let (server, env) = board_server();
         let mut longest = std::collections::BTreeMap::new();
         let mut past = 0;
         for (kind, rules) in rules_kinds() {
             for (role, channel, brief) in worst_briefs(&rules) {
                 let launch = member_launch(role.role(), &brief, &server, &env);
-                for harness in [&Codex as &dyn Harness, &Claude as &dyn Harness] {
+                for harness in [&Codex as &dyn Harness, &Claude, &Grok] {
                     let spec = harness.launch(&launch);
                     let bytes = argv_bytes(&spec.program, &spec.args);
                     let at = format!("{} {kind} {role:?} {channel:?}: {bytes} bytes", harness.id());
                     assert!(bytes <= ARGV_SAFE_BOUND, "{at}");
                     let instructions = spec.args.iter().any(|arg| arg.starts_with("developer_instructions="));
                     assert_eq!(instructions, harness.id() == "codex" && spec.briefed, "{at}");
+                    assert_eq!(spec.args.contains(&brief), harness.id() == "grok", "{at}");
                     if spec.briefed {
                         let most = longest.entry((harness.id(), kind, format!("{channel:?}"))).or_insert(0);
                         *most = (*most).max(bytes);

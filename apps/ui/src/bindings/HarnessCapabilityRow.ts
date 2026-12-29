@@ -6,6 +6,6 @@ import type { HarnessEffectiveIntegration } from "./HarnessEffectiveIntegration"
 import type { HarnessNativeSource } from "./HarnessNativeSource";
 
 /**
- * One row in the host's 6-harness × 2-capability (12-row) status table.
+ * One row in the host's 7-harness × 2-capability (14-row) status table.
  */
 export type HarnessCapabilityRow = { harness: string, capability: CapabilityKind, chosen: CapabilityMode, effectiveIntegration: HarnessEffectiveIntegration, machineLabel: string, state: HarnessCapabilityState, reason: string, remediation?: string, needsRelaunch: boolean, detectedConflicts: Array<string>, nativeSources?: Array<HarnessNativeSource>, };

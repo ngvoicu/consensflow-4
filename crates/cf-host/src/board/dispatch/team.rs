@@ -80,7 +80,9 @@ impl BoardRuntime {
         }
     }
 
-    /// Changes what a member is called and runs on, where nothing under way is in the way of it.
+    /// Changes what a member is called and runs on, where nothing under way is in the way of it. A
+    /// Chief or Counsel whose conversation cannot go on with a new model or effort is handed over to a
+    /// new one on it, by a Switch that waits for its terminal to rest.
     fn member_change(
         &self,
         on: &OnProject<'_>,
@@ -194,9 +196,97 @@ impl BoardRuntime {
             model_name: model_name.as_deref(),
             args: &args,
         };
-        let member = self.change_member(caller, project, &name, new_name.as_deref(), &runs, changes)?;
+        let new_name = new_name.as_deref();
+        let member = match was.as_ref().filter(|was| was.standing()) {
+            Some(was) => self.change_standing_member(on, was, new_name, runs, changes)?,
+            None => self.change_member(caller, project, &name, new_name, &runs, changes)?,
+        };
         warn_err("dispatch_change", board.dispatch_all_free_slots(project.id));
         Ok(BoardReply::MemberChanged { member: self.member_view(&member, Viewer::Person)? })
+    }
+
+    /// Changes `was`, a Chief or a Counsel, within its harness. Of a Switch to that harness that waits, a
+    /// change to what it goes to leaves it as it is, and one to what the member runs on now takes it
+    /// back; any other takes its place. Where a conversation keeps the model and effort it began with
+    /// ([`cf_harness::Harness::keeps_first_model_when_taken_up`]), others are a Switch, which begins
+    /// another one.
+    fn change_standing_member(
+        &self,
+        on: &OnProject<'_>,
+        was: &Member,
+        new_name: Option<&str>,
+        runs: cf_engine::Runs<'_>,
+        changes: &mut Changes,
+    ) -> Result<Member, BoardError> {
+        let &OnProject { caller, project, .. } = on;
+        let ledger = self.board.ledger();
+        let next = RunsOn::of(&self.harnesses, runs);
+        let now = self.runs_on(was);
+        let waiting = ledger.switch_of(was.id)?.filter(|switch| switch.harness == was.harness);
+        // First, as a Switch may wait to begin another conversation on just what the member runs on.
+        let is_what_waits =
+            waiting.as_ref().is_some_and(|switch| (&switch.model, &switch.effort) == (&next.model, &next.effort));
+        let is_what_it_runs_on = (&now.model, &now.effort) == (&next.model, &next.effort);
+        let in_a_conversation = self.slots().get(&PaneKey::own(was.id)).is_some_and(|slot| slot.live.is_some())
+            || ledger.conversation_of(was.id, None)?.is_some();
+        let keeps_its_first_model =
+            self.harnesses.get(was.harness.as_str()).is_some_and(|harness| harness.keeps_first_model_when_taken_up());
+        let needs_a_switch = keeps_its_first_model && !is_what_it_runs_on && (waiting.is_some() || in_a_conversation);
+        if !is_what_waits && !needs_a_switch {
+            let member = self.change_member(caller, project, &was.name, new_name, &runs, changes)?;
+            if waiting.is_some() {
+                self.drop_waiting_switch(member.id)?;
+            }
+            return Ok(member);
+        }
+        // Its name and arguments now, its model and effort with the Switch.
+        let still = cf_engine::Runs {
+            harness: &was.harness,
+            model: now.model.as_deref(),
+            effort: now.effort.as_deref(),
+            model_name: now.model_name.as_deref(),
+            args: &next.args,
+        };
+        let (member, _) = self.save_change(caller, project, &was.name, new_name, &still, changes)?;
+        if !is_what_waits {
+            let request = cf_ledger::Switch {
+                harness: was.harness.clone(),
+                model: next.model,
+                effort: next.effort,
+                model_name: next.model_name,
+                asked_at_ms: self.board.now(),
+                skip_history: false,
+            };
+            self.switch_once_at_rest(project, member.id, &request)?;
+        }
+        Ok(member)
+    }
+
+    /// Keeps the Switch `request`, to be done as the member's terminal is next at rest
+    /// ([`Self::switch_when_at_rest`]).
+    fn switch_once_at_rest(
+        &self,
+        project: &Project,
+        member_id: i64,
+        request: &cf_ledger::Switch,
+    ) -> Result<(), BoardError> {
+        let board = &self.board;
+        let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
+        self.rearm_failed_starts(&members);
+        // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
+        // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
+        board.ledger().switch_set(member_id, request)?;
+        warn_err("clear_cooldown_switch", board.clear_cooldown(member_id));
+        self.error_streaks.clear(member_id);
+        // The later of the two acts stands: a change that waited for rest is not made.
+        {
+            let mut slots = self.slots();
+            let slot = slots.entry(PaneKey::own(member_id)).or_default();
+            slot.change_at_rest = false;
+            slot.person_switch.take_if(|switch| !switch.waiting);
+        }
+        self.wake.notify_one();
+        Ok(())
     }
 
     /// Hands a standing member over to a new conversation, on another harness or its own: at once, or
@@ -269,23 +359,7 @@ impl BoardRuntime {
             changes.person_switch = Some(taken);
             None
         } else {
-            let members = board.ledger().members(project.id)?.iter().map(|one| one.id).collect();
-            self.rearm_failed_starts(&members);
-            // Onto what it runs on now, it is a new session on the same runs (`A2-04`): no
-            // refusal, and turn-end waiting, History archiving and `copy_said_soon` stay one.
-            board.ledger().switch_set(member.id, &request)?;
-            warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
-            self.error_streaks.clear(member.id);
-            // The later of the two acts stands: a change that waited for rest is not made.
-            {
-                let mut slots = self.slots();
-                let slot = slots.entry(key).or_default();
-                slot.change_at_rest = false;
-                if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
-                    slot.person_switch = None;
-                }
-            }
-            self.wake.notify_one();
+            self.switch_once_at_rest(project, member.id, &request)?;
             Some(cf_proto::SwitchStart::Deferred)
         };
         let member = board
@@ -587,6 +661,27 @@ impl BoardRuntime {
         runs: &cf_engine::Runs<'_>,
         changes: &mut Changes,
     ) -> Result<Member, BoardError> {
+        let (member, runs_on_another) = self.save_change(caller, project, name, new_name, runs, changes)?;
+        // The later of the two acts stands: a Switch that waited is not done, where what the
+        // member runs on was changed (a Save of its name alone is no such change).
+        if runs_on_another {
+            self.drop_waiting_switch(member.id)?;
+        }
+        self.change_when_at_rest(&member);
+        Ok(member)
+    }
+
+    /// Saves what a member is called and runs on, and says whether what it runs on is another now.
+    /// Changing harness/model/effort also clears any active cooldown (`TEAM-34`).
+    fn save_change(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        new_name: Option<&str>,
+        runs: &cf_engine::Runs<'_>,
+        changes: &mut Changes,
+    ) -> Result<(Member, bool), BoardError> {
         let board = &self.board;
         let was = board.ledger().member_by_name(project.id, name)?;
         let stuck = was.as_ref().map(|was| self.stuck_tasks(was)).transpose()?.unwrap_or_default();
@@ -594,22 +689,22 @@ impl BoardRuntime {
         if !moved.is_empty() {
             changes.moved_tasks.push((member.id, moved));
         }
-        // The later of the two acts stands: a Switch that waited is not done, where what the
-        // member runs on was changed (a Save of its name alone is no such change). Changing
-        // harness/model/effort also clears any active cooldown (`TEAM-34`).
         let on = |member: &Member| (member.harness.clone(), self.runs_on(member));
-        if was.as_ref().map(on) != Some(on(&member)) {
-            board.ledger().switch_clear(member.id)?;
-            if let Some(slot) = self.slots().get_mut(&PaneKey::own(member.id)) {
-                if slot.person_switch.as_ref().is_some_and(|ps| !ps.waiting) {
-                    slot.person_switch = None;
-                }
-            }
+        let runs_on_another = was.as_ref().map(on) != Some(on(&member));
+        if runs_on_another {
             board.ledger().member_cooldown_clear(member.id)?;
             self.error_streaks.clear(member.id);
         }
-        self.change_when_at_rest(&member);
-        Ok(member)
+        Ok((member, runs_on_another))
+    }
+
+    /// Takes back the Switch that waits for the member's terminal to rest, if one does.
+    fn drop_waiting_switch(&self, member_id: i64) -> Result<(), BoardError> {
+        self.board.ledger().switch_clear(member_id)?;
+        if let Some(slot) = self.slots().get_mut(&PaneKey::own(member_id)) {
+            slot.person_switch.take_if(|switch| !switch.waiting);
+        }
+        Ok(())
     }
 
     /// The person's act, or a routine that waits for them now, lets these members' terminals that

@@ -5,7 +5,7 @@
 //! read. Everything an adapter passes is added for the one launch: none of the person's own
 //! harness settings are written. As ConsensFlow 3 does, so that no team member stops at a
 //! question nobody watches, each launch trusts the project's folder where the harness lets a
-//! launch say so (Codex, Pi, Devin, Muse Code, agy), and starts the harness in its own mode for
+//! launch say so (Codex, Pi, Devin, Muse Code, agy, Grok Build), and starts the harness in its own mode for
 //! acting without asking first (all but Pi, which asks nothing). Always: ConsensFlow 4 has no
 //! "ask before acting", and a member's own argument that would make it ask, or undo the
 //! folder's trust, is dropped before the launch ([`pick::PickFlags::fixed`]).
@@ -20,6 +20,7 @@ pub mod claude;
 pub mod codex;
 pub mod devin;
 mod external_session;
+pub mod grok;
 mod hook;
 pub mod models;
 pub mod muse;
@@ -37,13 +38,22 @@ pub use claude::Claude;
 pub use codex::Codex;
 pub use devin::Devin;
 pub use external_session::validate_external_session_id;
+pub use grok::Grok;
 pub use muse::Muse;
 pub use own_read::OwnRead;
 pub use pi::Pi;
 
 /// Every harness there is an adapter for.
 pub fn all() -> Vec<Arc<dyn Harness>> {
-    vec![Arc::new(Claude), Arc::new(Codex), Arc::new(Pi), Arc::new(Devin), Arc::new(Muse), Arc::new(Agy)]
+    vec![
+        Arc::new(Claude),
+        Arc::new(Codex),
+        Arc::new(Pi),
+        Arc::new(Devin),
+        Arc::new(Muse),
+        Arc::new(Agy),
+        Arc::new(Grok),
+    ]
 }
 
 /// Looks up a built-in harness adapter by its short id.
@@ -401,7 +411,7 @@ pub enum DeliveryDoor {
     },
 }
 
-/// How the harness's status is read. All six report it themselves (OSC 7501); what differs
+/// How the harness's status is read. The adapters use OSC 7501. What differs
 /// is how long a harness must stay idle before it is taken to be idle, and how long its first
 /// turn may take to begin. Where a harness sends none of its own on a system (Muse Code on
 /// Windows), the host follows its status in its record instead, until it sends one
@@ -601,7 +611,7 @@ pub trait Harness: Send + Sync {
     /// Where the harness sends no status of its own (OSC 7501) on this system: what one line
     /// of its record says of its status. The host then follows the record of the session the
     /// terminal is in ([`Harness::record_at`]), from its end as the terminal starts, until a
-    /// status of its own arrives. None where it sends its own (all six but Muse Code on
+    /// status of its own arrives. None where it sends its own (all but Muse Code on
     /// Windows).
     fn status_in_record(&self) -> Option<StatusInRecord> {
         None
@@ -688,14 +698,23 @@ pub trait Harness: Send + Sync {
     fn keeps_first_role_when_taken_up(&self) -> bool {
         false
     }
+    /// Whether a resumed session keeps its original model and effort. A changed pick then
+    /// needs a new session.
+    fn keeps_first_model_when_taken_up(&self) -> bool {
+        false
+    }
+    /// Maximum bytes in a hook answer before the harness may cut off its contents.
+    fn hook_answer_most(&self) -> usize {
+        session_role::ANSWER_MOST
+    }
     /// Whether the role text a launch brings into each session comes from a hook alone, not from the
     /// harness's own instructions. A hook may never run, and what it gave is gone as the session is
     /// compacted: the host takes the session as told only by a hook that says it was.
     fn tells_role_by_hook(&self) -> bool {
         false
     }
-    /// Why a launch of `member` cannot have the board's hooks, in words for the person
-    /// ([`without_hooks`]); none where it has them.
+    /// Why a launch of `member` cannot have the board's hooks ([`without_hooks`]) or its role brief,
+    /// in words for the person; none where it has them.
     fn launch_warning(&self, _member: &MemberLaunch<'_>) -> Option<String> {
         None
     }
@@ -848,12 +867,11 @@ mod tests {
         }
     }
 
-    /// Codex alone takes up a thread with the role text it began with, though its launch carries the
-    /// brief as it is now (`resume`, 0.177.4).
+    /// Both launches carry today's brief for a later new session in that terminal.
     #[test]
-    fn codex_alone_keeps_its_first_role_text_in_a_conversation_taken_up() {
+    fn codex_and_grok_keep_the_first_role_text_in_a_conversation_taken_up() {
         let keep: Vec<_> = all().iter().filter(|h| h.keeps_first_role_when_taken_up()).map(|h| h.id()).collect();
-        assert_eq!(keep, ["codex"]);
+        assert_eq!(keep, ["codex", "grok"]);
     }
 
     /// A new conversation has the role from its launch, or starts on the board's request to read
@@ -863,7 +881,7 @@ mod tests {
         const BOOT: &str = "Read your role.";
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         let own = |words: &[&str]| words.iter().map(|&word| word.to_owned()).collect::<Vec<String>>();
-        // Past what Codex's command line and Muse Code's hooks carry.
+        // Past what Codex's and Grok's command lines and Muse Code's hooks carry.
         let long = "x".repeat(ARGV_SAFE_BOUND);
         let launch = |harness: &dyn Harness, args: &[String], role_brief: &str, conversation| {
             harness.launch(&MemberLaunch {
@@ -888,6 +906,7 @@ mod tests {
         for (harness, options, prompts) in [
             (&Devin as &dyn Harness, &["--verbosity", "2"][..], &[&["--", "Hi"][..], &["--prompt-file", "hi.txt"]][..]),
             (&Codex, &["-p", "work", "--search"], &[&["--", "Hi"], &["Hi"], &["--image", "a.png"]]),
+            (&Grok, &["--plugin-dir", "folder"], &[&["--", "Hi"], &["Hi"]]),
             (&Muse, &["--preset", "empty", "--worktree"], &[&["--", "Hi"], &["Hi"], &["--unknown", "Hi"]]),
         ] {
             assert!(starts_on(harness, options, new), "{} {options:?}", harness.id());
@@ -950,9 +969,9 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_and_pi_are_started_on_a_name_and_taken_up_by_it() {
+    fn claude_code_pi_and_grok_are_started_on_a_name_and_taken_up_by_it() {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
-        let own = ["--effort".to_owned(), "low".to_owned()];
+        let own = ["--add-dir".to_owned(), "/extra".to_owned()];
         let launched = |harness: &dyn Harness, conversation: Option<Conversation<'_>>| {
             harness.launch(&MemberLaunch {
                 conversation,
@@ -979,6 +998,7 @@ mod tests {
         for (harness, new_as, taken_up_as) in [
             (&claude::Claude as &dyn Harness, "--session-id", "--resume"),
             (&pi::Pi as &dyn Harness, "--session-id", "--session-id"),
+            (&Grok, "--session-id", "--resume"),
         ] {
             let new = launched(harness, Some(Conversation::New { name }));
             assert_eq!(with(&new, new_as).as_deref(), Some(name), "{}", harness.id());
@@ -1121,6 +1141,16 @@ mod tests {
                 ],
             ),
             (
+                &Grok,
+                &[
+                    ("-r previous --fork-session --verbose", "--verbose"),
+                    ("--resume=one --rules old", "--rules old"),
+                    ("-s one --debug", "--debug"),
+                    ("--session-id two --debug", "--debug"),
+                    ("--fork another -c --continue --quiet", "--quiet"),
+                ],
+            ),
+            (
                 &muse::Muse,
                 &[
                     ("resume abc --provider p", "--provider p"),
@@ -1155,7 +1185,7 @@ mod tests {
             vec![("CF4_MEMBER".to_owned(), "pass".to_owned()), ("PATH".to_owned(), "/app:/usr/bin".to_owned())];
         let harnesses = all();
         let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
-        assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
+        assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy", "grok"]);
         for harness in &harnesses {
             // The fullest launch: in a copy, with a model and the board's server, and none of the
             // person's own arguments; once on a new conversation, once taking one up, each as a
@@ -1166,25 +1196,30 @@ mod tests {
             if harness.id() == "pi" {
                 cases.push(Conversation::TakeUpFile { name, path: "/sessions/existing.jsonl" });
             }
+            let mut caps = capabilities::LaunchCapabilities::default();
+            caps.grok.deny_servers.push("browser".to_owned());
             for (conversation, pre_turn) in cases.into_iter().flat_map(|case| [(case, true), (case, false)]) {
-                let spec = harness.launch(&MemberLaunch {
-                    conversation: Some(conversation),
-                    model: Some("m"),
-                    effort: Some("high"),
-                    args: &[],
-                    cwd: Path::new("/copies/demo/T-1"),
-                    launch_dir: Path::new("/launch/w1"),
-                    cf4: Path::new("/bin/cf4"),
-                    agent_env: &agent_env,
-                    mcp: Some(&mcp),
-                    role_brief: "You are a worker.",
-                    board_only_ask: true,
-                    own_settings: crate::OwnSettings::None,
-                    global_settings: crate::OwnSettings::None,
-                    via_batch_shim: false,
-                    pre_turn,
-                    role_boot: Some("Read your role."),
-                });
+                let spec = harness.launch_with_capabilities(
+                    &MemberLaunch {
+                        conversation: Some(conversation),
+                        model: Some("m"),
+                        effort: Some("high"),
+                        args: &[],
+                        cwd: Path::new("/copies/demo/T-1"),
+                        launch_dir: Path::new("/launch/w1"),
+                        cf4: Path::new("/bin/cf4"),
+                        agent_env: &agent_env,
+                        mcp: Some(&mcp),
+                        role_brief: "You are a worker.",
+                        board_only_ask: true,
+                        own_settings: crate::OwnSettings::None,
+                        global_settings: crate::OwnSettings::None,
+                        via_batch_shim: false,
+                        pre_turn,
+                        role_boot: Some("Read your role."),
+                    },
+                    &caps,
+                );
                 // Only Codex's first turn may take minutes to begin (`T-417`).
                 let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };
                 assert_eq!(spec.status.first_turn_within_ms, first_turn, "{}", harness.id());
@@ -1281,6 +1316,7 @@ mod tests {
             ),
             (&muse::Muse, "--effort=high -c reasoning_effort=\"low\"", None, Some("low"), ""),
             (&agy::Agy, "--model gemini-3 --effort max", Some("gemini-3"), Some("max"), ""),
+            (&Grok, "-m alpha --reasoning-effort=high --debug", Some("alpha"), Some("high"), "--debug"),
         ] {
             let read = harness.own_pick(&words(own));
             assert_eq!((read.model.as_deref(), read.effort.as_deref()), (model, effort), "{}: {own}", harness.id());
@@ -1336,6 +1372,12 @@ mod tests {
             ("muse", "--config=managed_hooks_path=\"x\"", &["managed_hooks_path=", "--config"], 1),
             ("devin", "--export --export=x --permission-mode normal", &["--export", "--permission-mode"], 2),
             ("pi", "-na --no-approve --approve", &["--no-approve", "-na", "--approve", "-a"], 1),
+            (
+                "grok",
+                "--rules one --rules=two --trust --permission-mode plan",
+                &["--rules", "--trust", "--permission-mode"],
+                2,
+            ),
         ] {
             let harness = by_id(id).unwrap();
             let kept = harness.own_pick(&words(own)).rest;
@@ -1386,6 +1428,16 @@ mod tests {
                     let agy_log = include_str!("../tests/fixtures/records/agy.jsonl");
                     assert!(harness.record_last_used(agy_log).is_some(), "agy");
                 }
+                "grok" => {
+                    assert_eq!(
+                        at,
+                        Ok(record::RecordAt::Under {
+                            dir: place.env.home.join(".grok/agent-host/projects"),
+                            depth: 3,
+                            path_ends_with: format!("/agent-transcripts/{name}/{name}.jsonl"),
+                        })
+                    );
+                }
                 // Its export, beside the terminal's launch folder: none where no folder is named.
                 // What model it ran on is not read.
                 id => {
@@ -1421,9 +1473,9 @@ mod tests {
     }
 
     #[test]
-    fn all_six_adapters_satisfy_uniform_registry_contract() {
+    fn all_adapters_satisfy_uniform_registry_contract() {
         let adapters = all();
-        assert_eq!(adapters.len(), 6);
+        assert_eq!(adapters.len(), 7);
         for harness in adapters {
             let meta = harness.meta();
             assert_eq!(meta.id, harness.id());
@@ -1432,7 +1484,7 @@ mod tests {
             assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
             assert_eq!(
                 meta.capabilities.can_generate_images,
-                matches!(meta.id, "codex" | "agy" | "muse"),
+                matches!(meta.id, "codex" | "agy" | "muse" | "grok"),
                 "{}",
                 meta.id
             );
@@ -1447,7 +1499,7 @@ mod tests {
             assert_eq!(meta.asks_folder_trust, meta.id == "claude", "{}", meta.id);
             let login: &[&str] = match meta.id {
                 "claude" => &["auth", "login"],
-                "codex" | "muse" => &["login"],
+                "codex" | "muse" | "grok" => &["login"],
                 "devin" => &["--process-model", "in-process", "auth", "login"],
                 _ => &[],
             };

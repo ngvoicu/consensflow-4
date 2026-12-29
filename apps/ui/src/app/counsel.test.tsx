@@ -385,7 +385,7 @@ describe("Copy to Counsel, with five Counsels", () => {
 });
 
 describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and Switch", () => {
-  const ALL_SIX = [
+  const WITH_SESSION_ID = [
     { id: "claude", displayName: "Claude Code", sample: "0d6f4f3e-1111-4222-8333-444455556666" },
     { id: "codex", displayName: "Codex", sample: "019bca11-1234-7abc-8000-0123456789ab" },
     { id: "agy", displayName: "Antigravity", sample: "11111111-2222-4333-8444-555555555555" },
@@ -393,8 +393,10 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     { id: "devin", displayName: "Devin", sample: "devin_session-42" },
     { id: "muse", displayName: "Muse Code", sample: "019bca22-aaaa-7bbb-8ccc-dddddddddddd" },
   ] as const;
+  /** A session of its own begun outside ConsensFlow cannot be continued. */
+  const GROK = { id: "grok", displayName: "Grok Build" } as const;
 
-  function makeSixHost(onAdd?: (call: Extract<BoardCall, { call: "memberAdd" }>) => HostResponse) {
+  function makeHarnessHost(onAdd?: (call: Extract<BoardCall, { call: "memberAdd" }>) => HostResponse) {
     const calls: BoardCall[] = [];
     const bridge: Bridge = {
       onEvent: () => () => undefined,
@@ -406,7 +408,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: ALL_SIX.map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy", canGenerateVideos: h.id === "muse" })),
+              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy", canGenerateVideos: h.id === "muse" })),
             },
           };
         }
@@ -465,8 +467,8 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     });
   };
 
-  it("shows Session ID on Hire Counsel across all 6 harnesses, trims payload, omits blank, and resets on harness/host switch", async () => {
-    const { calls, bridge } = makeSixHost();
+  it("shows Session ID on Hire Counsel for every harness but Grok Build, trims payload, omits blank, and resets on harness/host switch", async () => {
+    const { calls, bridge } = makeHarnessHost();
     const board: BoardView = {
       project: { slug: "p", name: "Proj", dir: "/work/p", description: null, paused: false },
       members: [makeMember("chief", "chief"), makeMember("w1", "worker")],
@@ -481,7 +483,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
       <ProjectSettingsDialog bridge={bridge} board={board} host={hostA} onChanged={() => undefined} onClose={() => undefined} />,
     );
 
-    // Open Hire Counsel: visible across all 6 harnesses (including Muse), no Fork toggle, resets on harness switch.
+    // Open Hire Counsel: visible for the 6 harnesses that continue a session, no Fork toggle, resets on harness switch.
     const hireBtn = () => [...page.querySelectorAll<HTMLButtonElement>(".leader-empty button")].find((b) => b.textContent === "Hire Counsel")!;
     await act(async () => hireBtn().click());
     const harnessSelect = () => page.querySelector<HTMLSelectElement>('select[aria-label="Harness for the new team member"]')!;
@@ -492,12 +494,19 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
     expect(page.querySelector(".staff-add")?.textContent).not.toMatch(/\bfork\b/i);
     expect(page.querySelector(".session-id-hint")?.textContent).toMatch(/pre-CF4 history/i);
 
-    for (const h of ALL_SIX) {
+    for (const h of WITH_SESSION_ID) {
       setField(harnessSelect(), h.id);
       expect(sessionInput().disabled, h.id).toBe(false);
       expect(sessionInput().value, `reset on switch to ${h.id}`).toBe("");
       setField(sessionInput(), `  ${h.sample}  `);
     }
+
+    // Grok Build shows no field, and the ID typed for the harness before it is gone.
+    setField(harnessSelect(), GROK.id);
+    expect(page.querySelector(".session-id-field")).toBeNull();
+    setField(harnessSelect(), "muse");
+    expect(sessionInput().value).toBe("");
+    setField(sessionInput(), "019bca22-aaaa-7bbb-8ccc-dddddddddddd");
 
     // Host switch resets the in-progress Session ID.
     await act(async () =>
@@ -534,7 +543,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
   });
 
   it("never shows Session ID on worker hire, member edits, or SwitchDialog", async () => {
-    const { bridge } = makeSixHost();
+    const { bridge } = makeHarnessHost();
     const chief = makeMember("chief", "chief");
     const counsel = makeMember("counsel", "counsel");
     const worker = makeMember("w1", "worker");
@@ -585,7 +594,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
   });
 
   it("blocks invalid syntax on submit and displays host refusal in place without clearing Hire Counsel", async () => {
-    const { calls, bridge } = makeSixHost(() => ({
+    const { calls, bridge } = makeHarnessHost(() => ({
       kind: "error",
       code: "refused",
       message: "Pi session 'missing-pi-session' was not found for /work/p",

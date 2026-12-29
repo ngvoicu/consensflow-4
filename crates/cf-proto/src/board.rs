@@ -764,12 +764,23 @@ pub enum BoardLinkAction {
 }
 
 /// A Switch saved for after the member's turn, with why it is waiting (`SW-02`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PendingSwitchView {
     /// What the member is to run on once the Switch executes ("pi (openai/gpt-5.6-luna · low)").
     pub to: String,
+    /// The same, each on its own: the harness, the model as the harness's list names it, and the
+    /// effort. An older host leaves them out; no model or effort is the harness's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort: Option<String>,
     /// Whether the Switch skips writing a hand-over (`Start fresh`).
     pub skip_history: bool,
     /// Why the terminal is not yet at rest, when it is waiting on something.
@@ -1656,8 +1667,8 @@ pub enum BoardCall {
     /// `told`, that revision is said to have been handed on, and the session has it from then on.
     /// `starts`: a session starts, and is given its role brief itself; as a turn starts it is told
     /// where to read that. `compacted`: the session was just compacted, and holds only what its harness
-    /// brings into it: the whole team is given again. Marks nothing read and changes nothing on the
-    /// board: only looks.
+    /// brings into it: the whole team is given again. `ends`: as a turn ends, give only the role
+    /// and rules the session lacks. Marks nothing read and changes nothing on the board: only looks.
     TeamNews {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1668,6 +1679,9 @@ pub enum BoardCall {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         starts: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        ends: bool,
     },
     /// The harness of a member that takes tasks asks, by its own hook between the tool calls of a
     /// turn, how many messages wait for it (`m-8191`), and whether it is to read its role brief. Only
@@ -2853,7 +2867,7 @@ pub(crate) mod tests {
             BoardCall::Inbox,
             BoardCall::ForYou,
             BoardCall::Started,
-            BoardCall::TeamNews { told: None, compacted: false, starts: false },
+            BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false },
             BoardCall::MidTurnCheck,
             BoardCall::LogPage {
                 task_id: None,
@@ -3272,23 +3286,27 @@ pub(crate) mod tests {
     /// it; its revision is a word, so that no reader loses a digit of it. Only looks, either way.
     #[test]
     fn team_news_is_asked_and_told_by_its_revision_and_only_looks() {
-        let asked = BoardCall::TeamNews { told: None, compacted: false, starts: false };
+        let asked = BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false };
         let wire = serde_json::json!({"call": "teamNews"});
         assert_eq!(serde_json::to_value(&asked).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), asked);
-        let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false };
+        let compacted = BoardCall::TeamNews { told: None, compacted: true, starts: false, ends: false };
         let wire = serde_json::json!({"call": "teamNews", "compacted": true});
         assert_eq!(serde_json::to_value(&compacted).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), compacted);
-        let starting = BoardCall::TeamNews { told: None, compacted: true, starts: true };
+        let starting = BoardCall::TeamNews { told: None, compacted: true, starts: true, ends: false };
         let wire = serde_json::json!({"call": "teamNews", "compacted": true, "starts": true});
         assert_eq!(serde_json::to_value(&starting).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), starting);
-        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()), compacted: false, starts: false };
+        let ending = BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: true };
+        let wire = serde_json::json!({"call": "teamNews", "ends": true});
+        assert_eq!(serde_json::to_value(&ending).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), ending);
+        let told = BoardCall::TeamNews { told: Some("00ab".to_owned()), compacted: false, starts: false, ends: false };
         let wire = serde_json::json!({"call": "teamNews", "told": "00ab"});
         assert_eq!(serde_json::to_value(&told).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), told);
-        for call in [asked, compacted, starting, told] {
+        for call in [asked, compacted, starting, ending, told] {
             assert!(call.is_read_only() && !call.is_durable_mutation(), "{call:?}");
         }
         let news = BoardReply::TeamNews { news: Some("Your team".to_owned()), revision: Some("00ab".to_owned()) };
@@ -4353,7 +4371,7 @@ pub(crate) mod tests {
     fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (33, 33));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (34, 34));
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,
                           "harness":"pi","model":null,"effort":null,"read":null,"args":[]});
@@ -4400,17 +4418,27 @@ pub(crate) mod tests {
         assert_eq!(from_value::<BoardCall>(call_wire).unwrap(), call);
         assert!(!call.is_durable_mutation() && !call.is_read_only());
 
-        // `PendingSwitchView` omits `waitingOn` when `None` and round-trips when populated.
-        let bare =
-            PendingSwitchView {
-                to: "pi (openai/gpt-5.6-luna · low)".to_owned(), skip_history: true, waiting_on: None
-            };
+        // `PendingSwitchView` omits what is `None` and round-trips when populated.
+        let bare = PendingSwitchView {
+            to: "pi (openai/gpt-5.6-luna · low)".to_owned(),
+            skip_history: true,
+            ..Default::default()
+        };
         let bare_wire = json!({"to": "pi (openai/gpt-5.6-luna · low)", "skipHistory": true});
         assert_eq!(to_value(&bare).unwrap(), bare_wire);
         assert_eq!(from_value::<PendingSwitchView>(bare_wire).unwrap(), bare);
-        let waiting = PendingSwitchView { waiting_on: Some("working".to_owned()), ..bare.clone() };
+        let waiting = PendingSwitchView {
+            harness: Some("pi".to_owned()),
+            model: Some("openai/gpt-5.6-luna".to_owned()),
+            effort: Some("low".to_owned()),
+            waiting_on: Some("working".to_owned()),
+            ..bare.clone()
+        };
         let waiting_wire = json!({
             "to": "pi (openai/gpt-5.6-luna · low)",
+            "harness": "pi",
+            "model": "openai/gpt-5.6-luna",
+            "effort": "low",
             "skipHistory": true,
             "waitingOn": "working"
         });
@@ -4418,7 +4446,9 @@ pub(crate) mod tests {
         assert_eq!(from_value::<PendingSwitchView>(waiting_wire).unwrap(), waiting);
         let pending_ts = PendingSwitchView::decl(&config);
         assert!(pending_ts.contains("skipHistory: boolean"), "{pending_ts}");
-        assert!(pending_ts.contains("waitingOn?: string"), "{pending_ts}");
+        for optional in ["harness", "model", "effort", "waitingOn"] {
+            assert!(pending_ts.contains(&format!("{optional}?: string")), "{pending_ts}");
+        }
 
         // A `MemberView` payload without `atRest` or `pendingSwitch` defaults cleanly.
         let legacy = json!({

@@ -55,7 +55,7 @@ globalThis.ResizeObserver ??= class {
 
 const NOW = new Date(2026, 11, 20, 15, 0, 0).getTime();
 
-const SIX_CAPABILITIES: QuotaCapabilityView[] = [
+const ALL_CAPABILITIES: QuotaCapabilityView[] = [
   {
     harness: "codex",
     displayName: "Codex",
@@ -110,6 +110,15 @@ const SIX_CAPABILITIES: QuotaCapabilityView[] = [
     windows: "None",
     freshnessRule: "Always unknown",
   },
+  {
+    harness: "grok",
+    displayName: "Grok Build",
+    support: "unsupported",
+    source: "No verified quota reader",
+    accountModes: "Unknown for all modes",
+    windows: "None",
+    freshnessRule: "Always unknown",
+  },
 ];
 
 function makeSource(over: Partial<QuotaSourceView> = {}): QuotaSourceView {
@@ -140,7 +149,7 @@ function makeSource(over: Partial<QuotaSourceView> = {}): QuotaSourceView {
 function makeStatus(sources: QuotaSourceView[], updatedAtMs = NOW): QuotaStatusView {
   return {
     sources,
-    capabilities: SIX_CAPABILITIES,
+    capabilities: ALL_CAPABILITIES,
     updatedAtMs,
   };
 }
@@ -481,7 +490,7 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
     return { bridge, requests, current: () => view };
   }
 
-  it("starts disabled by default, verifies 80% and 90% boundaries, validates 1..99 without echoing input, and renders 6-harness matrix", async () => {
+  it("starts disabled by default, verifies 80% and 90% boundaries, validates 1..99 without echoing input, and renders 7-harness matrix", async () => {
     const codex79 = makeSource({ scopeKey: "codex:below", label: "Codex Below", usedPct: 79, threshold: { scopeKey: "codex:below", enabled: false, thresholdPct: 80 } });
     const codex80 = makeSource({ scopeKey: "codex:at", label: "Codex At", usedPct: 80, threshold: { scopeKey: "codex:at", enabled: false, thresholdPct: 80 } });
     const codex81 = makeSource({ scopeKey: "codex:above", label: "Codex Above", usedPct: 81, threshold: { scopeKey: "codex:above", enabled: false, thresholdPct: 80 } });
@@ -532,11 +541,12 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
     );
     await settle();
 
-    // All 6 harnesses appear in the read-only capability matrix.
+    // All 7 harnesses appear in the read-only capability matrix.
     const matrixRows = [...page.querySelectorAll<HTMLTableRowElement>(".quota-matrix tbody tr")];
-    expect(matrixRows.map((row) => row.dataset.harness)).toEqual(["codex", "agy", "claude", "pi", "devin", "muse"]);
+    expect(matrixRows.map((row) => row.dataset.harness)).toEqual(["codex", "agy", "claude", "pi", "devin", "muse", "grok"]);
     expect(page.querySelector(".quota-matrix")?.textContent).toContain("Antigravity");
     expect(page.querySelector(".quota-matrix")?.textContent).toContain("Muse Code");
+    expect(page.querySelector(".quota-matrix")?.textContent).toContain("Grok Build");
 
     // API-key / unsupported source renders no threshold form and explains why.
     const apiCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="codex:apikey"]')!;

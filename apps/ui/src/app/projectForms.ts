@@ -399,11 +399,13 @@ export interface MemberDraft {
 export const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], role: "worker", tier: "" });
 
 export function draftOf(member: MemberView): MemberDraft {
+  // A Switch that waits on its own harness is the pick made last: what it runs on now, sent again, would take it back.
+  const waiting = member.pendingSwitch?.harness === member.harness ? member.pendingSwitch : null;
   return {
     name: member.name,
     harness: member.harness,
-    model: member.modelName ?? member.model ?? "",
-    effort: member.effort ?? "",
+    model: (waiting ? waiting.model : (member.modelName ?? member.model)) ?? "",
+    effort: (waiting ?? member).effort ?? "",
     read: null,
     args: member.args,
     role: slotRoleOf(member.role) ?? "worker",
@@ -439,6 +441,11 @@ const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 const ASCII_PRINTABLE = /^[\x20-\x7e]+$/;
 const PI_SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
 const DEVIN_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Whether a session begun outside ConsensFlow can be continued. One of Grok Build's never runs ConsensFlow's hooks, so the host refuses it. */
+export function continuesOutsideSessions(harness: string): boolean {
+  return harness !== "grok";
+}
 
 /** Format placeholder for a harness's optional Session ID field. */
 export function sessionIdPlaceholder(harness: string): string {
