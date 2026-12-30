@@ -38,7 +38,7 @@ import { WorkspaceColumns } from "./window/WorkspaceColumns";
 
 /**
  * The window: projects sidebar on the left and a resizable, collapsible workspace:
- *   [Counsel (0..5)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
+ *   [Counsel (0..10)] | [Chief (always)] | [Board (always)] | [Terminals (closed until clicked)]
  * What it knows and does is in the hooks of `window/`, one for each concern; here they are put together.
  */
 export function App({

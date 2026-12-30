@@ -58,15 +58,15 @@ fn a_project_starts_with_one_chief_whoever_else_is_on_its_team() {
         )
         .unwrap();
     assert_eq!(board.ledger().chief(project.id).unwrap().as_ref(), members.first());
-    // Up to 5 Counsels total; the 6th returns SlotTaken.
+    // Up to 10 Counsels total; the 11th returns SlotTaken.
     let add_counsel = |n: usize| {
         let (name, pass) = (format!("counsel{n}"), format!("p-c{n}"));
         board.member_add(&you, &project, &name, MemberRole::Counsel, "pi", None, &[], &pass)
     };
-    for n in 1..=5 {
+    for n in 1..=10 {
         add_counsel(n).unwrap();
     }
-    assert_eq!(add_counsel(6).unwrap_err().code(), "slot-taken");
+    assert_eq!(add_counsel(11).unwrap_err().code(), "slot-taken");
 }
 
 #[test]

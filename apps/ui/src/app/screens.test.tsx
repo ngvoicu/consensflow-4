@@ -694,18 +694,23 @@ describe("a project's menu and its dialogs", () => {
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel", "Add Consensus Coordinator"]);
     expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Add a worker" || one.textContent === "Suggest a team")).toBe(false);
-    // Up to 5 Counsels are allowed: a fifth is still offered at four, and with 5 hired the Counsel empty well hides.
+    // Up to 10 Counsels are allowed: a tenth is still offered at nine, and with 10 hired the Counsel empty well hides.
     const counsels = (count: number) =>
       drawn(
         <ProjectSettingsDialog
           bridge={bridge}
-          board={board([chief(), ...["c1", "c2", "c3", "c4", "c5"].slice(0, count).map((name) => member(name, { role: "counsel", tier: null }))])}
+          board={board([
+            chief(),
+            ...["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"]
+              .slice(0, count)
+              .map((name) => member(name, { role: "counsel", tier: null })),
+          ])}
           onChanged={nothing}
           onClose={nothing}
         />,
       );
-    expect(texts(counsels(4), ".leader-empty")).toEqual(["Counsel (4/5)Hire Counsel", "Consensus (optional)Add Consensus Coordinator"]);
-    expect(texts(counsels(5), ".leader-empty button")).toEqual(["Add Consensus Coordinator"]);
+    expect(texts(counsels(9), ".leader-empty")).toEqual(["Counsel (9/10)Hire Counsel", "Consensus (optional)Add Consensus Coordinator"]);
+    expect(texts(counsels(10), ".leader-empty button")).toEqual(["Add Consensus Coordinator"]);
   });
 
   it("asks for a new project's folder, mandatory Chief + optional Counsels, and all seven taking roles below", () => {
@@ -716,7 +721,7 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     expect(page.querySelector(".folder-pick button")).toBeNull();
     expect(texts(page, "legend")).toEqual(["Leadership", "Team slots"]);
-    // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/5).
+    // Mandatory Chief cannot be removed; Counsel empty well offers Hire Counsel (0/10).
     expect(page.querySelector(".leader-card[data-role='chief'] .slot-fire")).toBeNull();
     expect(texts(page, ".leader-empty button")).toEqual(["Hire Counsel", "Add Consensus Coordinator"]);
     // Team slots open in one uniform 7-role × 4-tier table, with zero tier-less bands.

@@ -1250,7 +1250,7 @@ fn the_advisor_role_is_refused_everywhere_with_where_its_work_went_and_stays_a_n
     let roles_said = USAGE.lines().filter(|line| line.contains("architect")).collect::<Vec<_>>().join("\n");
     assert!(roles_said.contains("Architect / Advisor"), "{roles_said}");
     assert!(!roles_said.contains("architect, advisor"), "{roles_said}");
-    assert!(USAGE.contains("counsel (your read-only advisor; up to 5)"));
+    assert!(USAGE.contains("counsel (your read-only advisor; up to 10)"));
 }
 
 /// `[OE-09]`: `cf4 rules resolve` is removed; rules commands stay person-only (never exposed as

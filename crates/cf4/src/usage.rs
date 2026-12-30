@@ -124,7 +124,7 @@ For Counsel
                   --members <c1[,c2...]>
                   [--days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA>]
                   [--coordinated] [--timeout <minutes>]
-                                      propose a routine that asks one to five Counsels. It is
+                                      propose a routine that asks one to ten Counsels. It is
                                       always saved off and comes to the person's Inbox: only the
                                       person turns it on. Without --days, --times and --timezone,
                                       all three, it is on demand and runs only when the person
@@ -319,7 +319,7 @@ You only, from a terminal of your own
                                       --full walks every page back to the start)
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
-                                      role: chief, counsel (your read-only advisor; up to 5), worker (the default),
+                                      role: chief, counsel (your read-only advisor; up to 10), worker (the default),
                                       frontend, architect (Architect / Advisor), reviewer,
                                       tester, designer (image designer), video (video designer).
                                       Worker does the work: code with its tests, writing, analysis.

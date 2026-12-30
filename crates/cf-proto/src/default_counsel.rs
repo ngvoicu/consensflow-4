@@ -80,7 +80,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_holds_five_counsels_beside_the_coordinator_and_no_sixth() {
+    fn it_holds_ten_counsels_beside_the_coordinator_and_no_eleventh() {
         let counsel = |n: usize| DefaultCounselSpec {
             name: format!("c{n}"),
             harness: "claude".to_owned(),
@@ -97,9 +97,9 @@ mod tests {
             model_name: None,
             args: Vec::new(),
         };
-        let mut config = DefaultCounsel { coordinator: Some(coordinator), counsels: (1..=5).map(counsel).collect() };
+        let mut config = DefaultCounsel { coordinator: Some(coordinator), counsels: (1..=10).map(counsel).collect() };
         assert_eq!(config.check(), Ok(()));
-        config.counsels.push(counsel(6));
-        assert_eq!(config.check(), Err("the Default Counsel holds at most 5 Counsels, not 6".to_owned()));
+        config.counsels.push(counsel(11));
+        assert_eq!(config.check(), Err("the Default Counsel holds at most 10 Counsels, not 11".to_owned()));
     }
 }

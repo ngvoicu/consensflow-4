@@ -141,11 +141,11 @@ fn missing_record_resets_silently_without_note_for_standing_seat_and_after() {
     assert!(member_shown(&scene, "w1").note.is_none());
 }
 
-/// (g) Multi-Counsel (`0..=5`) isolation: 5 Counsels all start unasked, a 6th refused, cross-read
+/// (g) Multi-Counsel (`0..=10`) isolation: 10 Counsels all start unasked, an 11th refused, cross-read
 /// `history` refused, `screen` refused for any member (only the user), board hides sibling
 /// Counsels, `say` allowed only to `person` (ungated) or `chief` (gated).
 #[test]
-fn five_counsels_are_isolated_and_draft_only_to_chief() {
+fn ten_counsels_are_isolated_and_draft_only_to_chief() {
     let scene = Scene::bare_new(Door::TypedLine);
     // The Chief's first turn waits at this pipe, and reads its inbox once the test has written to
     // it. The test holds both ends: neither side waits for the other to open it, and a test that
@@ -156,14 +156,25 @@ fn five_counsels_are_isolated_and_draft_only_to_chief() {
     let reads_when_let = format!("read -r go < '{}' && cf4 --json inbox > '{}'", pipe.display(), scene.o("chief-read"));
     scene.start_chief(&[&reads_when_let]);
     scene.member("w1", "worker", &[]);
-    let counsels = ["counsel1", "counsel2", "counsel3", "counsel4", "counsel5"];
+    let counsels = [
+        "counsel1",
+        "counsel2",
+        "counsel3",
+        "counsel4",
+        "counsel5",
+        "counsel6",
+        "counsel7",
+        "counsel8",
+        "counsel9",
+        "counsel10",
+    ];
     for name in counsels {
         scene.member(name, "counsel", &["cf4 inbox > /dev/null"]);
     }
 
-    wait(10, "all five counsels live", || counsels.iter().all(|name| member_shown(&scene, name).running));
-    let sixth = scene.cf4_fails(&["team", "add", "counsel6", "--role", "counsel", "--harness", "scripted"]);
-    assert!(sixth.contains("a project has at most 5 Counsel"), "{sixth}");
+    wait(15, "all ten counsels live", || counsels.iter().all(|name| member_shown(&scene, name).running));
+    let eleventh = scene.cf4_fails(&["team", "add", "counsel11", "--role", "counsel", "--harness", "scripted"]);
+    assert!(eleventh.contains("a project has at most 10 Counsel"), "{eleventh}");
 
     // counsel1 CAN read chief's history, CANNOT read counsel2's history; `screen` is the
     // person's alone, refused for any member on any target.
@@ -191,10 +202,10 @@ fn five_counsels_are_isolated_and_draft_only_to_chief() {
     let (ok_bc, out_bc, err_bc) = scene.cf4_as_raw("chief", &["--json", "board"]);
     assert!(ok_bc, "{err_bc}");
     let names_chief = board_names(&out_bc);
-    let all_five = |names: &[String]| counsels.iter().all(|c| names.iter().any(|n| n == c));
-    assert!(all_five(&names_chief), "{names_chief:?}");
+    let all_ten = |names: &[String]| counsels.iter().all(|c| names.iter().any(|n| n == c));
+    assert!(all_ten(&names_chief), "{names_chief:?}");
     let names_person: Vec<String> = scene.board().members.into_iter().map(|m| m.name).collect();
-    assert!(all_five(&names_person), "{names_person:?}");
+    assert!(all_ten(&names_person), "{names_person:?}");
 
     // counsel1 CAN read its own history.
     let (ok_self, _, err_self) = scene.cf4_as_raw("counsel1", &["history"]);

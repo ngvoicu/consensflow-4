@@ -198,17 +198,17 @@ fn the_coordinator_brings_the_reports_together() {
 
 /// A routine may ask every Counsel a project has room for, in the group or not.
 #[test]
-fn a_coordinated_routine_asks_five_counsels() {
-    let five = ["c1", "c2", "c3", "c4", "c5"];
-    let group = Group::new(&five[..3], &five[3..]);
-    let id = group.runs(&five, true);
-    group.all_reply(&five);
+fn a_coordinated_routine_asks_ten_counsels() {
+    let ten = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"];
+    let group = Group::new(&ten[..6], &ten[6..]);
+    let id = group.runs(&ten, true);
+    group.all_reply(&ten);
     assert_eq!(group.awaited(), HashSet::from([group.id("lead")]));
     let given = group.reads("lead");
-    assert!(five.iter().all(|name| given.contains(&format!("{name}'s view"))), "{given}");
+    assert!(ten.iter().all(|name| given.contains(&format!("{name}'s view"))), "{given}");
     group.closes("Merge all.");
     let ran = group.last_run(id);
-    assert_eq!((ran.state, ran.asked, ran.answered, ran.note), (Ran::Done, 5, 5, None));
+    assert_eq!((ran.state, ran.asked, ran.answered, ran.note), (Ran::Done, 10, 10, None));
     assert_eq!(
         group.brought(),
         ["Routine \"Morning\", round 1: the synthesis\n\nMerge all.\n\nEvery report: cf4 consensus show 1"]

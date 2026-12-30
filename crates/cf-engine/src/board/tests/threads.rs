@@ -113,10 +113,9 @@ fn a_thread_copies_the_team_and_the_settings_and_only_a_fork_what_the_source_kno
         };
         ledger.member_add(&member, 1_000).unwrap()
     };
-    add("c3", MemberRole::Counsel, None, &[]);
-    add("c4", MemberRole::Counsel, None, &[]);
-    add("c5", MemberRole::Counsel, None, &[]);
-    add("c6", MemberRole::Counsel, None, &[]);
+    for n in 3..=11 {
+        add(&format!("c{n}"), MemberRole::Counsel, None, &[]);
+    }
     add("ad1", MemberRole::Advisor, Some(Tier::Complex), &[]);
     let stopped = add("w2", MemberRole::Worker, Some(Tier::Light), &["--resume", "theirs", "--fast"]);
     ledger.member_set_stopped(stopped.id, true).unwrap();

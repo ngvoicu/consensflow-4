@@ -648,14 +648,14 @@ async fn invalid_or_conflicting_imports_never_create_a_partial_team() {
     assert!(rt.board.ledger().projects().unwrap().is_empty());
 }
 
-/// The Chief, five Counsels and the Coordinator may each continue a session; an eighth is refused
+/// The Chief, ten Counsels and the Coordinator may each continue a session; a thirteenth is refused
 /// with nothing made.
 #[tokio::test]
-async fn every_standing_member_may_continue_a_session_and_no_eighth() {
+async fn every_standing_member_may_continue_a_session_and_no_thirteenth() {
     let tmp = tempfile::tempdir().unwrap();
     let home = cf_base::paths::canonical(tmp.path()).unwrap();
     let rt = runtime(&home);
-    let names = ["chief", "lead", "c1", "c2", "c3", "c4", "c5"];
+    let names = ["chief", "lead", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"];
     let mut call = project_start(&home, "unused");
     let BoardCall::ProjectStart { members, sessions, .. } = &mut call else { unreachable!() };
     members.extend(
@@ -671,11 +671,11 @@ async fn every_standing_member_may_continue_a_session_and_no_eighth() {
             MemberSessionSpec { member: (*name).into(), session_id: format!("saved-{name}") }
         })
         .collect();
-    let mut eight = call.clone();
-    let BoardCall::ProjectStart { sessions, .. } = &mut eight else { unreachable!() };
+    let mut thirteen = call.clone();
+    let BoardCall::ProjectStart { sessions, .. } = &mut thirteen else { unreachable!() };
     sessions.push(MemberSessionSpec { member: "helper".into(), session_id: "saved-helper".into() });
-    let refused = rt.handle(None, None, None, None, eight).unwrap_err().to_string();
-    assert!(refused.contains("up to five Counsels"), "{refused}");
+    let refused = rt.handle(None, None, None, None, thirteen).unwrap_err().to_string();
+    assert!(refused.contains("up to ten Counsels"), "{refused}");
     assert!(rt.board.ledger().projects().unwrap().is_empty());
 
     rt.handle(None, None, None, None, call).unwrap();

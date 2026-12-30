@@ -12,7 +12,7 @@ import type { RoutineWeekday } from "../bindings/RoutineWeekday";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { UNKNOWN_TIME } from "./boardMessages";
-import { listed, NAME_MOST } from "./projectForms";
+import { COUNSEL_CAP, listed, NAME_MOST } from "./projectForms";
 
 export const ON_DEMAND_SCHEDULE: RoutineSchedule = { days: [], times: [], timezone: "" };
 
@@ -21,7 +21,7 @@ export function isOnDemand({ days, times, timezone }: RoutineSchedule): boolean 
   return days.length === 0 && times.length === 0 && timezone.trim() === "";
 }
 
-export const MEMBERS_MOST = 3;
+export const MEMBERS_MOST = COUNSEL_CAP;
 /** The Consensus Coordinator brings the reports of at least two Counsels together. */
 export const COORDINATED_LEAST = 2;
 export const TIMEOUT = { least: 5, most: 240, usual: 45 } as const;

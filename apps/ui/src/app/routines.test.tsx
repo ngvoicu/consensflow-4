@@ -439,6 +439,27 @@ describe("the form of a routine", () => {
     expect(all(".routine h3").map((each) => each.textContent)).toEqual(["Evening check"]);
   });
 
+  it("lets a routine ask all ten Counsels beside the Coordinator", async () => {
+    const names = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"];
+    const at = host({ routines: [], members: [COORDINATOR, ...names.map((name) => member(name))] });
+    await mount(dialogOf(at));
+    await press(button("New routine"));
+    await type(one<HTMLInputElement>("input[placeholder='Morning check']")!, "Full council");
+    await type(one<HTMLTextAreaElement>("textarea")!, "Check everything.");
+    for (const name of names) {
+      expect(checkbox(`@${name}`).disabled).toBe(false);
+      await press(checkbox(`@${name}`));
+    }
+    await press(checkbox(COORDINATE));
+    await press(save());
+    expect(at.asked("routineSave")).toEqual([
+      {
+        call: "routineSave",
+        routine: expect.objectContaining({ name: "Full council", members: names, coordinated: true }),
+      },
+    ]);
+  });
+
   it("previews the next runs in the routine's zone and in the person's, asking the host once the choosing rests", async () => {
     const at = host();
     await mount(dialogOf(at));

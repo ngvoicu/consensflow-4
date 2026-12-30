@@ -200,15 +200,18 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
     expect(hireCountFor("chief", 3, 0)).toEqual({ count: 1, most: 1 });
   });
 
-  it("offers a new Counsel a name not taken, up to the cap of five: counsel, counsel2 … counsel5", () => {
-    expect(COUNSEL_CAP).toBe(5);
+  it("offers a new Counsel a name not taken, up to the cap of ten: counsel, counsel2 … counsel10", () => {
+    expect(COUNSEL_CAP).toBe(10);
     expect(nextCounselName([])).toBe("counsel");
-    expect(nextCounselName(["chief", "counsel"])).toBe("counsel2");
-    expect(nextCounselName(["counsel", "counsel2"])).toBe("counsel3");
-    expect(nextCounselName(["counsel", "counsel2", "counsel3"])).toBe("counsel4");
-    expect(nextCounselName(["counsel", "counsel2", "counsel3", "counsel4"])).toBe("counsel5");
+    const taken = ["chief", "counsel"];
+    for (let n = 2; n <= COUNSEL_CAP; n += 1) {
+      const next = nextCounselName(taken);
+      expect(next).toBe(`counsel${n}`);
+      taken.push(next);
+    }
     // The first name free, where one in the middle was fired.
     expect(nextCounselName(["counsel", "counsel3"])).toBe("counsel2");
+    expect(nextCounselName(["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel9", "counsel10"])).toBe("counsel8");
   });
 });
 

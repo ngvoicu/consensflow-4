@@ -6,7 +6,7 @@ import type { RoutineSchedule } from "./RoutineSchedule";
  */
 export type RoutineSpec = { name: string, prompt: string, 
 /**
- * The Counsels asked, by name: one to five.
+ * The Counsels asked, by name: one to ten.
  */
 members: Array<string>, 
 /**

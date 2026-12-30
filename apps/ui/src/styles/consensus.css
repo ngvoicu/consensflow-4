@@ -1,7 +1,17 @@
 /* The Counsel column's tabs, one pane at a time under them, and the Consensus Group's rounds. Each
    Counsel has a colour of its own (`--speaker`), the same on its tab, in the checklist and on what
    it wrote. Amber is the person's: what only they can move on. */
-.counsel-tabs { flex: none; display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.counsel-tabs {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  max-height: 28%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
 .counsel-tab {
   position: relative;
   flex: 1 0 auto;
