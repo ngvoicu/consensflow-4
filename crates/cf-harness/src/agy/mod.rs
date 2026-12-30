@@ -1645,7 +1645,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         use std::io::Write as _;
 
         let mut child = program.spawn_piped_all().unwrap();
-        child.stdin.take().unwrap().write_all(payload.as_ref()).unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(payload.as_ref()) {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "unexpected stdin write error: {err}");
+        }
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "hook must exit 0 cleanly: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()

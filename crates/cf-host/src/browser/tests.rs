@@ -2160,7 +2160,8 @@ fn a_profile_is_locked_only_while_its_lockfile_is_held_open() {
     let profile = tempfile::tempdir().unwrap();
     let lockfile = profile.path().join("lockfile");
     verify_profile_unlocked(profile.path()).unwrap();
-    let held = std::fs::OpenOptions::new().write(true).create(true).share_mode(0).open(&lockfile).unwrap();
+    let held =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&lockfile).unwrap();
     assert_eq!(verify_profile_unlocked(profile.path()).unwrap_err(), auth::PROFILE_LOCKED_ERR);
     drop(held);
     verify_profile_unlocked(profile.path()).unwrap();
