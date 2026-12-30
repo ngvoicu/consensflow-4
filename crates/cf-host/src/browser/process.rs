@@ -1,5 +1,5 @@
 //! Zero-orphan process tracking, verified process-tree teardown, `StartGate` reservation fences,
-//! and host-restart reconciliation for host-managed browser adapters, manual sign-in windows,
+//! and host-restart reconciliation for host-managed browser adapters, the CF4 browser's Chrome,
 //! diagnostic children, and `Xvnc` viewers (`BCU-08`, `eval-bcu-04` §Crash containment,
 //! `eval-bcu-06` R3/R7).
 //!
@@ -22,8 +22,7 @@ use cf_base::time::{Clock as _, SystemClock};
 use serde::{Deserialize, Serialize};
 
 use super::sanitize::verify_path_under_root;
-use super::{BrowserShutdownState, CleanExitStatus};
-use crate::desktop::session_lock::SignInInterlock;
+use super::BrowserShutdownState;
 
 /// Filename of the non-secret host-restart recovery manifest under `<browser_root>/`.
 pub const OWNED_PROCESSES_FILE: &str = "owned-processes.json";
@@ -87,7 +86,9 @@ pub(super) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::R
 #[serde(rename_all = "camelCase")]
 pub enum OwnedProcessKind {
     Adapter,
-    ManualBrowser,
+    /// The CF4 browser's Chrome.
+    #[serde(alias = "manualBrowser")]
+    StandingBrowser,
     Diagnostic,
     ViewerXvnc,
     Provisioner,
@@ -129,13 +130,10 @@ struct OwnedProcessesManifest {
 pub enum SpawnStdio {
     /// Stdin, stdout, and stderr all piped (used by private JSON-RPC adapter).
     PipedAll,
-    /// Stdin and stdout discarded to `/dev/null`, stderr privately piped (used by manual sign-in
-    /// browser so credential-store failure patterns can be detected in-memory without storing raw stderr).
-    NullInOutPipedErr,
     /// Stdin discarded to `/dev/null`, stdout and stderr piped (used by tracked provisioning commands
     /// so children never block waiting on stdin while output pipes are drained).
     NullInPipedOutErr,
-    /// Stdin, stdout, and stderr all discarded to `/dev/null` (used by `Xvnc`).
+    /// Stdin, stdout, and stderr all discarded to `/dev/null` (used by `Xvnc` and the CF4 browser).
     NullAll,
 }
 
@@ -150,7 +148,7 @@ pub struct TrackedSpawn {
     pub clear_env: bool,
     pub stdio: SpawnStdio,
     /// On Windows, whether to set `CREATE_NO_WINDOW` (true for headless adapters/diagnostics, false
-    /// for interactive manual browser windows).
+    /// for the CF4 browser).
     pub hide_window: bool,
     pub browser_root: PathBuf,
     /// Ephemeral temp directory owned by this process (cleaned up after verified exit).
@@ -165,11 +163,6 @@ pub struct TrackedChild {
     pub tree_root: Option<cf_process::tree::Root>,
     pub identity: Option<cf_process::identity::Identity>,
     pub browser_root: PathBuf,
-    /// Latched `true` once `child.try_wait()` observed exit status 0 so subsequent passive tree
-    /// checks (when helper descendants linger) remember the clean root exit without re-waiting.
-    pub root_exited_clean: bool,
-    /// Latched abnormal root exit detail once `child.try_wait()` observed non-zero / signal exit.
-    pub root_exit_abnormal: Option<String>,
 }
 
 /// Single centralized subprocess spawner for the `browser` module.
@@ -178,27 +171,11 @@ pub struct TrackedChild {
 /// group (`process_group(0)`), captures exact OS start identity (`cf_process::identity::of` +
 /// `cf_process::tree::known`), and atomically records non-secret recovery metadata in
 /// `<browser_root>/owned-processes.json`.
-pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
-    spawn_recorded(spec, format!("bp-{}", uuid::Uuid::new_v4().simple())).map_err(|error| match error {
-        SpawnError::NotStarted(err) | SpawnError::AfterStart(err) => err,
-    })
-}
-
-/// Only a failure returned by the OS spawn call proves no browser started.
-/// Once we own a child, even a failed record write must retain the fence.
-#[derive(Debug)]
-pub(super) enum SpawnError {
-    NotStarted(std::io::Error),
-    AfterStart(std::io::Error),
-}
-
-/// Manual sign-in reserves the record ID before spawn. A host crash in the
-/// spawn-to-manifest gap then leaves an unmatched marker, never a false close.
 #[allow(
     clippy::disallowed_methods,
     reason = "single browser subprocess spawner requiring process_group(0), null stdio, and PID identity tracking under cf_process::while_starting"
 )]
-pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> Result<TrackedChild, SpawnError> {
+pub fn spawn_tracked(spec: TrackedSpawn) -> std::io::Result<TrackedChild> {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args);
     if let Some(dir) = &spec.cwd {
@@ -213,9 +190,6 @@ pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> Result<Tr
     match spec.stdio {
         SpawnStdio::PipedAll => {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        SpawnStdio::NullInOutPipedErr => {
-            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         }
         SpawnStdio::NullInPipedOutErr => {
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -244,15 +218,7 @@ pub(super) fn spawn_recorded(spec: TrackedSpawn, record_id: String) -> Result<Tr
         cmd.creation_flags(flags);
     }
 
-    let child = cf_process::while_starting(|| cmd.spawn()).map_err(SpawnError::NotStarted)?;
-    record_child(child, spec, record_id).map_err(SpawnError::AfterStart)
-}
-
-fn record_child(mut child: Child, spec: TrackedSpawn, record_id: String) -> std::io::Result<TrackedChild> {
-    #[cfg(all(test, unix))]
-    if spec.kind == OwnedProcessKind::ManualBrowser {
-        super::tests::manual_spawn_barrier();
-    }
+    let mut child = cf_process::while_starting(|| cmd.spawn())?;
     let pid = child.id();
     let identity = cf_process::identity::of(pid);
     let tree_root = cf_process::tree::known_contained(pid);
@@ -273,7 +239,7 @@ fn record_child(mut child: Child, spec: TrackedSpawn, record_id: String) -> std:
     }
 
     let record = OwnedProcessRecord {
-        record_id,
+        record_id: format!("bp-{}", uuid::Uuid::new_v4().simple()),
         kind: spec.kind,
         pid,
         start_unique: identity.map(|id| id.unique),
@@ -313,15 +279,7 @@ fn record_child(mut child: Child, spec: TrackedSpawn, record_id: String) -> std:
         return Err(std::io::Error::other("failed to resume Windows browser child after Job Object attachment"));
     }
 
-    Ok(TrackedChild {
-        child,
-        record,
-        tree_root,
-        identity,
-        browser_root: spec.browser_root,
-        root_exited_clean: false,
-        root_exit_abnormal: None,
-    })
+    Ok(TrackedChild { child, record, tree_root, identity, browser_root: spec.browser_root })
 }
 
 /// Appends one non-secret [`OwnedProcessRecord`] to `<browser_root>/owned-processes.json`.
@@ -372,8 +330,7 @@ pub(crate) fn stop_tracked_child_until(
     let remaining_ms = u64::try_from(deadline.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX);
     let mut already_exited = matches!(tracked.child.try_wait(), Ok(Some(_)));
 
-    // 1. If requested (e.g. manual browser flushing cookies/storage or stuck adapter escalation),
-    //    send graceful TERM first while reserving enough room inside `deadline` for `tree::end` +
+    // 1. If requested (e.g. stuck adapter escalation), send graceful TERM first while reserving enough room inside `deadline` for `tree::end` +
     //    `SIGKILL` escalation.
     if !already_exited && graceful_first {
         let delivered = match &tracked.identity {
@@ -463,8 +420,6 @@ pub(crate) fn stop_tracked_child_until(
         tree_end_confirmed.unwrap_or(already_exited && identity_gone)
     };
 
-    let tree_confirmed = tree_confirmed && manual_group_closed(&tracked.record);
-
     // 5. Remove ephemeral temp root ONLY when process AND descendant tree exit are confirmed!
     //    Never delete `owned_temp_root` while process/tree teardown is still unconfirmed.
     let temp_error = if identity_gone && tree_confirmed {
@@ -497,84 +452,32 @@ pub(crate) fn stop_tracked_child_until(
     }
 }
 
-/// Checks whether a manual sign-in browser exited cleanly on its own (exit code 0) WITHOUT
-/// sending any termination signal (`eval-bcu-04b` §4: no forced handover on timeout).
-///
-/// - Polls `child.try_wait()` up to `timeout_ms` (clamped to `0..=2_000` ms).
-/// - If still running -> returns [`CleanExitStatus::StillRunning`] without disturbing the child.
-/// - If exited non-zero or killed by signal -> returns [`CleanExitStatus::Interrupted`].
-/// - If exited with status 0 -> verifies OS identity and owned descendant tree are gone, removes
-///   the recovery manifest entry, and returns [`CleanExitStatus::CleanZero`].
-pub fn check_tracked_child_clean_exit(tracked: &mut TrackedChild, timeout_ms: u64) -> CleanExitStatus {
-    check_tracked_child_clean_exit_with_cap(tracked, timeout_ms, 2_000)
-}
-
-/// Non-destructively reports whether `tracked` (root OR helper descendants) is still running.
+/// Whether `tracked` still runs. Its helpers do not count: a browser without its first process is over.
 pub fn is_tracked_child_running(tracked: &mut TrackedChild) -> bool {
-    if !tracked.root_exited_clean && tracked.root_exit_abnormal.is_none() {
-        match tracked.child.try_wait() {
-            Ok(None) => return true,
-            Ok(Some(st)) => {
-                if st.success() {
-                    tracked.root_exited_clean = true;
-                } else {
-                    tracked.root_exit_abnormal = Some(format!("manual browser exited abnormally ({st})"));
-                }
-            }
-            Err(_) => return false,
+    matches!(tracked.child.try_wait(), Ok(None))
+}
+
+/// Asks the CF4 browser to quit, as its owner would (identity-verified `SIGTERM` on Unix,
+/// verified-PID `WM_CLOSE` on Windows, never a kill), and waits for that until `until`: a Chrome
+/// that is killed can lose its newest cookies.
+pub fn graceful_close_tracked_child(tracked: &mut TrackedChild, until: Instant) {
+    if !is_tracked_child_running(tracked) {
+        return;
+    }
+    if let Some(id) = tracked.identity.as_ref() {
+        #[cfg(unix)]
+        let _ = send_signal_to_same_process(id, false);
+        #[cfg(windows)]
+        if let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) {
+            let _ = windows_post_wm_close_for_pid(live.pid);
         }
     }
-    #[cfg(windows)]
-    {
-        tracked.tree_root.as_ref().and_then(cf_process::tree::active_job_processes).is_some_and(|count| count > 0)
-    }
-    #[cfg(unix)]
-    {
-        // Fail closed (`true`) when helpers are still live (`Some(false)`) OR the process tree
-        // cannot be inspected (`None`), so `Resume` never drops ownership or force-kills!
-        tracked.tree_root.as_ref().is_some_and(|root| cf_process::tree::is_empty(root) != Some(true))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
+    while is_tracked_child_running(tracked) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Requests a **graceful** close of an open manual sign-in browser (identity-verified `SIGTERM` on
-/// Unix, verified-PID `WM_CLOSE` on Windows — NEVER `SIGKILL` or `TerminateProcess`!) and waits
-/// boundedly (up to `timeout_ms.min(5_000)` ms) for positive clean exit (`CleanZero`) so Chromium
-/// flushes cookies/storage cleanly before handover (`m-6131`).
-///
-/// If the browser does not exit cleanly within the deadline, leaves it running untouched and
-/// returns [`CleanExitStatus::StillRunning`].
-pub fn graceful_close_tracked_child(tracked: &mut TrackedChild, timeout_ms: u64) -> CleanExitStatus {
-    match check_tracked_child_clean_exit_with_cap(tracked, 0, 0) {
-        CleanExitStatus::CleanZero => return CleanExitStatus::CleanZero,
-        CleanExitStatus::Interrupted { detail } => return CleanExitStatus::Interrupted { detail },
-        CleanExitStatus::StillRunning => {}
-    }
-
-    #[cfg(unix)]
-    {
-        if let Some(id) = tracked.identity.as_ref() {
-            let _ = send_signal_to_same_process(id, false);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(id) = tracked.identity.as_ref() {
-            if let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) {
-                let _ = windows_post_wm_close_for_pid(live.pid);
-            }
-        }
-    }
-
-    check_tracked_child_clean_exit_with_cap(tracked, timeout_ms, 5_000)
-}
-
-/// Best-effort brings the window of an already-running manual sign-in browser to the foreground
-/// without restarting, reloading, or interrupting the owner's in-progress sign-in (`m-6131`).
-/// Zero Accessibility/Automation TCC prompts on macOS (uses AppKit `NSRunningApplication`).
+/// Best-effort brings the CF4 browser's window to the foreground (`m-6131`). Zero Accessibility/Automation TCC prompts on macOS (uses AppKit `NSRunningApplication`).
 pub fn focus_tracked_child_window(tracked: &mut TrackedChild) -> bool {
     if !is_tracked_child_running(tracked) {
         return false;
@@ -711,139 +614,6 @@ fn windows_walk_top_level_windows(pid: u32, focus_instead_of_close: bool) -> boo
     ctx.matched
 }
 
-fn check_tracked_child_clean_exit_with_cap(
-    tracked: &mut TrackedChild,
-    timeout_ms: u64,
-    cap_ms: u64,
-) -> CleanExitStatus {
-    let wait_deadline = Instant::now() + Duration::from_millis(timeout_ms.min(cap_ms));
-    if let Some(detail) = tracked.root_exit_abnormal.as_ref() {
-        return CleanExitStatus::Interrupted { detail: detail.clone() };
-    }
-    if !tracked.root_exited_clean {
-        let status = loop {
-            match tracked.child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= wait_deadline {
-                        return CleanExitStatus::StillRunning;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(err) => {
-                    return CleanExitStatus::Interrupted {
-                        detail: format!("failed to inspect manual browser exit status: {err}"),
-                    };
-                }
-            }
-        };
-
-        if !status.success() {
-            let detail = format!("manual browser exited abnormally ({status})");
-            tracked.root_exit_abnormal = Some(detail.clone());
-            return CleanExitStatus::Interrupted { detail };
-        }
-        tracked.root_exited_clean = true;
-    }
-
-    // Root exited cleanly with status 0; passively confirm OS identity and ALL helper descendants
-    // have exited on their own WITHOUT sending SIGKILL / TerminateProcess (`T-1961` Blocker #2)!
-    #[cfg(windows)]
-    let identity_gone = true;
-    #[cfg(not(windows))]
-    let identity_gone = match &tracked.identity {
-        Some(id) => !is_same_live_process(id.pid, Some(id.unique), Some(id.version)),
-        None => true,
-    };
-    #[cfg(windows)]
-    let tree_gone = {
-        let Some(root) = &tracked.tree_root else {
-            return CleanExitStatus::Interrupted {
-                detail: "Windows browser Job Object containment tracking is unavailable".to_owned(),
-            };
-        };
-        let desc_deadline = wait_deadline.max(Instant::now() + Duration::from_millis(1_500));
-        loop {
-            match cf_process::tree::active_job_processes(root) {
-                Some(0) => {
-                    cf_process::tree::forget_terminal(root);
-                    break true;
-                }
-                Some(_) => {
-                    if Instant::now() >= desc_deadline {
-                        // Helper processes are still running inside the Job Object after launcher
-                        // exit: NEVER force-kill on Resume and NEVER falsely report `CleanZero`!
-                        return CleanExitStatus::StillRunning;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                None => {
-                    return CleanExitStatus::Interrupted {
-                        detail: "Windows browser Job Object tracking was lost before helpers exited".to_owned(),
-                    };
-                }
-            }
-        }
-    };
-    #[cfg(unix)]
-    let tree_gone = {
-        let desc_deadline = wait_deadline.max(Instant::now() + Duration::from_millis(1_500));
-        match &tracked.tree_root {
-            Some(root) => loop {
-                match cf_process::tree::is_empty(root) {
-                    Some(true) => break true,
-                    Some(false) => {
-                        if Instant::now() >= desc_deadline {
-                            // Helper processes are still running after root exit 0: NEVER
-                            // escalate to SIGKILL on Resume/Done and NEVER falsely report CleanZero!
-                            return CleanExitStatus::StillRunning;
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    None => {
-                        return CleanExitStatus::Interrupted {
-                            detail: "failed to inspect manual browser helper process tree".to_owned(),
-                        };
-                    }
-                }
-            },
-            None => identity_gone,
-        }
-    };
-    #[cfg(not(any(unix, windows)))]
-    let tree_gone = identity_gone;
-
-    if identity_gone && tree_gone && manual_group_closed(&tracked.record) {
-        unrecord_owned_process(&tracked.browser_root, &tracked.record.record_id);
-        CleanExitStatus::CleanZero
-    } else {
-        CleanExitStatus::StillRunning
-    }
-}
-
-/// A manual Unix browser leads its own group. A dead, reused or
-/// uninspectable PID alone cannot prove that the window and helpers exited.
-/// Windows normal shutdown already requires an empty, owned Job Object.
-fn manual_group_closed(record: &OwnedProcessRecord) -> bool {
-    if record.kind != OwnedProcessKind::ManualBrowser {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        if record.group != record.pid || record.pid <= 1 {
-            return false;
-        }
-        let Some(group) = i32::try_from(record.group).ok().and_then(rustix::process::Pid::from_raw) else {
-            return false;
-        };
-        matches!(rustix::process::test_kill_process_group(group), Err(rustix::io::Errno::SRCH))
-    }
-    #[cfg(windows)]
-    {
-        true
-    }
-}
-
 /// Returns the current live [`cf_process::identity::Identity`] when `pid` still belongs to the
 /// exact kernel process instance recorded at spawn time.
 ///
@@ -905,15 +675,10 @@ pub fn is_same_live_process(pid: u32, expected_unique: Option<u64>, expected_ver
 /// processes, cleans safe ephemeral temp dirs, and rewrites the manifest. Returns the count of
 /// confirmed stale processes reaped.
 pub fn reconcile_orphans(data_dir: &Path) -> usize {
-    reconcile_with_sign_in(data_dir, None)
-}
-
-pub(super) fn reconcile_with_sign_in(data_dir: &Path, interlock: Option<&mut SignInInterlock>) -> usize {
     reconcile_orphans_with_inspectors(
         data_dir,
         cf_process::identity::inspect_linux_recorded_leader,
         inspect_legacy_leader,
-        interlock,
     )
 }
 
@@ -922,7 +687,7 @@ pub(super) fn reconcile_orphans_with_linux_inspector<F>(data_dir: &Path, inspect
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
 {
-    reconcile_orphans_with_inspectors(data_dir, inspect_linux_leader, inspect_legacy_leader, None)
+    reconcile_orphans_with_inspectors(data_dir, inspect_linux_leader, inspect_legacy_leader)
 }
 
 /// What a legacy record's leader is now, for a record with `started_at` alone and no
@@ -1023,7 +788,6 @@ fn reconcile_orphans_with_inspectors<F, G>(
     data_dir: &Path,
     mut inspect_linux_leader: F,
     mut inspect_legacy_leader: G,
-    mut interlock: Option<&mut SignInInterlock>,
 ) -> usize
 where
     F: FnMut(u32, u32, u64, u32, bool) -> cf_process::identity::LinuxRecordedLeaderState,
@@ -1063,32 +827,6 @@ where
             }
             _ => false,
         };
-
-        // Never learn a signalling target from shared state. Only the
-        // owner's private record may identify the tree. A missing, different
-        // or ambiguous launch cannot acknowledge the shared reservation.
-        let manual = rec.kind == OwnedProcessKind::ManualBrowser && rec.record_id.starts_with("manual-");
-        if manual {
-            let matching = interlock.as_ref().and_then(|lock| lock.pending()).is_some_and(|marker| {
-                confirmed_same_boot
-                    && rec.record_id == marker.record_id
-                    && rec.boot_id.as_ref() == Some(&marker.os_boot)
-                    && rec.start_unique.is_some()
-                    && rec.start_version.is_some()
-                    && rec.started_at.as_ref().is_some_and(|start| !start.is_empty())
-                    && rec.pid > 1
-                    && rec.pid != me
-                    && rec.owned_temp_root.is_none()
-                    && (!cfg!(unix) || rec.group == rec.pid)
-            });
-            // The recovery path must positively identify a live owner
-            // and end its tree. A missing leader, even with no visible
-            // group members, is not a recorded whole-tree shutdown.
-            if !matching {
-                remaining.push(rec);
-                continue;
-            }
-        }
 
         if rec.pid <= 1 || rec.pid == me {
             if let Some(temp) = rec.owned_temp_root.as_deref() {
@@ -1135,10 +873,6 @@ where
                     reaped += 1;
                     tree_confirmed = tree_res.unwrap_or(!cfg!(windows));
                 }
-            } else if manual {
-                // A race with owner exit cannot substitute for teardown proof.
-                remaining.push(rec);
-                continue;
             } else {
                 use cf_process::identity::LinuxRecordedLeaderState;
                 match inspect_linux_leader(rec.pid, rec.group, unique, version, confirmed_same_boot) {
@@ -1271,17 +1005,6 @@ where
 
         if still_alive || !tree_confirmed {
             remaining.push(rec);
-        } else if manual {
-            // A successful Unix group probe complements the existing tree
-            // teardown. A lost Windows job cannot be attested by PID absence.
-            let cleared = cfg!(unix)
-                && manual_group_closed(&rec)
-                && interlock.as_mut().is_some_and(|lock| {
-                    lock.pending().cloned().is_some_and(|marker| lock.clear_verified(&marker).is_ok())
-                });
-            if !cleared {
-                remaining.push(rec);
-            }
         } else if let Some(temp) = rec.owned_temp_root.as_deref() {
             if let Err(err) = remove_owned_temp_dir(&browser_root, temp) {
                 tracing::warn!(error = %err, "failed to remove ephemeral temp dir during orphan reconciliation");
@@ -1368,10 +1091,9 @@ fn write_manifest(path: &Path, manifest: &OwnedProcessesManifest) -> std::io::Re
 // StartGate — pre-start reservation fences eliminating `engine.start` TOCTOU races
 // ---------------------------------------------------------------------------
 
-/// Scope distinguishing host-shared persistent auth & diagnostic starts (which MUST fence and
-/// drain on `BrowserAuthOpen` / `Stop` / `Clear`) from independent `Isolated` disposable starts
-/// (which stay unblocked during `AwaitingLogin` while still obeying project-incarnation,
-/// member/task, and global stop fences).
+/// Scope distinguishing uses of the CF4 browser & diagnostic starts (which MUST fence and drain on
+/// `BrowserAuthStop` / `BrowserAuthClear`) from independent `Isolated` disposable starts (which only
+/// obey project-incarnation, member/task, and global stop fences).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartScope {
     HostAuth,
@@ -1392,8 +1114,8 @@ struct StartGateState {
 }
 
 /// Coordinates generation fences and in-flight `engine.start_in_env` reservations so
-/// `BrowserAuthOpen`, `BrowserAuthStop`, `BrowserAuthClear`, `invalidate_project_incarnation`,
-/// `stop_member_sessions`, and `stop_all_sessions` never race a concurrent `engine.start` call.
+/// `BrowserAuthStop`, `BrowserAuthClear`, `invalidate_project_incarnation`, `stop_member_sessions`,
+/// and `stop_all_sessions` never race a concurrent `engine.start` call.
 #[derive(Default)]
 pub struct StartGate {
     state: Mutex<StartGateState>,
@@ -1456,9 +1178,9 @@ impl StartGate {
     }
 
     /// Reserves an in-flight close slot BEFORE detaching a session from its registry so a
-    /// concurrent `BrowserAuthOpen` / `Clear` / `Stop` (`wait_host_auth_drained`) or
-    /// `ProjectRemove` (`wait_project_incarnation_drained`) waits until `session.close(...)`
-    /// finishes AND any `CleanupPending` handle is published into `pending_cleanup`.
+    /// concurrent `Clear` / `Stop` (`wait_host_auth_drained`) or `ProjectRemove`
+    /// (`wait_project_incarnation_drained`) waits until `session.close(...)` finishes AND any
+    /// `CleanupPending` handle is published into `pending_cleanup`.
     pub fn reserve_close(self: &Arc<Self>, scope: StartScope, project_incarnation: Option<u64>) -> StartReservation {
         self.reserve(scope, project_incarnation, None, None)
     }
@@ -1491,8 +1213,7 @@ impl StartGate {
     }
 
     /// Bumps the generation fence for one deleted `project_incarnation` (invalidating any
-    /// in-flight starts belonging to that deleted project without affecting other projects or an
-    /// owner's host-level `ManualOnly` browser).
+    /// in-flight starts belonging to that deleted project without affecting other projects).
     pub fn bump_project_incarnation(&self, project_incarnation: u64) {
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = st.project_incarnation_gens.entry(project_incarnation).or_insert(0);
@@ -1661,8 +1382,7 @@ impl ActiveDiagnosticRegistry {
         !self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
-    /// Stops ALL diagnostic sessions on this host (used during host-wide `BrowserAuthOpen` /
-    /// `Resume` / `Stop` / `Clear`). Any session whose `close` returns `CleanupPending` or `Err`
+    /// Stops ALL diagnostic sessions on this host (used during host-wide `Stop` / `Clear`). Any session whose `close` returns `CleanupPending` or `Err`
     /// is RETAINED so subsequent `Stop` / `Clear` retries.
     pub fn stop_host_diagnostics(&self, deadline_ms: u64) -> (usize, Option<String>) {
         let entries = {
@@ -2006,7 +1726,6 @@ mod tests {
                     );
                     None
                 },
-                None,
             );
             assert_eq!((reaped, inspected), (0, 1));
             assert!(matches!(leader.child.try_wait(), Ok(None)), "the leader must not be signalled");

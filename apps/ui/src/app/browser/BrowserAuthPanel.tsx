@@ -1,27 +1,25 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserAuthState } from "../../bindings/BrowserAuthState";
 import type { HostRequest } from "../../bindings/HostRequest";
 import type { PersistentBrowserKind } from "../../bindings/PersistentBrowserKind";
 import type { Bridge } from "../../host/bridge";
 import { Icon, ICONS } from "../parts";
-import { newerBrowserAuth } from "./browserAuth";
+import { newerBrowserAuth, openedWords, sameUserNotice } from "./browserAuth";
 import { BrowserViewerModal } from "./BrowserViewerModal";
+import { CopySetupAddress, openLabel, ownerStepOf, OwnerStepWords } from "./ownerStep";
 import "../../styles/capabilities.css";
 
-const STATES: Record<Exclude<BrowserAuthState, "expired">, string> = {
-  idle: "Idle",
-  awaitingLogin: "Awaiting sign-in",
-  authenticated: "Authenticated",
-  stopped: "Stopped",
+/** Each state in a word or two, and the whole of it where there is more to say and nothing for the owner to do (`ownerStep.tsx`). */
+const STATES: Record<BrowserAuthState, { name: string; line?: string }> = {
+  idle: { name: "Not open", line: "Not open. It opens by itself when an agent needs it." },
+  starting: { name: "Opening…" },
+  awaitingSetup: { name: "Needs setup" },
+  awaitingAllow: { name: "Waiting for Allow" },
+  ready: { name: "Connected" },
+  disconnected: { name: "Not connected" },
+  stopped: { name: "Stopped", line: "Stopped. Agents cannot use it until you open it." },
 };
-
-/** Exactly what ConsensFlow holds back while the owner signs in. */
-const PAUSED = "Authenticated CF4 automation, captures, tracing, and diagnostics are paused while you sign in (isolated sessions stay available).";
-
-/** Said where the host sends no notice of its own: host-shared scope, what is paused, and what is not promised. */
-const sameUserNotice = (hostLabel: string) =>
-  `Saved logins in the CF4 browser are shared across projects on ${hostLabel}. While you sign in, ConsensFlow pauses authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable sessions stay available). This is not operating-system isolation: other programs running as your user on ${hostLabel} could still read the browser's profile or see its window.`;
 
 /** The marks of a browser that is the vendor's own, and of one to be careful with: told apart by shape, not by colour alone. */
 const VENDOR_SIGNED_MARK = ["M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3Z", "M9 12l2 2 4-4"] as const;
@@ -29,23 +27,26 @@ const CAUTION_MARK = ["M12 4 2.5 20h19L12 4Z", "M12 10v4", "M12 17h.01"] as cons
 
 /**
  * Which browser signed-in sessions run in on a host, said the same wherever it is said: the
- * vendor's own signed browser plainly, and in the colour and mark of a warning where it is Chrome
- * for Testing (for trusted content only) or where there is none. What the host says of it follows
- * in the host's own words. Where it says nothing, what must be known all the same is said here:
- * that the vendor's browser runs in ConsensFlow's own profile, and what Chrome for Testing lacks.
+ * vendor's own signed browser plainly, and in the colour and mark of a warning where there is none
+ * they may use. What the host says of it follows in the host's own words: there, what to install,
+ * update or clear. Where it says nothing of the vendor's browser, what must be known all the same
+ * is said here: that it runs in ConsensFlow's own profile.
  */
 export function PersistentBrowserNotice({
   kind,
   label,
   notice,
   hostLabel,
+  children,
 }: {
   kind: PersistentBrowserKind;
-  /** The browser's name, as the host tells it. */
+  /** The browser's name, as the host tells it. Of none that may be used, the one the saved profile belongs to. */
   label?: string | undefined;
   /** What the host says of it. */
   notice?: string | undefined;
   hostLabel: string;
+  /** What can be done about it right here. */
+  children?: ReactNode;
 }) {
   const said =
     kind === "vendorSigned"
@@ -54,28 +55,23 @@ export function PersistentBrowserNotice({
           lead: label ? `Signed-in sessions use ${label}, a vendor-signed browser.` : "Signed-in sessions use a vendor-signed browser.",
           words: notice ?? "It runs in ConsensFlow's isolated profile, never your personal profiles.",
         }
-      : kind === "cftTrustedOnly"
-        ? {
-            warns: true,
-            lead: `${label ?? "Chrome for Testing"}: trusted content only.`,
-            words: notice ?? `It gets no vendor auto-updates. Install a signed production browser (Chrome, Edge or Brave) on ${hostLabel} for general real-account browsing.`,
-          }
-        : { warns: true, lead: `No browser for signed-in sessions on ${hostLabel}.`, words: notice };
+      : { warns: true, lead: `No browser for signed-in sessions on ${hostLabel}.`, words: notice };
   return (
-    <p className="persistent-browser" data-kind={kind} data-tone={said.warns ? "warn" : undefined}>
+    <div className="persistent-browser" data-kind={kind} data-tone={said.warns ? "warn" : undefined}>
       <Icon paths={said.warns ? CAUTION_MARK : VENDOR_SIGNED_MARK} />
-      <span>
+      <p>
         <strong>{said.lead}</strong>
         {said.words ? ` ${said.words}` : null}
-      </span>
-    </p>
+      </p>
+      {children}
+    </div>
   );
 }
 
-type AuthRequest = Extract<HostRequest, { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthResume" | "browserAuthStop" | "browserAuthClear" }>;
-type Act = "read" | "open" | "resume" | "stop" | "clear";
+type AuthRequest = Extract<HostRequest, { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthStop" | "browserAuthClear" }>;
+type Act = "read" | "open" | "stop" | "clear";
 
-/** One request about this host's CF4 browser: the session the host answers all five with, or why there is none. */
+/** One request about this host's CF4 browser: the session the host answers all of them with, or why there is none. */
 async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; session: BrowserAuthSessionView } | { ok: false; why: string }> {
   try {
     const answer = await bridge.request(request);
@@ -89,17 +85,17 @@ async function tell(bridge: Bridge, request: AuthRequest): Promise<{ ok: true; s
 }
 
 /**
- * This host's shared CF4 browser: a single persistent profile kept on the host (separate from the
- * owner's personal Chrome) in which the owner signs in by hand and projects on the host share
- * saved logins with one active agent at a time.
+ * This host's shared CF4 browser: one Chrome window that belongs to its owner, with a profile of
+ * its own (separate from their personal Chrome). The owner signs in there by hand, and agents of
+ * every project on the host work in tabs they open themselves.
  *
- * It says which host it acts on and what state the browser is in, opens it for sign-in, hands
- * it back to agents (Resume agent), stops it, and clears its saved profile, asked twice.
- * While the owner signs in it says what ConsensFlow pauses and that saved logins are shared
- * across projects on this host, and it always says, in the host's words or its own, that this is
- * no isolation from the owner's other programs. Where the host tells which browser the sessions
- * run in, it says that too: Chrome for Testing as a warning. On a host with no screen the sign-in
- * happens in a remote viewer opened from here.
+ * It says which host it acts on, what state the browser is in and what it waits for its owner to
+ * do, opens, connects or shows it, stops it, and clears its saved profile, asked twice. Whether
+ * there is anything to stop or to view is told by the browser running, never by its state. It
+ * always says, in the host's words or its own, that this is no isolation from the owner's other
+ * programs. Where the host tells which browser the sessions run in, it says that too, and what to
+ * install, update or clear where there is none. On a host with no screen the window is seen in a
+ * remote viewer opened from here.
  *
  * It stands alone: it reads the host browser's state itself and takes what the host tells of it
  * after, never a snapshot older than the one it shows, and needs only the bridge and the host's name.
@@ -127,14 +123,12 @@ export function BrowserAuthPanel({
   onSaid?: ((words: string) => void) | undefined;
 }) {
   const titleId = useId();
-  const urlId = useId();
   const managed = reach !== undefined;
   const liveReach: number | null = reach === undefined ? 1 : reach;
   const [localSession, setLocalSession] = useState<BrowserAuthSessionView | null>(() => (liveReach === null ? null : (hostSession ?? null)));
   const [busy, setBusy] = useState<Act | null>(null);
   /** Why the last request came to nothing, in the host's words. */
   const [problem, setProblem] = useState<string | null>(null);
-  const [url, setUrl] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [viewing, setViewing] = useState(false);
   const clearButton = useRef<HTMLButtonElement>(null);
@@ -205,10 +199,12 @@ export function BrowserAuthPanel({
     return answer.session;
   };
   const read = () => run("read", { op: "browserAuthStatus" });
-  /** Opens the browser, on the typed start page if any. */
+  /** Opens the browser, has Chrome ask again, or brings its window to the front: whichever its state calls for. */
   const open = async () => {
-    const page = url.trim();
-    await run("open", { op: "browserAuthOpen", ...(page === "" ? {} : { url: page }) }, `CF4 browser opened on ${hostLabel}. Sign in, then resume the agent.`);
+    const opened = await run("open", { op: "browserAuthOpen" });
+    if (opened !== null) {
+      onSaid?.(openedWords(opened, hostLabel));
+    }
   };
   /** Reads the state again without holding the panel, as after the viewer stopped: nothing waits for it. */
   const refresh = async () => {
@@ -244,7 +240,6 @@ export function BrowserAuthPanel({
     return () => {
       activeContext.current = { bridge: null, reach: null };
     };
-    // Reach transitions reset stale session/viewer while preserving typed URL.
   }, [bridge, liveReach, managed]);
 
   // Reflect fresh host-level snapshots fed from the window on the active reach.
@@ -255,7 +250,7 @@ export function BrowserAuthPanel({
     setLocalSession((was) => newerBrowserAuth(was, hostSession));
   }, [liveReach, hostSession]);
 
-  // What the host tells of its browser by itself: a sign-in resumed or cleared elsewhere, a request gone.
+  // What the host tells of its browser by itself: connected, stopped or cleared elsewhere, a request gone.
   useEffect(
     () =>
       bridge.onEvent((event) => {
@@ -267,19 +262,26 @@ export function BrowserAuthPanel({
   );
 
   const session = liveReach === null ? null : hostSession !== undefined && hostSession !== null ? (localSession === null ? hostSession : newerBrowserAuth(localSession, hostSession)) : localSession;
-  const rawState = session?.state ?? null;
-  // Host no longer emits `expired`; fall back cleanly to `stopped` so legacy snapshots never stall on "Reading…".
-  const state = rawState === "expired" ? "stopped" : rawState;
+  const state = session?.state ?? null;
+  const step = ownerStepOf(state);
   const idle = liveReach !== null && busy === null && session !== null;
-  const awaiting = state === "awaitingLogin";
-  const running = awaiting || state === "authenticated" || session?.viewerTokenActive === true;
+  const running = session?.browserRunning === true;
+  const viewable = running && session.interactiveViewerAvailable;
+  const unavailable = session?.persistentBrowserKind === "unavailable";
+  /** The saved profile is another browser's: clearing it is the way on, and stands beside the words that say so. */
+  const clearFirst = unavailable && session.persistentBrowserLabel !== undefined;
+  const clearProfile = (
+    <button ref={clearButton} type="button" className="danger-button" disabled={!idle || confirming} onClick={() => setConfirming(true)}>
+      {busy === "clear" ? "Clearing…" : "Clear saved profile"}
+    </button>
+  );
 
-  // Unmount the remote viewer immediately whenever sign-in ends or the host disconnects.
+  // Unmount the remote viewer immediately whenever the browser ends or the host disconnects.
   useEffect(() => {
-    if (viewing && (liveReach === null || !awaiting)) {
+    if (viewing && !viewable) {
       setViewing(false);
     }
-  }, [viewing, liveReach, awaiting]);
+  }, [viewing, viewable]);
 
   // The keyboard goes back to what opened the viewer, once the viewer is gone from the page.
   const viewed = useRef(false);
@@ -296,7 +298,7 @@ export function BrowserAuthPanel({
         <h3 id={titleId}>CF4 browser</h3>
         {state !== null ? (
           <span className="browser-auth-state" data-state={state}>
-            {STATES[state] ?? state}
+            {STATES[state].name}
           </span>
         ) : null}
         <span className="browser-host">
@@ -308,7 +310,7 @@ export function BrowserAuthPanel({
         </button>
       </header>
       <p className="dialog-help">
-        A single CF4 browser profile on {hostLabel}, separate from your personal Chrome. You sign in yourself, and saved logins are shared across projects on this host (one active agent at a time, with a fresh session boundary between projects).
+        One Google Chrome window on {hostLabel} with a profile of its own, separate from your personal Chrome. You sign in there yourself.
       </p>
 
       <p className="browser-auth-notice">
@@ -316,50 +318,35 @@ export function BrowserAuthPanel({
         <span>{session?.sameUserNotice ?? sameUserNotice(hostLabel)}</span>
       </p>
       {/* Where there is no such browser, only what the host says of it is said: the host's refusal says the rest when it is opened. */}
-      {session?.persistentBrowserKind !== undefined && (session.persistentBrowserKind !== "unavailable" || session.persistentBrowserNotice !== undefined) ? (
+      {session?.persistentBrowserKind !== undefined && (!unavailable || session.persistentBrowserNotice !== undefined) ? (
         <PersistentBrowserNotice
           kind={session.persistentBrowserKind}
           label={session.persistentBrowserLabel}
           notice={session.persistentBrowserNotice}
           hostLabel={hostLabel}
-        />
+        >
+          {clearFirst ? clearProfile : null}
+        </PersistentBrowserNotice>
+      ) : null}
+      {isHeadless && session !== null && !running && !session.interactiveViewerAvailable ? (
+        <div className="persistent-browser" data-tone="warn">
+          <Icon paths={CAUTION_MARK} />
+          <p>
+            <strong>
+              {hostLabel} has no screen and no interactive remote viewer (Xvnc) is available yet.
+            </strong>{" "}
+            Install <code>tigervnc-standalone-server</code> on {hostLabel}; ConsensFlow never silently redirects sign-in to your laptop.
+          </p>
+        </div>
       ) : null}
 
-      {awaiting ? (
-        <div className="browser-auth-signin" role="status">
-          <p>
-            <strong>{PAUSED}</strong>{" "}
-            {session?.interactiveViewerAvailable
-              ? `${hostLabel} has no screen: open the remote viewer and sign in there.`
-              : isHeadless
-                ? `${hostLabel} has no screen and no interactive remote viewer (Xvnc) is available yet. Install tigervnc-standalone-server on ${hostLabel}; ConsensFlow never silently redirects sign-in to your laptop.`
-                : `Sign in in the browser window on ${hostLabel}.`}{" "}
-            Saved logins are shared across projects on {hostLabel}. When you are done, resume the agent.
-          </p>
-          <div className="browser-auth-actions">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={!idle}
-              onClick={() => void run("resume", { op: "browserAuthResume" }, "Sign-in handed back: agents resume with the saved CF4 browser session.")}
-            >
-              {busy === "resume" ? "Resuming…" : "Resume agent"}
-            </button>
-            {session?.interactiveViewerAvailable ? (
-              <button ref={viewerButton} type="button" className="quiet-button" disabled={!idle} onClick={() => setViewing(true)}>
-                Open remote viewer
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : state === "authenticated" ? (
-        <p className="browser-auth-line" data-tone="ok">
-          Signed in. Saved logins are shared across projects on {hostLabel} for as long as each site allows.
+      {step !== null ? (
+        <p className="browser-auth-step" role="status">
+          <OwnerStepWords step={step} hostLabel={hostLabel} />
         </p>
-      ) : state === "stopped" ? (
-        <p className="browser-auth-line">Not running. The saved profile is kept on {hostLabel}.</p>
-      ) : state === "idle" ? (
-        <p className="browser-auth-line">Not opened yet on {hostLabel}.</p>
+      ) : state !== null ? (
+        // With no browser it may use, it neither opens by itself nor when it is asked to.
+        STATES[state].line !== undefined && !unavailable ? <p className="browser-auth-line">{STATES[state].line}</p> : null
       ) : liveReach === null ? (
         <p className="browser-auth-line" role="status">
           Not connected to {hostLabel}. Waiting to reconnect…
@@ -369,6 +356,7 @@ export function BrowserAuthPanel({
           Reading the CF4 browser's state on {hostLabel}…
         </p>
       ) : null}
+      {viewable ? <p className="browser-auth-line">{hostLabel} has no screen: open the remote viewer to see the browser's window.</p> : null}
 
       {problem !== null ? (
         <p className="browser-auth-problem" role="alert">
@@ -376,34 +364,22 @@ export function BrowserAuthPanel({
         </p>
       ) : null}
 
-      <div className="browser-auth-open">
-        <label htmlFor={urlId}>Start page (optional)</label>
-        <input
-          id={urlId}
-          name="browserAuthUrl"
-          value={url}
-          inputMode="url"
-          placeholder="https://"
-          autoComplete="off"
-          spellCheck={false}
-          disabled={busy !== null}
-          onChange={(event) => setUrl(event.target.value)}
-          onKeyDown={(event) => {
-            // No form of its own: it may stand inside another's.
-            if (event.key === "Enter") {
-              event.preventDefault();
-              if (idle) {
-                void open();
-              }
-            }
-          }}
-        />
-        <button type="button" className={awaiting ? "quiet-button" : "primary-button"} disabled={!idle} onClick={() => void open()}>
-          {busy === "open" ? "Opening…" : "Open CF4 browser"}
-        </button>
-      </div>
-
       <div className="browser-auth-actions">
+        {step === "awaitingSetup" ? <CopySetupAddress /> : null}
+        <button
+          type="button"
+          // The one thing to do next: not opening what the host says cannot open, nor what only the viewer shows.
+          className={unavailable || (viewable && state !== "disconnected") ? "quiet-button" : "primary-button"}
+          disabled={!idle}
+          onClick={() => void open()}
+        >
+          {openLabel(state, busy === "open")}
+        </button>
+        {viewable ? (
+          <button ref={viewerButton} type="button" className={state === "disconnected" ? "quiet-button" : "primary-button"} disabled={!idle} onClick={() => setViewing(true)}>
+            Open remote viewer
+          </button>
+        ) : null}
         <button
           type="button"
           className="quiet-button"
@@ -413,9 +389,7 @@ export function BrowserAuthPanel({
         >
           {busy === "stop" ? "Stopping…" : "Stop"}
         </button>
-        <button ref={clearButton} type="button" className="danger-button" disabled={!idle || confirming} onClick={() => setConfirming(true)}>
-          {busy === "clear" ? "Clearing…" : "Clear saved profile"}
-        </button>
+        {clearFirst ? null : clearProfile}
       </div>
       {confirming ? (
         <div
@@ -432,7 +406,7 @@ export function BrowserAuthPanel({
           }}
         >
           <span>
-            Delete the saved CF4 browser profile on {hostLabel}? The browser is stopped, and saved sign-ins and saved browser downloads are removed for all projects on this host.
+            Delete the saved CF4 browser profile on {hostLabel}? The browser is stopped, and saved sign-ins and saved browser downloads are removed for all projects on this host. This also resets Chrome's remote debugging switch, so the one-time setup runs again.
           </span>
           <button
             type="button"
@@ -455,7 +429,7 @@ export function BrowserAuthPanel({
         </div>
       ) : null}
 
-      {viewing && liveReach !== null && awaiting ? (
+      {viewing && viewable ? (
         <BrowserViewerModal
           bridge={bridge}
           hostLabel={hostLabel}

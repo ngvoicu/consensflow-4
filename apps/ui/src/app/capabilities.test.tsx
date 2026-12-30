@@ -125,16 +125,15 @@ const MISSING_RUNTIME: BrowserRuntimeStatusView = {
   persistentBrowserLabel: "Google Chrome",
   disposableVerified: false,
 };
-/** A ready host that names no browser for signed-in sessions: one on Chrome for Testing, or with none. */
+/** A ready host that names no browser for signed-in sessions. */
 const { persistentBrowserLabel: _unnamed, ...UNNAMED_RUNTIME } = READY_RUNTIME;
 /** The host's own words (`cf-host`): of a runtime not installed, of one being installed, of a machine with no Node.js and what to do about it. */
 const HOST_NOT_INSTALLED = "ConsensFlow's host-private browser runtime is not installed yet. Run setup from Host Settings to install it automatically.";
 const HOST_INSTALLING = "Installing ConsensFlow's host-private browser runtime and Chrome for Testing.";
 const HOST_NO_NODE = "Node.js 20 or newer was not found on this host.";
 const NEEDS_NODE = "Install Node.js 20 or newer (including npm) on this host.";
-/** What it says of the vendor's browser, and of Chrome for Testing. */
-const VENDOR_NOTICE = "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).";
-const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
+/** What it says of the vendor's browser. */
+const VENDOR_NOTICE = "Version 159. Runs in ConsensFlow's isolated host profile directory (never touches personal browser profiles).";
 
 /**
  * A host that counts revisions for integration choices and keeps native memory separately.
@@ -189,7 +188,7 @@ function capabilitiesHost(
     }
     if (!aboutCapabilities(req)) {
       others.push(req.op);
-      return req.op === "browserAuthStatus" ? { kind: "browserAuth", session: { state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 0 } } : { kind: "ok" };
+      return req.op === "browserAuthStatus" ? { kind: "browserAuth", session: { state: "idle", browserRunning: false, interactiveViewerAvailable: false, viewerTokenActive: false, updatedAtMs: 0 } } : { kind: "ok" };
     }
     sent.push(req);
     const gate = held.get(req.op);
@@ -1784,7 +1783,7 @@ describe("Settings → Capabilities: the way to the host's CF4 browser", () => {
     // Read for its state, and opened by nobody: looking is not signing in.
     expect(host.others.filter((op) => op.startsWith("browser"))).toEqual(["browserAuthStatus"]);
     // Manual profile maintenance controls remain intact inside Settings -> Capabilities -> Open CF4 browser.
-    expect(button(browser as HTMLElement, "Open CF4 browser")).toBeDefined();
+    expect(button(browser as HTMLElement, "Open browser")).toBeDefined();
     expect(button(browser as HTMLElement, "Clear saved profile")).toBeDefined();
     // Whether the host has a screen was read with the capabilities: it is said here, and not asked again.
     expect(browser?.querySelector(".browser-host")?.textContent).toBe("Host: Local (no screen)");
@@ -1849,37 +1848,6 @@ describe("Settings → Capabilities: Details", () => {
     expect(linesOf(diagnostic(page, "browser"))[0]).toBe("Not installed · Playwright 1.66.0 · Chromium 1259");
   });
 
-  it("warns, in the host's words, where signed-in sessions run in Chrome for Testing: trusted content only", async () => {
-    const host = capabilitiesHost({ runtime: { ...READY_RUNTIME, persistentBrowserKind: "cftTrustedOnly", persistentBrowserLabel: "Chrome for Testing", persistentBrowserNotice: CFT_NOTICE } });
-    const page = await openCapabilities(host);
-    expect(signedIn(page)?.dataset.kind).toBe("cftTrustedOnly");
-    expect(signedIn(page)?.dataset.tone).toBe("warn");
-    expect(signedIn(page)?.textContent).toBe(`Chrome for Testing: trusted content only. ${CFT_NOTICE}`);
-    // A warning by its mark as well as its colour, and none of the vendor's mark.
-    const mark = (at: ParentNode | null | undefined) => [...(at?.querySelectorAll("svg path") ?? [])].map((one) => one.getAttribute("d")).join(" ");
-    expect(mark(signedIn(page))).not.toBe("");
-    // Said, not announced as a failure: nothing went wrong, and the footer's alert stays for what does.
-    expect(alertOf(page)).toBeNull();
-    expect(signedIn(page)?.getAttribute("role")).toBeNull();
-    expect(diagnostic(page, "browser")?.textContent).not.toContain("personal profiles");
-    // The automation runtime is ready all the same: the two are told apart.
-    expect(linesOf(diagnostic(page, "browser"))[0]).toMatch(/^Ready · /);
-
-    clear();
-    const vendor = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME }));
-    expect(mark(signedIn(vendor))).not.toBe("");
-    expect(mark(signedIn(vendor))).not.toBe(mark(signedIn(page)));
-  });
-
-  it("says the limits of Chrome for Testing itself where the host sends no words for them", async () => {
-    const host = capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "cftTrustedOnly" } });
-    const page = await openCapabilities(host, { hostLabel: "Linux Box", isRemote: true });
-    expect(signedIn(page)?.dataset.tone).toBe("warn");
-    expect(signedIn(page)?.textContent).toBe(
-      "Chrome for Testing: trusted content only. It gets no vendor auto-updates. Install a signed production browser (Chrome, Edge or Brave) on Linux Box for general real-account browsing.",
-    );
-  });
-
   it("says of the vendor's browser what the host says of it, once: the profile is ConsensFlow's own", async () => {
     const host = capabilitiesHost({ runtime: { ...READY_RUNTIME, persistentBrowserNotice: VENDOR_NOTICE } });
     const page = await openCapabilities(host);
@@ -1888,17 +1856,36 @@ describe("Settings → Capabilities: Details", () => {
     expect(diagnostic(page, "browser")?.textContent?.match(/personal/g)).toHaveLength(1);
   });
 
-  it("warns where the host has no browser for signed-in sessions", async () => {
+  it("warns where the host has no browser for signed-in sessions, and says in the host's words what to do about it", async () => {
     const none = capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "unavailable" } });
     const page = await openCapabilities(none);
     expect(signedIn(page)?.dataset.kind).toBe("unavailable");
     expect(signedIn(page)?.dataset.tone).toBe("warn");
     expect(signedIn(page)?.textContent).toBe("No browser for signed-in sessions on Local.");
+    // Said, not announced as a failure: nothing went wrong, and the footer's alert stays for what does.
+    expect(alertOf(page)).toBeNull();
+    expect(signedIn(page)?.getAttribute("role")).toBeNull();
+    // The automation runtime is ready all the same: the two are told apart.
+    expect(linesOf(diagnostic(page, "browser"))[0]).toMatch(/^Ready · /);
+    // A warning by its mark as well as its colour, and none of the vendor's mark.
+    const mark = (at: ParentNode | null | undefined) => [...(at?.querySelectorAll("svg path") ?? [])].map((one) => one.getAttribute("d")).join(" ");
+    const warning = mark(signedIn(page));
+    expect(warning).not.toBe("");
 
     clear();
-    const why = "No Chrome, Edge or Brave was found, and Chrome for Testing is not installed.";
-    const told = await openCapabilities(capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "unavailable", persistentBrowserNotice: why } }));
-    expect(signedIn(told)?.textContent).toBe(`No browser for signed-in sessions on Local. ${why}`);
+    const vendor = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME }));
+    expect(mark(signedIn(vendor))).not.toBe("");
+    expect(mark(signedIn(vendor))).not.toBe(warning);
+
+    for (const why of [
+      "Install Google Chrome on this host to use signed-in pages.",
+      "Update Google Chrome on this host to version 144 or newer.",
+      "The saved profile belongs to Microsoft Edge. Clear it to use Google Chrome.",
+    ]) {
+      clear();
+      const told = await openCapabilities(capabilitiesHost({ runtime: { ...UNNAMED_RUNTIME, persistentBrowserKind: "unavailable", persistentBrowserNotice: why } }));
+      expect(signedIn(told)?.textContent).toBe(`No browser for signed-in sessions on Local. ${why}`);
+    }
   });
 
   it("says what is installed where that is not what the runtime is pinned to", async () => {
@@ -2303,62 +2290,62 @@ describe("the preview's made-up host", () => {
     expect(saidIn(cellOf(page, "codex", "computerUse")).integration).toBe("ConsensFlow");
   });
 
-  it("at ?preview=login-request, starts auto-opened for the active origin, supports focus_if_open, and tears down cleanly on dismiss", async () => {
-    const link = preview("login-request");
-    const events: Array<{ state: string; pending: number | undefined; origin: string | undefined }> = [];
-    link.onEvent((event) => {
-      if (event.event === "browserAuthChanged") {
-        events.push({
-          state: event.session.state,
-          pending: event.session.pendingLoginRequests?.length,
-          origin: event.session.activeLoginOrigin,
-        });
-      }
-    });
-    const before = await link.request({ op: "browserAuthStatus" });
-    expect(before).toMatchObject({
-      kind: "browserAuth",
-      session: {
-        state: "awaitingLogin",
-        activeLoginOrigin: "https://accounts.example.com",
-        pendingLoginRequests: [{ id: "login-1", origin: "https://accounts.example.com", requesters: [{ member: "w1", taskId: "T-4" }, { member: "w2", taskId: "T-9" }] }],
-      },
-    });
-    // Focusing the same origin preserves awaitingLogin without interrupting it; a different origin is refused as busy.
-    const focused = await link.request({ op: "browserAuthOpen", url: "https://accounts.example.com/signin?continue=billing", focus_if_open: true });
-    expect(focused).toMatchObject({
-      kind: "browserAuth",
-      session: { state: "awaitingLogin", activeLoginOrigin: "https://accounts.example.com", pendingLoginRequests: [{ id: "login-1" }] },
-    });
-    const busy = await link.request({ op: "browserAuthOpen", url: "https://mail.example.org/", focus_if_open: true });
-    expect(busy).toMatchObject({ kind: "error", code: "browser-auth-busy" });
-
-    // Dismissing the active request removes it and cleanly ends the manual session (keeping the saved profile).
-    const dismissed = await link.request({ op: "browserLoginDismiss", request_id: "login-1" });
-    expect(dismissed).toMatchObject({ kind: "browserAuth", session: { state: "stopped" } });
-    expect(dismissed.kind === "browserAuth" && dismissed.session.pendingLoginRequests).toBeUndefined();
-    expect(dismissed.kind === "browserAuth" && dismissed.session.activeLoginOrigin).toBeUndefined();
-    await settle();
-    expect(events).toEqual([
-      { state: "awaitingLogin", pending: 1, origin: "https://accounts.example.com" },
-      { state: "stopped", pending: undefined, origin: undefined },
-    ]);
-
-    // Signing in ends the active request too, and so does clearing the profile.
-    for (const [op, expectedState] of [
-      ["browserAuthResume", "authenticated"],
-      ["browserAuthClear", "idle"],
-    ] as const) {
-      const other = preview("login-request");
-      const answer = await other.request({ op });
-      expect(answer).toMatchObject({ kind: "browserAuth", session: { state: expectedState } });
-      expect(answer.kind === "browserAuth" && answer.session.pendingLoginRequests).toBeUndefined();
-      expect(answer.kind === "browserAuth" && answer.session.activeLoginOrigin).toBeUndefined();
+  it("at ?preview=login-request, has a connected browser with a sign-in that Done or Dismiss ends, and nothing else", async () => {
+    for (const op of ["browserLoginDone", "browserLoginDismiss"] as const) {
+      const link = preview("login-request");
+      const events: Array<{ state: string; running: boolean; pending: number | undefined }> = [];
+      link.onEvent((event) => {
+        if (event.event === "browserAuthChanged") {
+          const { state, browserRunning, pendingLoginRequests } = event.session;
+          events.push({ state, running: browserRunning, pending: pendingLoginRequests?.length });
+        }
+      });
+      expect(await link.request({ op: "browserAuthStatus" })).toMatchObject({
+        kind: "browserAuth",
+        session: {
+          state: "ready",
+          browserRunning: true,
+          pendingLoginRequests: [{ id: "login-1", origin: "https://accounts.example.com", requesters: [{ member: "w1", taskId: "T-4" }, { member: "w2", taskId: "T-9" }] }],
+        },
+      });
+      expect(await link.request({ op: "browserAuthOpen", request_id: "login-1" })).toMatchObject({ kind: "browserAuth", session: { state: "ready", pendingLoginRequests: [{ id: "login-1" }] } });
+      expect(await link.request({ op: "browserAuthOpen", request_id: "login-0" })).toMatchObject({ kind: "error", code: "login-request-cancelled" });
+      const over = await link.request({ op, request_id: "login-1" });
+      expect(over).toMatchObject({ kind: "browserAuth", session: { state: "ready", browserRunning: true } });
+      expect(over.kind === "browserAuth" && over.session.pendingLoginRequests).toBeUndefined();
+      await settle();
+      expect(events).toEqual([
+        { state: "ready", running: true, pending: 1 },
+        { state: "ready", running: true, pending: undefined },
+      ]);
     }
     // The plain preview has none.
     const plain = await fixtureLink().request({ op: "browserAuthStatus" });
     expect(plain.kind === "browserAuth" && plain.session.pendingLoginRequests).toBeUndefined();
-    expect(plain.kind === "browserAuth" && plain.session.activeLoginOrigin).toBeUndefined();
+  });
+
+  it("at ?preview=browser-…, waits for its owner as the real one does: setup, Allow, connected; and Stop, Connect and Clear", async () => {
+    const at = async (link: ReturnType<typeof preview>, request: HostRequest = { op: "browserAuthStatus" }) => {
+      const answer = await link.request(request);
+      return answer.kind === "browserAuth" ? [answer.session.state, answer.session.browserRunning] : answer;
+    };
+    const setup = preview("browser-setup");
+    expect(await at(setup)).toEqual(["awaitingSetup", true]);
+    expect(await at(setup, { op: "browserAuthOpen" })).toEqual(["awaitingAllow", true]);
+    expect(await at(setup, { op: "browserAuthOpen" })).toEqual(["ready", true]);
+    expect(await at(setup, { op: "browserAuthStop" })).toEqual(["stopped", false]);
+    expect(await at(setup, { op: "browserAuthClear" })).toEqual(["idle", false]);
+
+    const lost = preview("browser-disconnected");
+    expect(await at(lost)).toEqual(["disconnected", true]);
+    expect(await at(lost, { op: "browserLoginDone", request_id: "login-1" })).toMatchObject({ kind: "error", code: "browser-not-connected" });
+    expect(await at(lost, { op: "browserAuthOpen" })).toEqual(["awaitingAllow", true]);
+    expect(await at(preview("browser-allow"))).toEqual(["awaitingAllow", true]);
+
+    const other = preview("browser-other-profile");
+    expect(await at(other)).toEqual(["idle", false]);
+    expect(await at(other, { op: "browserAuthOpen" })).toMatchObject({ kind: "error", code: "browser-unavailable", message: "The saved profile belongs to Microsoft Edge. Clear it to use Google Chrome." });
+    expect(await other.request({ op: "browserAuthClear" })).toMatchObject({ kind: "browserAuth", session: { state: "idle", persistentBrowserKind: "vendorSigned", persistentBrowserLabel: "Google Chrome" } });
   });
 
   it("tells whoever opened Settings of the capabilities as the host answers them, and asks the host nothing more for it", async () => {

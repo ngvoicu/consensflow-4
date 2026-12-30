@@ -845,17 +845,22 @@ async fn browser_login_dismiss_and_auth_events_refuse_member_and_counsel_sockets
     };
 
     // Member and Counsel sockets inside PTY panes MUST be refused `BrowserLoginDismiss` and
-    // NEVER receive `BrowserAuthChanged`.
+    // `BrowserLoginDone`, and NEVER receive `BrowserAuthChanged`.
     for pane in [&worker_pane, &counsel_pane] {
         pane.handle.write_input(b"child\n").unwrap();
         let (control, _) = timeout(LIMIT, scene.control.accept()).await.unwrap().unwrap();
         let mut in_pane = scene.accept(control).await;
         assert!(matches!(in_pane.request(hello_sub.clone()).await, HostResponse::Hello { .. }));
-        let resp = in_pane.request(HostRequest::BrowserLoginDismiss { request_id: "login-1".into() }).await;
-        assert!(
-            matches!(resp, HostResponse::Error { ref code, .. } if code == "not-allowed"),
-            "in-pane socket must be refused BrowserLoginDismiss: {resp:?}"
-        );
+        for request in [
+            HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
+            HostRequest::BrowserLoginDone { request_id: "login-1".into() },
+        ] {
+            let resp = in_pane.request(request.clone()).await;
+            assert!(
+                matches!(resp, HostResponse::Error { ref code, .. } if code == "not-allowed"),
+                "in-pane socket must be refused {request:?}: {resp:?}"
+            );
+        }
         // Trigger a browser auth broadcast; member/Counsel socket must receive ZERO events.
         let _ = scene.ctx.browser.handle_host_request(
             HostRequest::BrowserAuthStop,
@@ -871,14 +876,18 @@ async fn browser_login_dismiss_and_auth_events_refuse_member_and_counsel_sockets
         in_pane.close().await;
     }
 
-    // Verified Person socket outside any member pane CAN call `BrowserLoginDismiss` (idempotent
-    // when absent, invalid-request when empty).
+    // Verified Person socket outside any member pane CAN call both: a missing request may be
+    // dismissed again, an empty name is invalid, and nothing is done before the browser is connected.
     let mut person = scene.external().await;
     assert!(matches!(person.request(hello_sub).await, HostResponse::Hello { .. }));
     let empty_err = person.request(HostRequest::BrowserLoginDismiss { request_id: "  ".into() }).await;
     assert!(matches!(empty_err, HostResponse::Error { ref code, .. } if code == "invalid-request"), "{empty_err:?}");
     let ok = person.request(HostRequest::BrowserLoginDismiss { request_id: "login-missing".into() }).await;
     assert!(matches!(ok, HostResponse::BrowserAuth { .. }), "{ok:?}");
+    for (request_id, refusal) in [("", "invalid-request"), ("login-missing", "browser-not-connected")] {
+        let done = person.request(HostRequest::BrowserLoginDone { request_id: request_id.into() }).await;
+        assert!(matches!(done, HostResponse::Error { ref code, .. } if code == refusal), "{done:?}");
+    }
     person.close().await;
 }
 

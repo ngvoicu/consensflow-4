@@ -497,7 +497,7 @@ pub(crate) fn serve_within(env: &Env, input: &mut dyn BufRead, out: &mut dyn Wri
 #[cfg(unix)]
 mod tests {
     use std::ffi::OsString;
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::BufReader;
     use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread::JoinHandle;

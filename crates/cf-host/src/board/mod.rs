@@ -1958,7 +1958,7 @@ impl BoardRuntime {
         browser.set_login_notifier(Arc::new(move |requests, resolution| {
             login_notifier.notify(requests, resolution);
         }));
-        // Direct BoardRuntime callers also share the host's manual sign-in fence.
+        // Direct BoardRuntime callers also share the host's sign-in pause.
         desktop.set_browser(&browser);
 
         // Wire per-host Computer Use enable/disable persistence (`app_settings['desktop_control_enabled']`)

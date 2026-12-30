@@ -11,7 +11,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
-import { displaySafePath } from "./browser";
+import { CopySetupAddress, displaySafePath, openLabel, type OwnerStep, ownerStepOf, OwnerStepWords, sameUserNotice } from "./browser";
 import { LimitLines, TryAgain, Words } from "./Cooldowns";
 import { useHiddenNotices } from "./hiddenNotices";
 import { useCardsNow, useStopStart } from "./hooks";
@@ -53,25 +53,26 @@ export interface BoardActions {
 }
 
 /**
- * The sign-ins agents wait for in the host's CF4 browser, and what the person may do about each.
- * They are the host's, not a project's: its one browser profile is shared by every project on it.
+ * The host's CF4 browser as For You shows it: what it waits for its owner to do, the sign-ins
+ * agents wait for in it, and what the person may do about each. They are the host's, not a
+ * project's: its one browser is shared by every project on it. Each act answers why it failed, or
+ * `null` when it succeeded.
  */
 export interface LoginRequests {
   /** One for each site asked for, however many agents ask for it. */
   pending: readonly BrowserLoginRequestView[];
   /** The host the window is on, said where a request names none. */
   hostLabel: string;
-  /** Current host CF4 browser session state. */
+  /** What the browser is doing, where the host has said. */
   state?: BrowserAuthState | undefined;
-  /** Canonical origin currently open in the host's manual CF4 browser while `state === "awaitingLogin"`. */
-  activeLoginOrigin?: string | undefined;
   /** Plain-language host-shared and same-user notice sent by the host, when present. */
   sameUserNotice?: string | undefined;
-  /** Shows or opens the host's CF4 browser (or headless viewer) for this request. Answers why it failed, or `null` when it succeeded. */
-  onShowBrowser: (request: BrowserLoginRequestView) => Promise<string | null>;
-  /** Completes sign-in and hands the browser back to waiting agents. Answers why it failed, or `null` when it succeeded. */
+  /** Opens, connects or shows the browser (in the remote viewer on a host with no screen), on the page of `request` if there is one. */
+  onShowBrowser: (request?: BrowserLoginRequestView) => Promise<string | null>;
+  /** Ends the browser: agents cannot use it until the person opens it. */
+  onStop: () => Promise<string | null>;
+  /** Tells the agents that wait for it that the person has signed in. */
   onDone: (request: BrowserLoginRequestView) => Promise<string | null>;
-  /** Answers why the host did not dismiss it, or `null` when it did. */
   onDismiss: (request: BrowserLoginRequestView) => Promise<string | null>;
 }
 
@@ -462,25 +463,72 @@ export function PendingApprovalStrip({
 /** Who asks for a sign-in: "@w1 (T-4 · pantry)". */
 const requesterWords = ({ member, taskId, projectSlug }: BrowserLoginRequester) => `@${member} (${taskId === undefined ? projectSlug : `${taskId} · ${projectSlug}`})`;
 
-/** Plain-language host-shared & same-user notice shown on the For You login item when the host sends none. */
-const loginSameUserNotice = (hostLabel: string) =>
-  `Saved logins in the CF4 browser are shared across projects on ${hostLabel}. Authenticated browser automation, captures, tracing, and diagnostics pause while you sign in (isolated sessions stay available). Other processes running as your user on ${hostLabel} could still observe the browser profile or window.`;
+/** Asks one thing at a time of the host's browser for a strip, and keeps why the last one came to nothing. */
+function useBrowserAsk<Act extends string>() {
+  const [asking, setAsking] = useState<Act | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const run = async (act: Act, request: () => Promise<string | null>, prefix?: string) => {
+    setAsking(act);
+    setProblem(null);
+    const why = await request();
+    setAsking(null);
+    setProblem(why === null ? null : prefix ? `${prefix}: ${why}` : why);
+  };
+  return { asking, problem, setProblem, run };
+}
+
+/**
+ * What the host's CF4 browser waits for its owner to do before agents can use it: its one-time
+ * setup, Chrome's own Allow question, or being connected again. One for the host, whether or not
+ * an agent waits for a sign-in.
+ */
+function OwnerStepStrip({ step, logins }: { step: OwnerStep; logins: LoginRequests }) {
+  const { asking, problem, run } = useBrowserAsk<"show" | "stop">();
+  const busy = asking !== null;
+  return (
+    <li className="strip" data-kind="browser-step" data-step={step}>
+      <div className="strip-line">
+        <span className="strip-number">Browser</span>
+        <span className="strip-title">
+          <OwnerStepWords step={step} hostLabel={logins.hostLabel} />
+        </span>
+        <span className="strip-route">{step === "disconnected" ? "not connected" : "in its window"}</span>
+      </div>
+      <div className="strip-actions">
+        {step === "awaitingSetup" ? <CopySetupAddress /> : null}
+        <button type="button" className="primary-button" disabled={busy} aria-busy={asking === "show" || undefined} onClick={() => void run("show", () => logins.onShowBrowser())}>
+          {openLabel(step, asking === "show")}
+        </button>
+        <button
+          type="button"
+          className="quiet-button"
+          disabled={busy}
+          aria-busy={asking === "stop" || undefined}
+          title="Closes the CF4 browser. Agents cannot use it until you open it."
+          onClick={() => void run("stop", logins.onStop)}
+        >
+          {asking === "stop" ? "Stopping…" : step === "disconnected" ? "Stop" : "Not now"}
+        </button>
+      </div>
+      {problem !== null ? <Problem>{problem}</Problem> : null}
+    </li>
+  );
+}
 
 /**
  * A sign-in agents wait for in the host's CF4 browser: the site, the host, who asks and why,
- * a compact host-shared/same-user notice, and direct Show browser / Done / Dismiss actions.
- * The host auto-opens the browser on `requestLogin` unless another session is active or auto-open
- * failed (surfaced via `request.openError`). Done hands the browser back in one click; Dismiss
- * cancels the wait and closes a manual browser opened for this request.
+ * a compact host-shared/same-user notice, and what to do about it. The host opens the page by
+ * itself unless another one is in front, the browser waits for its owner, or opening it failed
+ * (surfaced via `request.openError`). Done tells the waiting agents, and is there only while they
+ * can use the browser. Neither it nor Dismiss closes anything.
  */
 function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestView; logins: LoginRequests }) {
-  const [action, setAction] = useState<"show" | "done" | "dismiss" | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const { asking, problem, setProblem, run } = useBrowserAsk<"show" | "done" | "dismiss">();
 
   // Drop an older action error when the host updates or clears `openError` on this request.
   useEffect(() => {
     setProblem(null);
-  }, [request.openError]);
+  }, [request.openError, setProblem]);
 
   const host = request.hostLabel || logins.hostLabel;
   // The page asked for, where it says more than its site, and never its query or fragment.
@@ -488,25 +536,11 @@ function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestVi
   const requesters = [...new Set(request.requesters.map(requesterWords))];
   const reasons = [...new Set(request.requesters.map((one) => one.reason.trim()).filter((reason) => reason !== ""))];
   const openError = request.openError?.trim() || null;
-  const activeOrigin = logins.activeLoginOrigin;
-  const manualSettingsOpen = logins.state === "awaitingLogin" && activeOrigin === undefined;
-  const anotherOriginActive = logins.state === "awaitingLogin" && activeOrigin !== undefined && activeOrigin !== request.origin;
-  const activeForThisOrigin = logins.state === "awaitingLogin" && activeOrigin === request.origin;
-  const busy = action !== null;
-  const doneDisabled = busy || !activeForThisOrigin;
+  const busy = asking !== null;
   const displayedError = !busy ? (problem ?? openError) : null;
-  const notice = logins.sameUserNotice?.trim() || loginSameUserNotice(host);
-
-  const run = async (kind: "show" | "done" | "dismiss", act: () => Promise<string | null>, prefix?: string) => {
-    setAction(kind);
-    setProblem(null);
-    const why = await act();
-    setAction(null);
-    setProblem(why === null ? null : prefix ? `${prefix}: ${why}` : why);
-  };
 
   return (
-    <li className="strip" data-kind="login-request" data-request={request.id} data-active={activeForThisOrigin ? "true" : undefined}>
+    <li className="strip" data-kind="login-request" data-request={request.id}>
       <div className="strip-line">
         <span className="strip-number">Login</span>
         <span className="strip-title">
@@ -521,57 +555,36 @@ function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestVi
         </span>
         <span className="strip-route">CF4 browser on {host}</span>
       </div>
-      {anotherOriginActive ? (
-        <p className="login-queued">
-          Sign-in is currently open for <strong>{activeOrigin}</strong>. Finish or dismiss it first.
-        </p>
-      ) : manualSettingsOpen ? (
-        <p className="login-queued">
-          A manual CF4 browser session is open from App settings. Resume or stop it in App settings first.
-        </p>
-      ) : null}
       <div className="strip-actions">
-        <button
-          type="button"
-          className={activeForThisOrigin ? "quiet-button" : "primary-button"}
-          disabled={busy}
-          aria-busy={action === "show" || undefined}
-          onClick={() => void run("show", () => logins.onShowBrowser(request))}
-        >
-          {action === "show" ? "Opening…" : "Show browser"}
+        <button type="button" className="primary-button" disabled={busy} aria-busy={asking === "show" || undefined} onClick={() => void run("show", () => logins.onShowBrowser(request))}>
+          {openLabel(logins.state, asking === "show")}
         </button>
-        <button
-          type="button"
-          className={activeForThisOrigin ? "primary-button" : "quiet-button"}
-          disabled={doneDisabled}
-          aria-busy={action === "done" || undefined}
-          title={
-            anotherOriginActive
-              ? `Finish or dismiss ${activeOrigin} first`
-              : manualSettingsOpen
-                ? "Resume or stop the manual App settings session first"
-                : !activeForThisOrigin
-                  ? "Open the browser for this sign-in first"
-                  : "Finish sign-in and resume waiting agents"
-          }
-          onClick={() => void run("done", () => logins.onDone(request))}
-        >
-          {action === "done" ? "Finishing…" : "Done"}
-        </button>
+        {logins.state === "ready" ? (
+          <button
+            type="button"
+            className="quiet-button"
+            disabled={busy}
+            aria-busy={asking === "done" || undefined}
+            title="Tell the waiting agents that you have signed in"
+            onClick={() => void run("done", () => logins.onDone(request))}
+          >
+            {asking === "done" ? "Finishing…" : "Done"}
+          </button>
+        ) : null}
         <button
           type="button"
           className="quiet-button"
           disabled={busy}
-          aria-busy={action === "dismiss" || undefined}
+          aria-busy={asking === "dismiss" || undefined}
           onClick={() => void run("dismiss", () => logins.onDismiss(request), "Not dismissed")}
         >
-          {action === "dismiss" ? "Dismissing…" : "Dismiss"}
+          {asking === "dismiss" ? "Dismissing…" : "Dismiss"}
         </button>
       </div>
       {displayedError !== null ? <Problem>{displayedError}</Problem> : null}
       <p className="login-notice">
         <Icon paths={ICONS.info} />
-        <span>{notice}</span>
+        <span>{logins.sameUserNotice?.trim() || sameUserNotice(host)}</span>
       </p>
     </li>
   );
@@ -581,8 +594,8 @@ function LoginRequestStrip({ request, logins }: { request: BrowserLoginRequestVi
 const terminalOf = ({ member, task }: InTerminal) => `${member.name} ${task ?? ""}`;
 
 /**
- * What waits for the person: sign-ins agents ask for in the host's CF4 browser, pending Counsel
- * drafts, what was written to them, and blocked terminals. A blocked terminal's notice can be
+ * What waits for the person: what the host's CF4 browser needs of them, sign-ins agents ask for
+ * in it, pending Counsel drafts, what was written to them, and blocked terminals. A blocked terminal's notice can be
  * hidden here, for that wait of that terminal and in this window only (`hiddenNotices`): the head
  * counts the hidden and shows them again.
  */
@@ -601,7 +614,8 @@ export function ForYou({
   const waits = useMemo(() => waitingForYou(board), [board]);
   const notices = useHiddenNotices(sessionScope, board.project.slug, waits.inTerminal);
   const logins = actions.logins;
-  const visibleCount = (logins?.pending.length ?? 0) + waits.inboxCount + notices.visible.length;
+  const step = ownerStepOf(logins?.state);
+  const visibleCount = (step === null ? 0 : 1) + (logins?.pending.length ?? 0) + waits.inboxCount + notices.visible.length;
   const hiddenCount = notices.hidden.length;
   const section = useRef<HTMLElement>(null);
   // A press that takes its own button away says where the keyboard goes next: to the button that
@@ -635,6 +649,7 @@ export function ForYou({
       </div>
       {visibleCount > 0 ? (
         <ul className="strips">
+          {logins && step !== null ? <OwnerStepStrip key={step} step={step} logins={logins} /> : null}
           {logins?.pending.map((request) => <LoginRequestStrip key={request.id} request={request} logins={logins} />)}
           {waits.pendingApprovals.map((pending) => (
             <PendingApprovalStrip

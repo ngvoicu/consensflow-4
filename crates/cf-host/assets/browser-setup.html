@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Set up the CF4 browser</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 18px/1.5 system-ui, sans-serif; max-width: 660px; margin: 64px auto; padding: 0 24px }
+  li { margin: 16px 0 }
+  code { font-size: 16px; padding: 4px 8px; border: 1px solid; border-radius: 6px; user-select: all }
+  button { font: inherit; padding: 4px 14px }
+</style>
+<h1>Set up the CF4 browser</h1>
+<p><b>This window is the CF4 browser.</b> Change this setting only here, never in your own Chrome.</p>
+<ol>
+  <li>Copy this address: <code id="address">chrome://inspect/#remote-debugging</code>
+    <button type="button" id="copy">Copy</button></li>
+  <li>Paste it into the address bar of <b>this window</b> and press Return.</li>
+  <li>Switch on “Allow remote debugging for this browser instance”. If it is on already, switch it off and on.</li>
+  <li>When Chrome asks, click <b>Allow</b>.</li>
+</ol>
+<script>
+  const copy = document.getElementById("copy");
+  copy.onclick = async () => {
+    await navigator.clipboard.writeText(document.getElementById("address").textContent);
+    copy.textContent = "Copied";
+  };
+</script>

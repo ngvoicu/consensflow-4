@@ -1,6 +1,7 @@
 // Stands in for playwright-core. What a page does is named by its address.
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import path from "node:path";
 
 const PIXELS = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAD0lEQVR4nGP4jwMwDC0JALoev0Ewkwr8AAAAAElFTkSuQmCC";
 const MIDDLE = { x: 5, y: 5 };
@@ -11,6 +12,11 @@ const TITLES = {
 };
 
 const log = (line) => fs.appendFileSync(new URL("./stub.log", import.meta.url), `${line}\n`);
+const soon = (work) => void setTimeout(work, 50);
+
+/** Everybody who listens to the running Chrome. */
+const debuggers = new Set();
+const tellDebuggers = (event, params) => debuggers.forEach((listener) => listener.emit(event, params));
 
 /** A frame with one field that is not sensitive. A silent one does not say so. */
 function makeFrame(name, parent = null) {
@@ -21,6 +27,7 @@ function makeFrame(name, parent = null) {
     parentFrame: () => parent,
     isDetached: () => false,
     frameElement: async () => name,
+    evaluate: async () => {},
     locator: (selector) => ({
       what: `passwords in ${name}`,
       all: async () => {
@@ -47,10 +54,26 @@ function makeComponentDocument({ isClosed }) {
   return document;
 }
 
+class Debugger extends EventEmitter {
+  constructor(answers) {
+    super();
+    this.answers = answers;
+    debuggers.add(this);
+  }
+
+  send = async (method, params) => this.answers[method]?.(params);
+  detach = async () => void debuggers.delete(this);
+}
+
 /** Runs an expression in the page as the browser's debugger does, and describes the elements it lists. */
 function makeCdpSession(page) {
   let listed;
-  const answers = {
+  const unlessItHangs = (answer) => () => {
+    if (!page.hangs) return answer();
+    log(`no answer from ${page.url()}`);
+    return new Promise(() => {});
+  };
+  const session = new Debugger({
     "Runtime.evaluate": ({ expression }) => {
       globalThis.document = page.document;
       listed = (0, eval)(expression);
@@ -60,21 +83,36 @@ function makeCdpSession(page) {
       result: listed.map((_, at) => ({ value: { subtype: "node", objectId: String(at) } })),
     }),
     "DOM.describeNode": ({ objectId }) => ({ node: { shadowRoots: listed[objectId].closedRoots } }),
-  };
-  return { send: async (method, params) => answers[method]?.(params), detach: async () => {} };
+    "Page.enable": unlessItHangs(() => ({})),
+    "Page.getFrameTree": unlessItHangs(() => ({ frameTree: { frame: { id: page.id } } })),
+  });
+  session.detach = unlessItHangs(session.detach);
+  return session;
 }
 
+/** The folder Chrome saves in. There is one for the whole browser. */
+let downloadFolder;
+
+/** Chrome saves a file that says where it came from. */
+function chromeDownloads(frameId, name, content, { state = "completed", takes = 50 } = {}) {
+  const guid = `${name}-${frameId}`;
+  const filePath = path.join(downloadFolder, name);
+  tellDebuggers("Browser.downloadWillBegin", { frameId, guid });
+  setTimeout(() => {
+    if (state === "completed") fs.writeFileSync(filePath, content);
+    tellDebuggers("Browser.downloadProgress", { guid, state, filePath });
+  }, takes);
+}
+
+let pagesMade = 0;
+
 class Page extends EventEmitter {
-  constructor({ url = "about:blank", status = 0, referrer = "" } = {}) {
+  constructor(url = "about:blank") {
     super();
-    Object.assign(this, { at: url, status, referrer, closed: false, held: 0 });
+    Object.assign(this, { at: url, id: `page-${++pagesMade}`, closed: false, asked: [] });
     this.main = Object.assign(makeFrame("main"), { url: this.url });
     this.document = makeComponentDocument({ isClosed: false });
-    this.keyboard = {
-      down: async () => void (this.held += 1),
-      up: async () => void (this.held -= 1),
-      press: async () => this.pressed(),
-    };
+    this.keyboard = { down: async () => {}, up: async () => {}, press: async () => this.pressed() };
     this.mouse = {
       move: async () => {},
       wheel: async (_, distance) => {
@@ -86,52 +124,109 @@ class Page extends EventEmitter {
   does = (what) => this.at.includes(what);
   url = () => this.at;
   isClosed = () => this.closed;
-  opener = async () => null;
   mainFrame = () => this.main;
-  frames = () => (this.does("silent-frame") ? [this.main, this.silent, this.answering] : [this.main]);
+  frames = () => [this.main, ...(this.embedded ?? [])];
   viewportSize = () => ({ width: 800, height: 600 });
   title = async () => TITLES[this.at.split("/").at(-1)] ?? "Stub";
   waitForTimeout = async () => {};
-  bringToFront = async () => {};
+  bringToFront = async () => log(`front ${this.at}`);
+  setViewportSize = async () => {};
+  emulateMedia = async () => {};
+  addInitScript = async () => log(`script in ${this.at.split("#")[0]}`);
   ariaSnapshotJSON = async () => [{ role: "link", name: "Next", ref: "e1", active: true }];
   getByRef = () => ({ evaluate: async () => LINK, click: async () => this.clicked() });
   waitForEvent = (event) => new Promise((resolve) => this.once(event, resolve));
+  requests = () => new Promise((resolve) => setTimeout(() => resolve(this.asked), 300));
 
   async goto(url) {
     this.at = url.replace("redirects-to-login", "login");
     this.document = makeComponentDocument({ isClosed: this.does("closed-section") });
     this.emit("framenavigated", this.main);
-    if (this.does("silent-frame")) {
-      this.silent = makeFrame("silent", this.main);
-      this.answering = makeFrame("answering", this.main);
+    if (this.does("silent-frame")) this.embedded = [makeFrame("silent", this.main), makeFrame("answering", this.main)];
+    if (this.does("embedded-frame")) this.embedded = [Object.assign(makeFrame("embedded", this.main), { id: "embedded" })];
+    if (this.does("beside-a-frame-that-hangs")) this.embedded = [Object.assign(makeFrame("stuck", this.main), { hangs: true })];
+    this.hangs = this.does("waits-for-a-slow-site");
+    this.answers(url);
+    if (this.does("dies-soon")) soon(() => context.emit("close"));
+    if (this.does("closes-soon")) soon(() => this.close());
+    if (this.does("asks")) soon(() => context.emit("dialog", this.makeDialog()));
+    if (this.does("while-the-owner-works")) {
+      soon(() => {
+        running.emit("dialog", running.show(new Page("https://owner.test/new-tab")).makeDialog());
+        log("the owner works");
+      });
     }
-    const request = { method: () => "GET", isNavigationRequest: () => true, frame: () => this.main };
-    const status = this.does("status/401") ? 401 : 200;
-    this.emit("response", { status: () => status, url: () => url, headers: () => ({}), request: () => request });
-    if (this.does("browser-dies-soon")) setTimeout(() => context.emit("close"), 50);
+    if (this.does("goes-on")) {
+      soon(() => {
+        this.at = `${url.split("?")[0]}/next`;
+        this.emit("framenavigated", this.main);
+        this.answers(this.at);
+      });
+    }
   }
 
-  /** Enter with a modifier opens a tab. */
+  /** The site answers with the document at `url`. */
+  answers(url) {
+    const isCheck = url.includes("bot-check") && !url.endsWith("/next");
+    const status = this.does("status/401") ? 401 : isCheck ? 403 : 200;
+    const headers = isCheck ? { "cf-mitigated": "challenge" } : {};
+    const response = { status: () => status, url: () => url, headers: () => headers, request: () => request };
+    const request = {
+      method: () => "GET",
+      isNavigationRequest: () => true,
+      frame: () => this.main,
+      existingResponse: () => response,
+    };
+    this.asked.push(request);
+    this.emit("response", response);
+  }
+
+  async clicked() {
+    if (this.does("click-fails")) throw new Error("the page is busy");
+    if (this.does("opens-a-page")) return this.opensPage();
+    if (context !== running) return void this.emit("download", this.makeDownload());
+    if (this.does("downloads-nothing")) return;
+    this.hangs = this.does("leaves-for-a-slow-site");
+    let from = this.id;
+    if (this.does("embedded-frame")) from = "embedded";
+    if (this.does("in-a-new-frame")) {
+      from = "added";
+      tellDebuggers("Page.frameAttached", { frameId: from, parentFrameId: this.id });
+    }
+    if (this.does("in-a-new-page")) {
+      from = "opened";
+      tellDebuggers("Target.targetCreated", { targetInfo: { targetId: from, openerId: this.id } });
+    }
+    if (this.does("owner-downloads")) chromeDownloads("owner", "private.csv", "the owner's");
+    const state = this.does("breaks-off") ? "canceled" : "completed";
+    if (!this.does("only-owner")) chromeDownloads(from, "report.csv", this.at, { state, takes: this.does("takes-long") ? 11_000 : 50 });
+  }
+
+  /** As `window.open` does. Playwright announces a page only after its first answer, and to its opener only if that is still there. */
+  opensPage() {
+    const opened = new Page(this.does("opens-a-page-that-checks") ? "https://guarded.test/bot-check" : `${this.at}/opened`);
+    running.targets.set(opened.id, opened);
+    tellDebuggers("Target.targetCreated", { targetInfo: { targetId: opened.id, openerId: this.id } });
+    if (this.does("and-closes-itself")) void this.close();
+    soon(() => {
+      opened.answers(opened.at);
+      context.show(opened);
+      if (!this.closed) this.emit("popup", opened);
+      log(`opened ${opened.at}`);
+    });
+  }
+
+  /** A key like Ctrl+Enter on a link opens a page without an opener. */
   pressed() {
-    if (this.held > 0 && !this.does("no-new-tab")) this.openTab();
+    if (this.does("opens-by-key")) context.show(new Page(`${this.at}/new`));
   }
 
-  clicked() {
-    if (this.does("late-tab")) this.once("close", () => this.openTab());
-    else this.emit("download", this.makeDownload());
-  }
-
-  /** The tab arrives later, and names no opener. */
-  openTab() {
-    const from = this.at.split("#")[0];
-    const referrer = this.does("to-another-site") ? `${new URL(from).origin}/` : from;
-    setTimeout(() => context.emit("page", new Page({ url: `${from}/new`, status: 403, referrer })), 50);
+  makeDialog() {
+    const answer = (how) => async () => log(`${how} the question of ${this.at}`);
+    return { page: () => this, type: () => "confirm", accept: answer("accepted"), dismiss: answer("dismissed") };
   }
 
   async evaluate(work, arg) {
-    const asked = String(work);
-    if (asked.includes("document.referrer")) return this.referrer;
-    if (asked.includes("responseStatus")) return this.status;
     if (work.name !== "readScrollOffsetsAt") return "";
     globalThis.document = this.document;
     return work(arg);
@@ -157,17 +252,80 @@ class Page extends EventEmitter {
     this.closed = true;
     log(`closed ${this.at}`);
     this.emit("close");
+    running.targets.delete(this.id);
+    tellDebuggers("Target.targetDestroyed", { targetId: this.id });
   }
 }
 
-const context = Object.assign(new EventEmitter(), {
-  pages: () => [],
-  newPage: async () => new Page(),
-  newCDPSession: async (page) => makeCdpSession(page),
-  close: async () => {},
-});
+class Context extends EventEmitter {
+  open = [];
+  /** What Chrome has open, also before Playwright announces it. */
+  targets = new Map();
+  pages = () => this.open.filter((page) => !page.closed);
+  addInitScript = async () => log("script in every page");
+  newCDPSession = async (page) => {
+    if (page.does?.("closes-in-that-moment")) throw new Error("Target page, context or browser has been closed");
+    return makeCdpSession(page);
+  };
+  close = async () => {};
+
+  show(page) {
+    if (!page.closed) this.targets.set(page.id, page);
+    this.open.push(page);
+    this.emit("page", page);
+    return page;
+  }
+
+  async newPage(options) {
+    if (options?.background) log("spare tab");
+    return this.show(new Page());
+  }
+
+  waitForEvent(event, { predicate }) {
+    return new Promise((resolve) => {
+      this.on(event, (value) => predicate(value) && resolve(value));
+    });
+  }
+}
+
+const running = new Context();
+/** The one browser of this process: a running Chrome, or one that was launched. */
+let context = running;
+
+/** The address says how Chrome answers. A number is the one of its process. */
+async function connectOverCDP(endpoint, options) {
+  log(`connect ${endpoint} ${JSON.stringify(options)}`);
+  const how = endpoint.split("/").at(-1);
+  if (how.startsWith("asks")) await new Promise(() => {});
+  if (how.startsWith("refuses")) throw new Error("WebSocket error: unexpected server response: 403 Forbidden");
+  if (how.startsWith("is-gone")) throw new Error("WebSocket error: unexpected server response: 404 Not Found");
+  if (!how.includes("without-tabs")) running.show(new Page("https://owner.test/mail"));
+  const session = () =>
+    new Debugger({
+      "SystemInfo.getProcessInfo": () => ({
+        processInfo: [{ type: "GPU", id: 1 }, { type: "browser", id: Number.parseInt(how, 10) }],
+      }),
+      "Target.createTarget": ({ url, background }) => {
+        const page = new Page(url);
+        log(`opened ${background ? "behind" : "in front"}`);
+        soon(() => running.show(page));
+        return { targetId: page.id };
+      },
+      "Target.getTargets": () => ({ targetInfos: [...running.targets.keys()].map((targetId) => ({ targetId, type: "page" })) }),
+      "Target.closeTarget": ({ targetId }) => {
+        if (!running.targets.has(targetId)) throw new Error("No target with given id found");
+        return void running.targets.get(targetId).close();
+      },
+      "Target.activateTarget": ({ targetId }) => log(`front again ${running.open.find(({ id }) => id === targetId).at}`),
+      "Browser.setDownloadBehavior": ({ behavior, downloadPath }) => {
+        log(`downloads ${behavior}`);
+        downloadFolder = downloadPath;
+      },
+    });
+  return { contexts: () => [running], newBrowserCDPSession: async () => session(), close: async () => log("let go") };
+}
 
 export const chromium = {
-  launch: async () => ({ newContext: async () => context, close: async () => {} }),
-  launchPersistentContext: async () => context,
+  connectOverCDP,
+  launch: async () => ({ newContext: async () => (context = new Context()), close: async () => {} }),
 };

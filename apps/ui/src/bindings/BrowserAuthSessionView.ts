@@ -4,11 +4,11 @@ import type { BrowserLoginRequestView } from "./BrowserLoginRequestView";
 import type { PersistentBrowserKind } from "./PersistentBrowserKind";
 
 /**
- * Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
+ * Owner-facing status snapshot of this host's CF4 browser.
  *
  * `same_user_notice` carries a plain-language boundary notice stating logins are shared across
  * projects on this host and that other same-user processes could observe the profile or display
- * (`m-4556`, `m-5229`). `active_login_origin` names the canonical origin currently open for
- * manual sign-in while `state == AwaitingLogin` (`m-6131`).
+ * (`m-4556`, `m-5229`). `browser_running` says whether the CF4 browser's Chrome runs, connected or
+ * not: Stop and the viewer follow it and not `state`.
  */
-export type BrowserAuthSessionView = { state: BrowserAuthState, sameUserNotice?: string, persistentBrowserKind?: PersistentBrowserKind, persistentBrowserLabel?: string, persistentBrowserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, pendingLoginRequests?: Array<BrowserLoginRequestView>, activeLoginOrigin?: string, };
+export type BrowserAuthSessionView = { state: BrowserAuthState, browserRunning: boolean, sameUserNotice?: string, persistentBrowserKind?: PersistentBrowserKind, persistentBrowserLabel?: string, persistentBrowserNotice?: string, interactiveViewerAvailable: boolean, viewerTokenActive: boolean, updatedAtMs: number, pendingLoginRequests?: Array<BrowserLoginRequestView>, };

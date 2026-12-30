@@ -5,9 +5,8 @@
 //!   `InternalTraceMetrics`).
 //! - Strict `http://` / `https://` URL validation BEFORE spawning any process (rejecting
 //!   `file://`, `chrome://`, `javascript:`, `data:`, etc.).
-//! - Suspension during host-wide `BrowserAuthState::AwaitingLogin`, protected across
-//!   `engine.start_in_env` by [`StartGate`] reservation fences so a concurrent `BrowserAuthOpen`
-//!   never lets a late-starting diagnostic execute during sign-in.
+//! - Its own isolated browser, so it runs beside the owner's CF4 browser, and a stop during its
+//!   start still ends it ([`StartGate`] reservation).
 //! - Standing authenticated profiles are NEVER exposed to diagnostics (always runs inside a fresh
 //!   ephemeral `BrowserLaunchMode::Disposable` session).
 //! - Verified child process-tree teardown on EVERY exit path; if `close()` returns `CleanupPending`
@@ -18,7 +17,7 @@ use std::sync::Arc;
 
 use cf_base::env::Env;
 use cf_engine::BoardError;
-use cf_proto::{BrowserAuthState, BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget};
+use cf_proto::{BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserTarget};
 
 use super::process::{ActiveDiagnosticRegistry, StartReservation};
 use super::sanitize::{sanitize_diagnostic_result, sanitize_error_message, validate_http_url};
@@ -86,19 +85,18 @@ impl Drop for DiagnosticSessionGuard<'_> {
     }
 }
 
-/// Validates inputs, enforces host-wide `AwaitingLogin` & isolated-only boundaries with a
+/// Validates inputs, enforces the isolated-only boundary with a
 /// caller-bound [`StartReservation`] acquired BEFORE probe/live validation, runs one allowlisted
 /// diagnostic operation inside an ephemeral disposable session, verifies child teardown, and
 /// retains any unclosed handle on `CleanupPending`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_diagnostic<F, L>(
+pub(crate) fn run_diagnostic<L>(
     engine: &dyn BrowserEngine,
     registry: &ActiveDiagnosticRegistry,
     reservation: StartReservation,
     live_check: L,
     env: &Env,
     project_incarnation: u64,
-    auth_state_fn: F,
     member_id: Option<i64>,
     task_id: Option<i64>,
     target: BrowserTarget,
@@ -107,18 +105,9 @@ pub(crate) fn run_diagnostic<F, L>(
     fallback_isolated_url: Option<&str>,
 ) -> Result<BrowserDiagnosticResult, BoardError>
 where
-    F: Fn() -> BrowserAuthState,
     L: Fn() -> bool,
 {
-    // 1. Strict host-wide suspension during owner manual sign-in (`eval-bcu-04b`, `m-4556`, `m-5229`).
-    if auth_state_fn() == BrowserAuthState::AwaitingLogin {
-        return Err(BoardError::Refused(
-            "browser diagnostics are suspended on this host while the CF4 browser is open for manual sign-in"
-                .to_owned(),
-        ));
-    }
-
-    // 2. Standing authenticated profiles are NEVER handed to Layer 3 diagnostics (`m-4533`).
+    // 1. Standing authenticated profiles are NEVER handed to Layer 3 diagnostics (`m-4533`).
     if target == BrowserTarget::Authenticated {
         return Err(BoardError::Refused(
             "browser diagnostics never run against standing authenticated profiles; use target 'isolated' with an http:// or https:// URL"
@@ -126,38 +115,30 @@ where
         ));
     }
 
-    // 3. Strictly validate `http://` or `https://` URL before spawning any child process.
+    // 2. Strictly validate `http://` or `https://` URL before spawning any child process.
     let raw_url = url
         .or(fallback_isolated_url)
         .ok_or_else(|| BoardError::Refused("browser diagnostic requires an http:// or https:// URL".to_owned()))?;
     let validated_url = validate_http_url(raw_url).map_err(BoardError::Refused)?;
 
-    // 4. Exhaustive allowlist check over `BrowserDiagnosticKind` (compile-time guarantee that any
+    // 3. Exhaustive allowlist check over `BrowserDiagnosticKind` (compile-time guarantee that any
     //    future variant must be explicitly audited before running diagnostics).
     match kind {
         BrowserDiagnosticKind::LighthousePerformanceSeo | BrowserDiagnosticKind::InternalTraceMetrics => {}
     }
     let allowed_kind = kind;
 
-    // 5. Revalidate pre-acquired `StartReservation`, live run ownership, and `AwaitingLogin`
-    //    BEFORE launching any diagnostic child process (`T-1639` #3).
+    // 4. Revalidate pre-acquired `StartReservation` and live run ownership BEFORE launching any
+    //    diagnostic child process (`T-1639` #3).
     if !reservation.is_valid() || !live_check() {
         return Err(BoardError::Refused(
             "browser diagnostic was cancelled because the run was stopped before launch".to_owned(),
         ));
     }
-    if auth_state_fn() == BrowserAuthState::AwaitingLogin {
-        return Err(BoardError::Refused(
-            "browser diagnostics are suspended on this host while the CF4 browser is open for manual sign-in"
-                .to_owned(),
-        ));
-    }
-
     let launch = BrowserLaunchRequest {
         mode: BrowserLaunchMode::Disposable,
         session_key: format!("diag-p{project_incarnation}-{}", uuid::Uuid::new_v4().simple()),
         profile_dir: None,
-        url: Some(validated_url.clone()),
     };
     let session: Arc<dyn OwnedBrowserSession> =
         Arc::from(engine.start_in_env(launch, env, None).map_err(map_engine_error_to_board)?);
@@ -166,7 +147,7 @@ where
     // `reservation` so any concurrent `BrowserAuthOpen`/`Stop`/`Clear` post-drain re-sweep ALWAYS
     // observes either an already-closed session or a live/retained handle in `registry`.
     let reg_id = registry.register(project_incarnation, member_id, task_id, Arc::clone(&session));
-    if !reservation.is_valid() || !live_check() || auth_state_fn() == BrowserAuthState::AwaitingLogin {
+    if !reservation.is_valid() || !live_check() {
         match session.close(DIAG_CLOSE_DEADLINE_MS) {
             Ok(BrowserShutdownState::Closed | BrowserShutdownState::AlreadyClosed)
             | Err(BrowserEngineError::SessionClosed(_)) => {
@@ -178,8 +159,7 @@ where
         }
         drop(reservation);
         return Err(BoardError::Refused(
-            "browser diagnostic was cancelled because this host entered manual sign-in or the run was stopped while starting"
-                .to_owned(),
+            "browser diagnostic was cancelled because the run was stopped while starting".to_owned(),
         ));
     }
 

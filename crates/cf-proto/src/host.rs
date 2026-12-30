@@ -151,6 +151,11 @@ use crate::quota::QuotaStatusView;
 // 34 also adds native_memory_enabled to HostCapabilitiesSet and HostCapabilitiesView,
 // plus HostCapabilitiesChanged for subscribed person connections.
 // 34 also adds `BoardCall::PromptOpen` for agy's Stop hook. The hook tolerates an older host.
+// 34 also makes the CF4 browser one Chrome that stays open and belongs to the owner:
+// `HostRequest::BrowserAuthOpen` takes `request_id` in place of `url` and `focus_if_open`,
+// `BrowserLoginDone` takes the place of `BrowserAuthResume`, `BrowserAuthState` has seven
+// states, `BrowserAuthSessionView::browser_running` takes the place of `active_login_origin`, and
+// `PersistentBrowserKind::CftTrustedOnly` is gone.
 pub const PROTOCOL_VERSION: u32 = 34;
 pub const MIN_PROTOCOL_VERSION: u32 = 34;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -515,31 +520,27 @@ pub enum HostRequest {
     /// disposable self-test, and returns the refreshed [`HostCapabilitiesView`] (`m-5361`).
     /// Person-only, refused on `LocalCliProxy`.
     HostBrowserProvision,
-    /// Reads the host-shared authenticated CF4 browser handover session state (`BCU-08`).
-    /// Person-only.
+    /// Reads the state of this host's CF4 browser (`BCU-08`). Person-only.
     BrowserAuthStatus,
-    /// Opens the host-shared CF4-managed persistent browser for manual owner sign-in (`BCU-08`,
-    /// `m-6131`). When `focus_if_open` is `true` (`Show browser`), brings an already-open manual
-    /// sign-in browser for the same sign-in to the front without restarting or discarding
-    /// in-progress input, and refuses to interrupt an active sign-in for a different origin.
-    /// Person-only.
+    /// The owner's one button for the CF4 browser: opens it, connects to it again, or shows it,
+    /// whichever it needs. With `request_id` the page of that sign-in request comes to the front,
+    /// without it the page that is there already, or an empty tab of the owner. Person-only.
     BrowserAuthOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
-        url: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        #[ts(as = "Option<bool>", optional)]
-        focus_if_open: bool,
+        request_id: Option<String>,
     },
-    /// Confirms owner sign-in completion and resumes agent access to the host-shared session (`BCU-08`).
-    /// Person-only.
-    BrowserAuthResume,
-    /// Immediately fences and stops active authenticated browser sessions on this host (`BCU-08`).
+    /// Ends the CF4 browser. Agents cannot use it until the owner opens it again (`BCU-08`).
     /// Person-only.
     BrowserAuthStop,
-    /// Stops active sessions and wipes the host-shared local persistent browser profile (`BCU-08`).
-    /// Person-only.
+    /// Ends the CF4 browser and deletes its saved profile (`BCU-08`). Person-only.
     BrowserAuthClear,
+    /// The owner has signed in for one sign-in request: its askers are told to go on. Returns
+    /// `HostResponse::BrowserAuth { session }`. Person-only and refused on `LocalCliProxy`: an
+    /// agent never reports its own sign-in as done.
+    BrowserLoginDone {
+        request_id: String,
+    },
     /// Dismisses a pending agent-requested sign-in handover on this host (`m-5611`), returning
     /// `HostResponse::BrowserAuth { session }`. Person-only and refused on `LocalCliProxy`.
     BrowserLoginDismiss {
@@ -1099,9 +1100,8 @@ mod tests {
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
-            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()), focus_if_open: false },
-            HostRequest::BrowserAuthOpen { url: Some("https://example.test".into()), focus_if_open: true },
-            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthOpen { request_id: None },
+            HostRequest::BrowserAuthOpen { request_id: Some("login-1".into()) },
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
             HostRequest::BrowserViewerStart { cols: Some(1280), rows: Some(800) },
@@ -1182,18 +1182,16 @@ mod tests {
             },
             HostResponse::BrowserAuth {
                 session: BrowserAuthSessionView {
-                    state: BrowserAuthState::Idle,
+                    state: BrowserAuthState::Ready,
+                    browser_running: true,
                     same_user_notice: None,
-                    persistent_browser_kind: Some(PersistentBrowserKind::CftTrustedOnly),
-                    persistent_browser_label: Some("Chrome for Testing".into()),
-                    persistent_browser_notice: Some(
-                        "Using Chrome for Testing (trusted content only; no vendor auto-updates).".into(),
-                    ),
+                    persistent_browser_kind: Some(PersistentBrowserKind::VendorSigned),
+                    persistent_browser_label: Some("Google Chrome".into()),
+                    persistent_browser_notice: None,
                     interactive_viewer_available: false,
                     viewer_token_active: false,
                     updated_at_ms: 42,
                     pending_login_requests: Vec::new(),
-                    active_login_origin: None,
                 },
             },
             HostResponse::BrowserViewer {
@@ -1219,11 +1217,14 @@ mod tests {
         assert_eq!(frame_val["event"], "browserViewerFrame");
         assert_eq!(serde_json::from_value::<HostEvent>(frame_val).unwrap(), frame);
 
-        let dismiss = HostRequest::BrowserLoginDismiss { request_id: "login-1".into() };
-        let dismiss_val = serde_json::to_value(&dismiss).unwrap();
-        assert_eq!(dismiss_val["op"], "browserLoginDismiss");
-        assert_eq!(dismiss_val["request_id"], "login-1");
-        assert_eq!(serde_json::from_value::<HostRequest>(dismiss_val).unwrap(), dismiss);
+        for (op, request) in [
+            ("browserLoginDone", HostRequest::BrowserLoginDone { request_id: "login-1".into() }),
+            ("browserLoginDismiss", HostRequest::BrowserLoginDismiss { request_id: "login-1".into() }),
+        ] {
+            let val = serde_json::to_value(&request).unwrap();
+            assert_eq!(val, serde_json::json!({ "op": op, "request_id": "login-1" }));
+            assert_eq!(serde_json::from_value::<HostRequest>(val).unwrap(), request);
+        }
 
         // `DesktopSuperviseArm.auto_restore` is additive and omitted when false for wire compatibility.
         let explicit_arm = HostRequest::DesktopSuperviseArm {
@@ -1248,6 +1249,7 @@ mod tests {
         let auth_ev = HostEvent::BrowserAuthChanged {
             session: BrowserAuthSessionView {
                 state: BrowserAuthState::Idle,
+                browser_running: false,
                 same_user_notice: None,
                 persistent_browser_kind: None,
                 persistent_browser_label: None,
@@ -1256,23 +1258,13 @@ mod tests {
                 viewer_token_active: false,
                 updated_at_ms: 99,
                 pending_login_requests: Vec::new(),
-                active_login_origin: None,
             },
         };
         let auth_ev_val = serde_json::to_value(&auth_ev).unwrap();
         assert_eq!(auth_ev_val["event"], "browserAuthChanged");
         assert_eq!(serde_json::from_value::<HostEvent>(auth_ev_val).unwrap(), auth_ev);
 
-        // `BrowserAuthOpen.focus_if_open` is additive and omitted when false for wire compatibility.
-        let open_default =
-            HostRequest::BrowserAuthOpen { url: Some("https://example.test/login".into()), focus_if_open: false };
-        let open_default_val = serde_json::to_value(&open_default).unwrap();
-        assert!(open_default_val.get("focus_if_open").is_none());
-        assert_eq!(serde_json::from_value::<HostRequest>(open_default_val).unwrap(), open_default);
-        let open_focus =
-            HostRequest::BrowserAuthOpen { url: Some("https://example.test/login".into()), focus_if_open: true };
-        let open_focus_val = serde_json::to_value(&open_focus).unwrap();
-        assert_eq!(open_focus_val["focus_if_open"], true);
-        assert_eq!(serde_json::from_value::<HostRequest>(open_focus_val).unwrap(), open_focus);
+        let open = serde_json::to_value(HostRequest::BrowserAuthOpen { request_id: None }).unwrap();
+        assert_eq!(open, serde_json::json!({ "op": "browserAuthOpen" }));
     }
 }

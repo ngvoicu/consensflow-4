@@ -81,26 +81,21 @@
 /* A member waits for the person in its terminal: the way there, in a question's amber. */
 .strip[data-kind="terminal"] { --state: var(--amber); --state-ink: var(--ink); }
 .strip[data-kind="terminal"] .strip-route { color: var(--amber); }
-/* Agents wait for the person to sign in to a site in the host's CF4 browser: the site first,
-   then who asks and why, each on a line of its own. */
-.strip[data-kind="login-request"] { --state: var(--amber); --state-ink: var(--ink); }
-.strip[data-kind="login-request"] .strip-number { padding-inline: 4px; }
-.strip[data-kind="login-request"] .strip-title { white-space: normal; }
-.strip[data-kind="login-request"] .strip-route { color: var(--amber); }
+/* The host's CF4 browser waits for the person: to be set up, allowed or connected, or, for the
+   agents that ask, to be signed in to a site (the site first, then who asks and why, each on a
+   line of its own). */
+.strip:is([data-kind="login-request"], [data-kind="browser-step"]) { --state: var(--amber); --state-ink: var(--ink); }
+.strip:is([data-kind="login-request"], [data-kind="browser-step"]) .strip-number { padding-inline: 4px; }
+.strip:is([data-kind="login-request"], [data-kind="browser-step"]) .strip-title { white-space: normal; }
+.strip:is([data-kind="login-request"], [data-kind="browser-step"]) .strip-route { color: var(--amber); }
+.strip[data-kind="browser-step"] .strip-number { letter-spacing: 0; }
+.strip[data-kind="browser-step"] .strip-title > strong { font-weight: 600; }
 .login-site, .login-who { display: block; }
 .login-site { overflow-wrap: break-word; }
 .login-site > strong { font-weight: 600; }
 .login-page { display: inline-block; max-width: 100%; font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; vertical-align: baseline; }
 .login-who { margin-top: 2px; font-size: 12px; color: var(--muted); }
 .login-who > b { font-weight: 600; color: var(--text); }
-.login-queued {
-  margin: 4px 12px 0 78px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--amber);
-  overflow-wrap: anywhere;
-}
-.login-queued > strong { font-weight: 600; }
 .login-notice {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -115,7 +110,7 @@
   overflow-wrap: anywhere;
 }
 .login-notice > .icon { width: 13px; height: 13px; margin-top: 2px; color: var(--muted); opacity: .85; }
-.strip[data-kind="login-request"] > .problem {
+.strip:is([data-kind="login-request"], [data-kind="browser-step"]) > .problem {
   margin: 0 12px 10px 78px;
   padding: 8px 10px;
   font-size: 12px;
@@ -160,7 +155,7 @@
   .strip-line > .strip-route { grid-area: route; padding-bottom: 8px; }
   .strip-line > .strip-title { grid-area: title; border-left: 0; border-top: 1px solid var(--line-soft); }
   .strip-actions, .strip-answered, .approval-editor, .approval-review { padding-left: 12px; }
-  .login-queued, .login-notice, .strip[data-kind="login-request"] > .problem { margin-left: 12px; }
+  .login-notice, .strip:is([data-kind="login-request"], [data-kind="browser-step"]) > .problem { margin-left: 12px; }
 }
 @container (max-width: 380px) {
   .inbox-messages .strip-actions input { flex-basis: 100%; }

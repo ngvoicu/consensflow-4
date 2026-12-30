@@ -1,6 +1,7 @@
-// The made-up host's one CF4 browser, and who waits for a sign-in in it.
+// The made-up host's one CF4 browser, what it waits for its owner to do, and who waits for a sign-in in it.
 
 import type { BrowserAuthSessionView } from "../bindings/BrowserAuthSessionView";
+import type { BrowserAuthState } from "../bindings/BrowserAuthState";
 import type { BrowserLoginRequestView } from "../bindings/BrowserLoginRequestView";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
@@ -10,7 +11,7 @@ import type { HostResponse } from "../bindings/HostResponse";
 export const PERSISTENT_BROWSER = {
   persistentBrowserKind: "vendorSigned",
   persistentBrowserLabel: "Google Chrome",
-  persistentBrowserNotice: "Using Google Chrome with ConsensFlow's isolated host profile directory (never touches personal browser profiles).",
+  persistentBrowserNotice: "Version 159. Runs in ConsensFlow's isolated host profile directory (never touches personal browser profiles).",
 } as const;
 
 /** Two agents of two projects waiting for the same sign-in, merged into one request as the host merges them. */
@@ -27,120 +28,94 @@ export const LOGIN_REQUEST: BrowserLoginRequestView = {
   expiresAtMs: Date.now() + 15 * 60_000,
 };
 
-/** Canonical origin of an http(s) URL, or `undefined` when absent or invalid. */
-function originOf(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    return parsed.origin === "null" ? undefined : parsed.origin;
-  } catch {
-    return undefined;
-  }
-}
-
 export interface BrowserSeed {
+  /** What the browser is doing. Not open where nothing is said. */
+  browserState?: BrowserAuthState;
+  /** Which browser signed-in sessions run in, or why there is none. */
+  signedInBrowser?: Pick<BrowserAuthSessionView, "persistentBrowserKind" | "persistentBrowserLabel" | "persistentBrowserNotice">;
   /** Agents waiting for the owner to sign in. */
   loginRequests?: BrowserLoginRequestView[];
 }
 
 type BrowserRequest = Extract<
   HostRequest,
-  { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthResume" | "browserAuthStop" | "browserAuthClear" | "browserLoginDismiss" }
+  { op: "browserAuthStatus" | "browserAuthOpen" | "browserAuthStop" | "browserAuthClear" | "browserLoginDone" | "browserLoginDismiss" }
 >;
+
+/**
+ * Where a press of Open, Connect or Show browser leads. Nobody is there to follow the steps or to
+ * click Allow in the made-up Chrome, so showing its window does that too.
+ */
+const OPENED: Record<BrowserAuthState, BrowserAuthState> = {
+  idle: "awaitingAllow",
+  stopped: "awaitingAllow",
+  disconnected: "awaitingAllow",
+  awaitingSetup: "awaitingAllow",
+  starting: "awaitingAllow",
+  awaitingAllow: "ready",
+  ready: "ready",
+};
+
+const runs = (state: BrowserAuthState) => state !== "idle" && state !== "stopped";
+const refused = (code: string, message: string): HostResponse => ({ kind: "error", code, message });
 
 export class FixtureBrowser {
   private session: BrowserAuthSessionView;
 
   constructor(
-    seed: BrowserSeed,
+    { browserState: state = "idle", signedInBrowser = PERSISTENT_BROWSER, loginRequests = [] }: BrowserSeed,
     private readonly tell: (event: HostEvent) => void,
   ) {
-    const firstActiveLogin = seed.loginRequests?.find((one) => !one.openError);
     this.session = {
-      state: firstActiveLogin ? "awaitingLogin" : "idle",
-      ...PERSISTENT_BROWSER,
+      state,
+      browserRunning: runs(state),
+      ...signedInBrowser,
       interactiveViewerAvailable: false,
       viewerTokenActive: false,
       updatedAtMs: Date.now(),
-      ...(seed.loginRequests?.length ? { pendingLoginRequests: seed.loginRequests } : {}),
-      ...(firstActiveLogin ? { activeLoginOrigin: firstActiveLogin.origin } : {}),
+      ...(loginRequests.length ? { pendingLoginRequests: loginRequests } : {}),
     };
   }
 
   answer(request: BrowserRequest): HostResponse {
+    const pending = this.session.pendingLoginRequests ?? [];
     switch (request.op) {
       case "browserAuthStatus":
         return { kind: "browserAuth", session: this.session };
       case "browserAuthOpen": {
-        const requestedOrigin = originOf(request.url);
-        if (
-          request.focus_if_open &&
-          this.session.state === "awaitingLogin" &&
-          this.session.activeLoginOrigin &&
-          requestedOrigin &&
-          this.session.activeLoginOrigin !== requestedOrigin
-        ) {
-          return {
-            kind: "error",
-            code: "browser-auth-busy",
-            message: `Another manual sign-in is already open for ${this.session.activeLoginOrigin}. Finish or dismiss it first.`,
-          };
+        if (request.request_id !== undefined && !pending.some((one) => one.id === request.request_id)) {
+          return refused("login-request-cancelled", "that sign-in request is no longer pending");
         }
-        const clearedPending = (this.session.pendingLoginRequests ?? []).map((one) => {
-          if (!requestedOrigin || one.origin !== requestedOrigin || one.openError === undefined) {
-            return one;
-          }
-          const { openError: _, ...rest } = one;
-          return rest;
-        });
-        const nextOrigin =
-          request.focus_if_open && this.session.state === "awaitingLogin"
-            ? (this.session.activeLoginOrigin ?? requestedOrigin)
-            : requestedOrigin;
-        return this.become({
-          state: "awaitingLogin",
-          activeLoginOrigin: nextOrigin,
-          pendingLoginRequests: clearedPending,
-        });
-      }
-      // Resume hands the browser back and tells whoever waited for the active sign-in: no one waits for it after.
-      case "browserAuthResume": {
-        const active = this.session.activeLoginOrigin;
-        const remaining = active ? (this.session.pendingLoginRequests ?? []).filter((one) => one.origin !== active) : [];
-        return this.become({ state: "authenticated", activeLoginOrigin: undefined, pendingLoginRequests: remaining });
+        if (this.session.persistentBrowserKind === "unavailable") {
+          return refused("browser-unavailable", this.session.persistentBrowserNotice ?? "This host has no browser for signed-in pages.");
+        }
+        return this.become(OPENED[this.session.state], pending);
       }
       case "browserAuthStop":
-        return this.become({ state: "stopped", activeLoginOrigin: undefined });
+        return this.become("stopped", pending);
       case "browserAuthClear":
-        return this.become({ state: "idle", activeLoginOrigin: undefined, pendingLoginRequests: [] });
-      case "browserLoginDismiss": {
-        const pending = this.session.pendingLoginRequests ?? [];
-        const dismissed = pending.find((one) => one.id === request.request_id);
-        const remaining = pending.filter((one) => one.id !== request.request_id);
-        const openedForThis =
-          dismissed !== undefined && this.session.state === "awaitingLogin" && this.session.activeLoginOrigin === dismissed.origin;
-        return this.become({
-          pendingLoginRequests: remaining,
-          ...(openedForThis ? { state: "stopped", activeLoginOrigin: undefined } : {}),
-        });
-      }
+        // A new profile belongs to no other browser.
+        this.session = { ...this.session, ...PERSISTENT_BROWSER };
+        return this.become("idle", []);
+      case "browserLoginDone":
+        if (this.session.state !== "ready") {
+          return refused("browser-not-connected", "Agents cannot use the CF4 browser yet. Connect it first, then choose Done.");
+        }
+        return this.become(this.session.state, pending.filter((one) => one.id !== request.request_id));
+      case "browserLoginDismiss":
+        return this.become(this.session.state, pending.filter((one) => one.id !== request.request_id));
     }
   }
 
-  /** The CF4 browser as it becomes, said to every listener as the host says it. */
-  private become(change: Partial<Omit<BrowserAuthSessionView, "activeLoginOrigin">> & { activeLoginOrigin?: string | undefined }): HostResponse {
-    const { pendingLoginRequests: prevWaiting, activeLoginOrigin: prevOrigin, ...prev } = this.session;
-    const nextState = change.state ?? prev.state;
-    const waiting = "pendingLoginRequests" in change ? change.pendingLoginRequests : prevWaiting;
-    const nextOrigin = "activeLoginOrigin" in change ? change.activeLoginOrigin : prevOrigin;
-    const { pendingLoginRequests: _, activeLoginOrigin: __, ...restChange } = change;
-    // As the host tells it: no list at all where no one waits, and no activeLoginOrigin outside awaitingLogin.
+  /** The CF4 browser as it becomes, said to every listener as the host says it: with no list at all where no one waits. */
+  private become(state: BrowserAuthState, waiting: BrowserLoginRequestView[]): HostResponse {
+    const { pendingLoginRequests: _, ...rest } = this.session;
     this.session = {
-      ...prev,
-      ...restChange,
+      ...rest,
+      state,
+      browserRunning: runs(state),
       updatedAtMs: Math.max(Date.now(), this.session.updatedAtMs + 1),
-      ...(waiting?.length ? { pendingLoginRequests: waiting } : {}),
-      ...(nextState === "awaitingLogin" && nextOrigin ? { activeLoginOrigin: nextOrigin } : {}),
+      ...(waiting.length ? { pendingLoginRequests: waiting } : {}),
     };
     this.tell({ event: "browserAuthChanged", session: this.session });
     return { kind: "browserAuth", session: this.session };

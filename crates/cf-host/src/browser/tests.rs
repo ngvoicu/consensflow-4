@@ -3,12 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cf_base::env::Env;
+use cf_base::time::ManualClock;
 use cf_engine::{BoardError, Caller};
 use cf_ledger::{Member, Project};
 use cf_proto::{
-    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthState, BrowserDiagnosticKind,
-    BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField, BrowserFillFieldResult,
-    BrowserFillFieldStatus, BrowserTarget, HarnessEffectiveIntegration, HostRequest, HostResponse, MemberRole,
+    BoardCall, BoardReply, BrowserAction, BrowserActionResult, BrowserAuthSessionView, BrowserAuthState,
+    BrowserDiagnosticKind, BrowserDiagnosticResult, BrowserFailureDiagnostics, BrowserFillField,
+    BrowserFillFieldResult, BrowserFillFieldStatus, BrowserTarget, HarnessEffectiveIntegration, HostRequest,
+    HostResponse, MemberRole,
 };
 
 use super::auth::SAME_USER_NOTICE;
@@ -20,6 +22,7 @@ use super::*;
 #[cfg(unix)]
 mod adapter;
 mod shared_session;
+mod standing;
 
 fn test_identity(os: &str) -> HostIdentity {
     HostIdentity {
@@ -91,16 +94,13 @@ struct MockEngineState {
     closes: AtomicUsize,
     perform_calls: AtomicUsize,
     diagnose_calls: AtomicUsize,
-    focus_calls: AtomicUsize,
     sign_in_needed_next: AtomicBool,
     fail_next_with_canaries: AtomicBool,
     fail_auth_with_otp_canaries: AtomicBool,
     fail_next_perform_err: Mutex<Option<BrowserEngineError>>,
     fail_next_start: AtomicBool,
-    uncertain_start: AtomicBool,
     diagnose_should_fail: AtomicBool,
     close_pending_count: AtomicUsize,
-    manual_exit_mode: Mutex<CleanExitStatus>,
     start_hook: Mutex<Option<StartHook>>,
     close_hook: Mutex<Option<StartHook>>,
     probe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -109,6 +109,28 @@ struct MockEngineState {
     /// Tabs that [`OwnedBrowserSession::close_scope`] was asked to close.
     closed_tabs: Mutex<Vec<String>>,
     fail_next_tab_close: AtomicBool,
+    /// What the CF4 browser asks of its owner at each connect. `None`: it connects by itself.
+    owner_step: Mutex<Option<OwnerStep>>,
+    /// Lets a test report for the CF4 browser that was started last.
+    browser_reports: Mutex<Option<std::sync::mpsc::Sender<StandingEvent>>>,
+    /// Called when the window of the CF4 browser is shown.
+    window_hook: Mutex<Option<StartHook>>,
+    /// What CF4 did in the CF4 browser for its owner, in order.
+    owner_log: Mutex<Vec<String>>,
+}
+
+impl MockEngineState {
+    fn report(&self, event: StandingEvent) {
+        self.browser_reports.lock().unwrap().as_ref().expect("a CF4 browser").send(event).unwrap();
+    }
+
+    fn take_owner_log(&self) -> Vec<String> {
+        std::mem::take(&mut *self.owner_log.lock().unwrap())
+    }
+
+    fn browser_starts(&self) -> usize {
+        self.starts.lock().unwrap().iter().filter(|launch| launch.mode == BrowserLaunchMode::Standing).count()
+    }
 }
 
 impl Default for MockEngineState {
@@ -118,22 +140,23 @@ impl Default for MockEngineState {
             closes: AtomicUsize::new(0),
             perform_calls: AtomicUsize::new(0),
             diagnose_calls: AtomicUsize::new(0),
-            focus_calls: AtomicUsize::new(0),
             sign_in_needed_next: AtomicBool::new(false),
             fail_next_with_canaries: AtomicBool::new(false),
             fail_auth_with_otp_canaries: AtomicBool::new(false),
             fail_next_perform_err: Mutex::new(None),
             fail_next_start: AtomicBool::new(false),
-            uncertain_start: AtomicBool::new(false),
             diagnose_should_fail: AtomicBool::new(false),
             close_pending_count: AtomicUsize::new(0),
-            manual_exit_mode: Mutex::new(CleanExitStatus::CleanZero),
             start_hook: Mutex::new(None),
             close_hook: Mutex::new(None),
             probe_hook: Mutex::new(None),
             shared_action_hook: Mutex::new(None),
             closed_tabs: Mutex::new(Vec::new()),
             fail_next_tab_close: AtomicBool::new(false),
+            owner_step: Mutex::new(None),
+            browser_reports: Mutex::new(None),
+            window_hook: Mutex::new(None),
+            owner_log: Mutex::new(Vec::new()),
         }
     }
 }
@@ -156,6 +179,8 @@ struct MockSession {
     /// Every scope seen, in order: each has one tab, named by its place here.
     scopes: Mutex<Vec<u64>>,
     closed: AtomicBool,
+    report: std::sync::mpsc::Sender<StandingEvent>,
+    events: Mutex<std::sync::mpsc::Receiver<StandingEvent>>,
 }
 
 impl MockSession {
@@ -167,6 +192,18 @@ impl MockSession {
         });
         format!("tab-{}", at + 1)
     }
+
+    fn log(&self, what: String) {
+        self.state.owner_log.lock().unwrap().push(what);
+    }
+
+    /// Asks the owner, or connects at once.
+    fn connect(&self) {
+        let _ = self.report.send(match *self.state.owner_step.lock().unwrap() {
+            Some(step) => StandingEvent::Needs(step),
+            None => StandingEvent::Connected,
+        });
+    }
 }
 
 impl OwnedBrowserSession for MockSession {
@@ -175,13 +212,9 @@ impl OwnedBrowserSession for MockSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(BrowserEngineError::SessionClosed("mock session closed".to_owned()));
         }
-        if self.launch.mode == BrowserLaunchMode::ManualOnly {
-            return Err(BrowserEngineError::Refused("manual sign-in suspends automation".to_owned()));
-        }
-
         let target = match self.launch.mode {
-            BrowserLaunchMode::ControlledPersistent => BrowserTarget::Authenticated,
-            _ => BrowserTarget::Isolated,
+            BrowserLaunchMode::Standing => BrowserTarget::Authenticated,
+            BrowserLaunchMode::Disposable => BrowserTarget::Isolated,
         };
 
         if let Some(err) = self.state.fail_next_perform_err.lock().unwrap().take() {
@@ -385,24 +418,35 @@ impl OwnedBrowserSession for MockSession {
         })
     }
 
-    fn is_running(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
+    fn next_event(&self) -> StandingEvent {
+        self.events.lock().unwrap().recv().unwrap_or(StandingEvent::Ended)
     }
 
-    fn focus_window(&self) -> Result<bool, BrowserEngineError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        self.state.focus_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(true)
+    fn connect_again(&self) {
+        self.log("connect".to_owned());
+        self.connect();
     }
 
-    fn wait_clean_exit(&self, _timeout_ms: u64) -> Result<CleanExitStatus, BrowserEngineError> {
-        let mode = self.state.manual_exit_mode.lock().unwrap().clone();
-        if matches!(mode, CleanExitStatus::CleanZero) && !self.closed.swap(true, Ordering::SeqCst) {
-            self.state.closes.fetch_add(1, Ordering::SeqCst);
+    fn show_owner_tab(&self, key: &str, url: Option<&str>) -> Result<(), BrowserEngineError> {
+        self.log(format!("show {key} {}", url.unwrap_or("-")));
+        Ok(())
+    }
+
+    fn release_owner_tab(&self, key: &str) -> Result<(), BrowserEngineError> {
+        self.log(format!("release {key}"));
+        Ok(())
+    }
+
+    fn show_window(&self, page: Option<WindowPage>) {
+        self.log(format!("window {page:?}"));
+        let hook = self.state.window_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&self.launch);
         }
-        Ok(mode)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        (self.launch.mode == BrowserLaunchMode::Standing && !self.closed.load(Ordering::SeqCst)).then_some(4_242)
     }
 
     fn close(&self, _deadline_ms: u64) -> Result<BrowserShutdownState, BrowserEngineError> {
@@ -433,6 +477,7 @@ impl OwnedBrowserSession for MockSession {
             return Ok(BrowserShutdownState::AlreadyClosed);
         }
         self.state.closes.fetch_add(1, Ordering::SeqCst);
+        let _ = self.report.send(StandingEvent::Ended);
         Ok(BrowserShutdownState::Closed)
     }
 }
@@ -456,21 +501,175 @@ impl BrowserEngine for MockEngine {
         if let Some(hook) = hook {
             hook(&launch);
         }
-        if self.state.uncertain_start.swap(false, Ordering::SeqCst) {
-            return Err(BrowserEngineError::ManualLaunchUnconfirmed);
-        }
         if self.state.fail_next_start.swap(false, Ordering::SeqCst) {
             return Err(BrowserEngineError::Unavailable("simulated start failure".to_owned()));
         }
         self.state.starts.lock().unwrap().push(launch.clone());
-        Ok(Box::new(MockSession {
+        let is_standing = launch.mode == BrowserLaunchMode::Standing;
+        let (report, events) = std::sync::mpsc::channel();
+        let session = MockSession {
             launch,
             state: Arc::clone(&self.state),
             current_url: Mutex::new(None),
             scopes: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
-        }))
+            report: report.clone(),
+            events: Mutex::new(events),
+        };
+        if is_standing {
+            *self.state.browser_reports.lock().unwrap() = Some(report);
+            session.connect();
+        }
+        Ok(Box::new(session))
     }
+}
+
+const SOON: Duration = Duration::from_secs(5);
+
+/// Waits for what another thread does.
+#[track_caller]
+fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SOON;
+    while !happened() {
+        assert!(Instant::now() < deadline, "{what} did not happen in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A Mac with a desktop, a mock engine, its owner and its agents.
+struct MockHost {
+    svc: Arc<BrowserService>,
+    state: Arc<MockEngineState>,
+    clock: Arc<ManualClock>,
+    env: Env,
+    home: tempfile::TempDir,
+}
+
+type Outcome = Result<BrowserActionResult, String>;
+
+impl MockHost {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let (mock, state) = MockEngine::new();
+        let lock = home.path().join("desktop.lock");
+        let env = Env::from_pairs([
+            ("HOME", home.path().to_string_lossy().as_ref()),
+            ("TERM_PROGRAM", "iTerm.app"),
+            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
+        ]);
+        let clock = Arc::new(ManualClock::at(1_000_000));
+        let svc = Arc::new(
+            BrowserService::with_engine(Arc::new(mock))
+                .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+                .with_host_os("macos")
+                .with_env(env.clone())
+                .with_browser_root(home.path().join("browser")),
+        );
+        Self { svc, state, clock, env, home }
+    }
+
+    /// A host whose owner has opened the CF4 browser, and agents may use it.
+    fn connected() -> Self {
+        let host = Self::new();
+        host.owner(HostRequest::BrowserAuthOpen { request_id: None });
+        wait_until("the owner's page", || host.state.take_owner_log() == ["show owner -"]);
+        host
+    }
+
+    fn request(&self, request: HostRequest) -> HostResponse {
+        self.svc.handle_host_request(request, &test_identity("macos"), &self.env, None)
+    }
+
+    fn owner(&self, request: HostRequest) -> BrowserAuthSessionView {
+        match self.request(request) {
+            HostResponse::BrowserAuth { session } => session,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The code the owner's request is refused with.
+    fn refused(&self, request: HostRequest) -> String {
+        match self.request(request) {
+            HostResponse::Error { code, .. } => code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn status(&self) -> BrowserAuthSessionView {
+        self.svc.current_auth_status()
+    }
+
+    fn wait_for(&self, state: BrowserAuthState) {
+        wait_until(&format!("{state:?}"), || self.status().state == state);
+    }
+
+    fn act(&self, who: &Caller, action: BrowserAction) -> Outcome {
+        act(&self.svc, who, action)
+    }
+
+    fn in_background(&self, who: &Caller, action: BrowserAction) -> std::thread::JoinHandle<Outcome> {
+        let (svc, who) = (Arc::clone(&self.svc), who.clone());
+        std::thread::spawn(move || act(&svc, &who, action))
+    }
+
+    fn ask_for_login(&self, who: &Caller, url: &str) -> BrowserActionResult {
+        let action = BrowserAction::RequestLogin { url: url.to_owned(), reason: "Check the billing page".to_owned() };
+        self.act(who, action).unwrap()
+    }
+}
+
+/// `who` uses the signed-in browser.
+fn act(svc: &BrowserService, who: &Caller, action: BrowserAction) -> Outcome {
+    let project = match who {
+        Caller::Member(member) => member.project_id,
+        Caller::Person => 1,
+    };
+    let call = BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action };
+    match svc.handle_board_call(who, &test_project(project, &format!("project-{project}")), call) {
+        Ok(BoardReply::BrowserAction { result }) => Ok(result),
+        Ok(other) => panic!("{other:?}"),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
+/// Lets the first caller of [`Gate::pass`] through only once it is opened.
+struct Gate {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Gate {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, was_entered) = std::sync::mpsc::channel();
+        let (open, release) = std::sync::mpsc::channel();
+        (Arc::new(Self { entered: Mutex::new(Some(entered)), release: Mutex::new(release) }), was_entered, open)
+    }
+
+    fn pass(&self) {
+        let first = self.entered.lock().unwrap().take();
+        if let Some(entered) = first {
+            let _ = entered.send(());
+            let _ = self.release.lock().unwrap().recv_timeout(SOON);
+        }
+    }
+
+    /// As a mock hook that stops the first browser of `mode` at its start or close.
+    fn hook(self: Arc<Self>, mode: BrowserLaunchMode) -> StartHook {
+        Arc::new(move |launch: &BrowserLaunchRequest| {
+            if launch.mode == mode {
+                self.pass();
+            }
+        })
+    }
+}
+
+/// Two agents of one project and one of another.
+fn team() -> (Caller, Caller, Caller) {
+    (
+        test_worker(10, 1, "w1", Some(100)),
+        test_worker(20, 1, "w2", Some(200)),
+        test_worker(30, 2, "other-project", Some(300)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -737,47 +936,19 @@ fn interactive_viewer_available_matrix_and_non_linux_viewer_gating() {
     assert!(!interactive_viewer_available("linux", &headless_no_xvnc));
     assert!(interactive_viewer_available("linux", &headless_with_xvnc));
 
-    // BrowserViewerStart refuses Idle projects (`viewer-not-awaiting-login`) AND refuses
-    // non-headless Linux / non-Linux hosts (`viewer-unavailable`) once AwaitingLogin!
+    // Only the private display of a headless Linux host has a viewer, and only with a browser on it.
     let (mock, _) = MockEngine::new();
-    let svc = BrowserService::with_engine(Arc::new(mock))
-        .with_env(desktop_x11_with_xvnc.clone())
-        .with_browser_root(tmp.path().join("browser"));
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let owner = ViewerOwner { conn_id: 1, event_tx: tx };
-    let idle_resp = svc.handle_host_request(
-        HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) },
-        &test_identity("linux"),
-        &desktop_x11_with_xvnc,
-        Some(owner.clone()),
-    );
-    assert!(
-        matches!(idle_resp, HostResponse::Error { ref code, .. } if code == "viewer-not-awaiting-login"),
-        "{idle_resp:?}"
-    );
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &test_identity("linux"),
-        &desktop_x11_with_xvnc,
-        Some(owner.clone()),
-    );
-    let desktop_linux_resp = svc.handle_host_request(
-        HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) },
-        &test_identity("linux"),
-        &desktop_x11_with_xvnc,
-        Some(owner.clone()),
-    );
-    assert!(
-        matches!(desktop_linux_resp, HostResponse::Error { ref code, .. } if code == "viewer-unavailable"),
-        "{desktop_linux_resp:?}"
-    );
-    let mac_resp = svc.handle_host_request(
-        HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) },
-        &test_identity("macos"),
-        &headless_with_xvnc,
-        Some(owner),
-    );
-    assert!(matches!(mac_resp, HostResponse::Error { ref code, .. } if code == "viewer-unavailable"), "{mac_resp:?}");
+    let svc = BrowserService::with_engine(Arc::new(mock)).with_browser_root(tmp.path().join("browser"));
+    let owner = ViewerOwner { conn_id: 1, event_tx: mpsc::channel(4).0 };
+    for (os, env, expected) in [
+        ("linux", &desktop_x11_with_xvnc, "viewer-unavailable"),
+        ("macos", &headless_with_xvnc, "viewer-unavailable"),
+        ("linux", &headless_with_xvnc, "browser-not-open"),
+    ] {
+        let start = HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) };
+        let refused = svc.handle_host_request(start, &test_identity(os), env, Some(owner.clone()));
+        assert!(matches!(&refused, HostResponse::Error { code, .. } if code == expected), "{refused:?}");
+    }
 }
 
 impl BrowserService {
@@ -823,318 +994,6 @@ impl BrowserService {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn manual_spawn_barrier() {
-    if Env::from_process().text("CF4_TEST_MANUAL_ROLE") == Some("gap") {
-        crash_fixture::hold_owner();
-    }
-}
-
-#[cfg(unix)]
-mod crash_fixture {
-    use super::*;
-    use std::os::unix::net::UnixDatagram;
-
-    const ENTRY: &str = "browser::tests::crash_fixture::manual_crash_child";
-    const ROLE: &str = "CF4_TEST_MANUAL_ROLE";
-    const ROOT: &str = "CF4_TEST_MANUAL_ROOT";
-
-    fn socket(dir: &Path, name: &str) -> UnixDatagram {
-        let sock = UnixDatagram::bind(dir.join(name)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
-        sock
-    }
-
-    fn receive(sock: &UnixDatagram) -> u8 {
-        let mut buf = [0; 1];
-        assert_eq!(sock.recv(&mut buf).unwrap(), 1);
-        buf[0]
-    }
-
-    pub(super) fn hold_owner() {
-        let dir = Env::from_process().path(ROOT).unwrap();
-        let socket = socket(&dir, "owner");
-        socket.send_to(b"O", dir.join("parent")).unwrap();
-        let _ = receive(&socket);
-        panic!("test parent must terminate the owner");
-    }
-
-    #[test]
-    #[ignore = "child of the isolated manual browser crash test"]
-    fn manual_crash_child() {
-        let dir = Env::from_process().path(ROOT).unwrap();
-        let home = dir.join("a");
-        if Env::from_process().text(ROLE) == Some("responder") {
-            let socket = socket(&dir, "child");
-            socket.send_to(b"C", dir.join("parent")).unwrap();
-            loop {
-                match receive(&socket) {
-                    b'?' => socket.send_to(b"!", dir.join("parent")).unwrap(),
-                    b'Q' => {
-                        socket.send_to(b"Q", dir.join("parent")).unwrap();
-                        return;
-                    }
-                    _ => panic!("unexpected test request"),
-                };
-            }
-        }
-        let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", home.to_string_lossy().as_ref()),
-            ("TERM_PROGRAM", "iTerm.app"),
-            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, dir.join("session.lock").to_string_lossy().as_ref()),
-        ]);
-        let root = home.join("browser");
-        let service = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(root.clone());
-        *state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
-            let spec = process::TrackedSpawn {
-                program: std::env::current_exe().unwrap(),
-                args: ["--exact", ENTRY, "--ignored", "--nocapture"].map(Into::into).to_vec(),
-                env: vec![(ROOT.into(), dir.as_os_str().to_owned()), (ROLE.into(), "responder".into())],
-                clear_env: true,
-                kind: process::OwnedProcessKind::ManualBrowser,
-                stdio: process::SpawnStdio::NullAll,
-                browser_root: root.clone(),
-                cwd: None,
-                hide_window: false,
-                owned_temp_root: None,
-            };
-            let _child = process::spawn_recorded(spec, launch.session_key.clone()).unwrap();
-            hold_owner();
-        }));
-        let _ = service.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &test_identity("macos"),
-            &env,
-            None,
-        );
-        panic!("expected crash barrier");
-    }
-
-    #[test]
-    fn manual_host_sigkill_keeps_peer_fenced_until_verified_owner_recovery() {
-        use std::os::unix::fs::MetadataExt as _;
-        use std::os::unix::process::ExitStatusExt as _;
-
-        for gap in [false, true] {
-            let tmp = tempfile::tempdir_in("/tmp").unwrap();
-            let dir = tmp.path();
-            let parent = socket(dir, "parent");
-            let home = dir.join("a");
-            let lock = dir.join("session.lock");
-            let marker = dir.join("session.lock.sign-in.pending");
-            let manifest = home.join("browser").join(process::OWNED_PROCESSES_FILE);
-            let (peer, _request) = BrowserService::desktop_test_browser_in_session(&dir.join("b"), &lock, || {});
-            let (owner, _retry) = BrowserService::desktop_test_browser_in_session(&home, &lock, || {});
-            let mut host = cf_process::Program::new(std::env::current_exe().unwrap())
-                .args(["--exact", ENTRY, "--ignored", "--nocapture"])
-                .env(ROOT, dir)
-                .env(ROLE, if gap { "gap" } else { "recorded" })
-                .env("HOME", &home)
-                .env("CONSENSFLOW4_HOME", &home)
-                .spawn_piped()
-                .unwrap();
-            let mut signals = [receive(&parent), receive(&parent)];
-            signals.sort();
-            assert_eq!(signals, *b"CO");
-            let assert_blocked = || {
-                assert!(!peer.desktop_allowed());
-                assert!(peer.try_desktop_worker().is_none());
-            };
-            assert_blocked();
-            assert_eq!(marker.metadata().unwrap().mode() & 0o777, 0o600);
-            let marked = std::fs::read(&marker).unwrap();
-            let parsed: serde_json::Value = serde_json::from_slice(&marked).unwrap();
-            assert_eq!(parsed.as_object().unwrap().len(), 2);
-            assert_eq!(parsed["os_boot"], cf_process::identity::boot().unwrap());
-            assert!(parsed["record_id"].as_str().unwrap().starts_with("manual-"));
-            assert_eq!(manifest.exists(), !gap);
-            host.kill().unwrap();
-            assert_eq!(host.wait().unwrap().signal(), Some(9));
-            let ping = || {
-                parent.send_to(b"?", dir.join("child")).unwrap();
-                assert_eq!(receive(&parent), b'!');
-            };
-            ping();
-            assert_blocked();
-            peer.reconcile_orphans(&dir.join("b"));
-            ping();
-            assert_blocked();
-            assert_eq!(std::fs::read(&marker).unwrap(), marked);
-            let profile = home.join("browser/host-profile/canary");
-            std::fs::write(&profile, b"preserve").unwrap();
-            if gap {
-                owner.reconcile_orphans(&home);
-                ping();
-                assert_blocked();
-                parent.send_to(b"Q", dir.join("child")).unwrap();
-                assert_eq!(receive(&parent), b'Q');
-                owner.reconcile_orphans(&home);
-                assert_blocked();
-                assert_eq!(std::fs::read(&marker).unwrap(), marked);
-            } else {
-                // A plausible but unrelated launch in this home is no proof.
-                let saved = std::fs::read(&manifest).unwrap();
-                let mut other: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-                other["records"][0]["recordId"] = format!("manual-{}", uuid::Uuid::new_v4().simple()).into();
-                std::fs::write(&manifest, serde_json::to_vec(&other).unwrap()).unwrap();
-                owner.reconcile_orphans(&home);
-                ping();
-                assert_blocked();
-                std::fs::write(&manifest, saved).unwrap();
-                owner.reconcile_orphans(&home);
-                assert!(!marker.exists());
-                assert!(peer.desktop_allowed());
-                assert!(peer.try_desktop_worker().is_some());
-                assert!(parent.send_to(b"?", dir.join("child")).is_err());
-            }
-            assert_eq!(std::fs::read(profile).unwrap(), b"preserve");
-        }
-    }
-}
-
-#[test]
-fn manual_error_keeps_shared_marker_unless_no_spawn_is_confirmed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let lock = tmp.path().join("session.lock");
-    let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
-    let (mock, state) = MockEngine::new();
-    let home = tmp.path().join("a");
-    let (owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, Arc::new(mock));
-    state.fail_next_start.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-        HostResponse::Error { .. }
-    ));
-    assert!(!state.fail_next_start.load(Ordering::SeqCst));
-    assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-
-    state.uncertain_start.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-        HostResponse::Error { .. }
-    ));
-    assert!(!state.uncertain_start.load(Ordering::SeqCst));
-    assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-    let _ = send(HostRequest::BrowserAuthStop);
-    owner.reconcile_orphans(&home);
-    assert!(matches!(
-        send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-        HostResponse::Error { .. }
-    ));
-    assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-}
-
-#[test]
-fn manual_missing_executable_rolls_back_only_the_matching_reservation() {
-    use super::playwright::ManualBrowserSession;
-    use crate::desktop::session_lock::ManualLaunch;
-
-    // Model an executable disappearing after discovery. Exercise the real
-    // ManualOnly spawn on the first attempt and a harmless mock on retry.
-    struct MissingExecutable {
-        fallback: MockEngine,
-        first: AtomicBool,
-        marker: PathBuf,
-        replacement: Option<String>,
-    }
-    impl BrowserEngine for MissingExecutable {
-        fn probe(&self) -> BrowserEngineProbe {
-            self.fallback.probe()
-        }
-
-        fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
-            if !self.first.swap(false, Ordering::SeqCst) {
-                return self.fallback.start(launch);
-            }
-            assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
-            let mut reserved: ManualLaunch = serde_json::from_slice(&std::fs::read(&self.marker).unwrap()).unwrap();
-            assert_eq!(reserved.record_id, launch.session_key);
-            let profile = launch.profile_dir.as_deref().unwrap();
-            let root = profile.parent().unwrap();
-            let error = ManualBrowserSession::spawn(
-                &root.join("missing-browser.exe"),
-                profile,
-                &launch,
-                root,
-                &Env::default(),
-                None,
-                false,
-            )
-            .err()
-            .expect("the fixture has no executable");
-            assert!(matches!(error, BrowserEngineError::Unavailable(_)));
-            if let Some(other) = &self.replacement {
-                reserved.record_id.clone_from(other);
-                std::fs::write(&self.marker, serde_json::to_vec(&reserved).unwrap()).unwrap();
-            }
-            Err(error)
-        }
-    }
-
-    for replace in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let lock = tmp.path().join("session.lock");
-        let marker = tmp.path().join("session.lock.sign-in.pending");
-        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
-        let home = tmp.path().join("a");
-        let replacement = replace.then(|| format!("manual-{}", uuid::Uuid::new_v4().simple()));
-        let engine = Arc::new(MissingExecutable {
-            fallback: MockEngine::new().0,
-            first: AtomicBool::new(true),
-            marker: marker.clone(),
-            replacement: replacement.clone(),
-        });
-        let (_owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, engine.clone());
-        assert!(
-            matches!(send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }), HostResponse::Error { code, .. } if code == "browser-unavailable")
-        );
-        assert!(!engine.first.load(Ordering::SeqCst));
-        assert!(!home.join("browser").join(process::OWNED_PROCESSES_FILE).exists());
-        if let Some(other) = replacement {
-            let retained: ManualLaunch = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
-            assert_eq!(retained.record_id, other);
-            assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-        } else {
-            assert!(!marker.exists());
-            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-            assert!(matches!(
-                send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-                HostResponse::BrowserAuth { .. }
-            ));
-            assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-            assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
-            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn manual_record_failure_after_spawn_requires_recovery() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    // Force the manifest rename to fail after a harmless process has started.
-    std::fs::create_dir(root.join(process::OWNED_PROCESSES_FILE)).unwrap();
-    let profile = root.join("host-profile");
-    let launch = BrowserLaunchRequest {
-        mode: BrowserLaunchMode::ManualOnly,
-        session_key: format!("manual-{}", uuid::Uuid::new_v4().simple()),
-        profile_dir: Some(profile.clone()),
-        url: None,
-    };
-    let result = super::playwright::ManualBrowserSession::spawn(
-        Path::new("/bin/echo"),
-        &profile,
-        &launch,
-        root,
-        &Env::default(),
-        None,
-        false,
-    );
-    assert!(matches!(result, Err(BrowserEngineError::ManualLaunchUnconfirmed)));
-}
-
 #[test]
 fn simultaneous_sign_in_and_peer_worker_admit_exactly_one() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1147,7 +1006,7 @@ fn simultaneous_sign_in_and_peer_worker_admit_exactly_one() {
         let gate = &start;
         let launch = scope.spawn(move || {
             gate.wait();
-            (open(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }), open)
+            (open(HostRequest::BrowserAuthOpen { request_id: None }), open)
         });
         start.wait();
         let worker = b.try_desktop_worker();
@@ -1163,196 +1022,111 @@ fn simultaneous_sign_in_and_peer_worker_admit_exactly_one() {
             assert!(worker.is_some());
             drop(worker);
             assert!(matches!(
-                open(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
+                open(HostRequest::BrowserAuthOpen { request_id: None }),
                 HostResponse::BrowserAuth { .. }
             ));
             assert!(matches!(open(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
         }
         _ => panic!("unexpected admission response"),
     }
-    assert!(a.desktop_allowed() && b.desktop_allowed());
+    // The browser may still have been telling that it is connected when it was stopped.
+    wait_until("the desktop open to agents", || a.desktop_allowed() && b.desktop_allowed());
     assert!(b.try_desktop_worker().is_some());
 }
 
+/// The new thread must not keep the old one going, or the stop would wait for ever.
 #[test]
-fn desktop_fenced_before_launch_through_disconnect_or_failed_close() {
-    for disconnect in [true, false] {
-        let tmp = tempfile::tempdir().unwrap();
-        let (mock, state) = MockEngine::new();
-        let lock = tmp.path().join("session.lock");
-        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("other"), &lock, || {});
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("TERM_PROGRAM", "iTerm.app"),
-            (crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().as_ref()),
-        ]);
-        let svc = Arc::new(
-            BrowserService::with_engine(Arc::new(mock))
-                .with_env(env.clone())
-                .with_browser_root(tmp.path().join("browser")),
-        );
-        let identity = test_identity("macos");
-        let weak = Arc::downgrade(&svc);
-        let peer_at_transition = Arc::clone(&peer);
-        let check: StartHook = Arc::new(move |launch| {
-            assert_eq!(launch.mode, BrowserLaunchMode::ManualOnly);
-            let svc = weak.upgrade().unwrap();
-            assert!(!svc.desktop_allowed());
-            assert!(!peer_at_transition.desktop_allowed());
-            assert!(peer_at_transition.try_desktop_worker().is_none());
-            assert!(svc.try_desktop_worker().is_none());
-        });
-        *state.start_hook.lock().unwrap() = Some(Arc::clone(&check));
-        *state.close_hook.lock().unwrap() = Some(check);
-        let owner = ViewerOwner { conn_id: 21, event_tx: mpsc::channel(1).0 };
-        assert!(svc.desktop_allowed());
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            Some(owner.clone()),
-        );
-        assert!(matches!(opened, HostResponse::BrowserAuth { .. }));
-        assert!(!svc.desktop_allowed());
-        state.close_pending_count.store(if disconnect { 1 } else { 2 }, Ordering::SeqCst);
-        if disconnect {
-            svc.on_client_disconnect(owner.conn_id);
-        } else {
-            let stop = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, Some(owner));
-            assert!(matches!(stop, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
-        }
-        assert_eq!(svc.current_auth_status().state, BrowserAuthState::Stopped);
-        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
-        assert!(!svc.desktop_allowed());
-        assert!(svc.try_desktop_worker().is_none());
-        assert!(!peer.desktop_allowed());
-        assert!(peer.try_desktop_worker().is_none());
-        let retry = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-        assert!(matches!(retry, HostResponse::BrowserAuth { .. }));
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-        assert!(svc.desktop_allowed());
-        assert!(svc.try_desktop_worker().is_some());
-        assert!(peer.desktop_allowed());
-        assert!(peer.try_desktop_worker().is_some());
-    }
+fn a_reaper_that_is_started_while_the_last_one_ends_does_not_hold_up_its_stop() {
+    let host = MockHost::new();
+    let reaper_is_running = || host.svc.reaper.running().is_some();
+    let sessions = host.svc.core.disposable_sessions.lock().unwrap();
+    let cores = Arc::strong_count(&host.svc.core);
+    host.svc.reaper.ensure_started(&host.svc.core);
+    wait_until("a pass, which needs the sessions", || Arc::strong_count(&host.svc.core) > cores);
+
+    let (stopped, stop) = std::sync::mpsc::channel();
+    let svc = Arc::clone(&host.svc);
+    std::thread::spawn(move || {
+        svc.reaper.stop();
+        let _ = stopped.send(());
+    });
+    wait_until("the stop", || !reaper_is_running());
+    host.svc.reaper.ensure_started(&host.svc.core);
+    assert!(stop.try_recv().is_err(), "the last pass is not over");
+    drop(sessions);
+    stop.recv_timeout(SOON).expect("the stop waits for a thread that goes on");
+
+    assert!(reaper_is_running());
+    host.svc.reaper.stop();
+    assert!(!reaper_is_running());
 }
 
 #[test]
-fn cleanup_pending_retains_handles_blocks_resume_clear_and_retries_cleanly() {
-    let tmp = tempfile::tempdir().unwrap();
-    let browser_root = tmp.path().join("browser");
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root.clone());
+fn desktop_agents_stay_out_from_before_the_launch_until_a_failed_close_is_repeated() {
+    let host = MockHost::new();
+    let lock = host.home.path().join("desktop.lock");
+    let (peer, _request) = BrowserService::desktop_test_browser_in_session(&host.home.path().join("b"), &lock, || {});
+    let is_open_to_desktop = {
+        let peer = Arc::clone(&peer);
+        move |svc: &BrowserService| {
+            let open = [svc, &*peer].map(|svc| (svc.desktop_allowed(), svc.try_desktop_worker().is_some()));
+            assert!(open.iter().all(|one| *one == open[0]), "this home and the other one agree: {open:?}");
+            open[0].0
+        }
+    };
+    let while_changing = is_open_to_desktop.clone();
+    let weak = Arc::downgrade(&host.svc);
+    let check: StartHook = Arc::new(move |launch| {
+        assert_eq!(launch.mode, BrowserLaunchMode::Standing);
+        assert!(!while_changing(&weak.upgrade().unwrap()));
+    });
+    *host.state.start_hook.lock().unwrap() = Some(Arc::clone(&check));
+    *host.state.close_hook.lock().unwrap() = Some(check);
 
-    let opened = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(
-        matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-    );
-    let profile_dir = browser_root.join("host-profile");
-    std::fs::write(profile_dir.join("cookies.db"), b"keep-until-closed").unwrap();
+    assert!(is_open_to_desktop(&host.svc));
+    host.owner(HostRequest::BrowserAuthOpen { request_id: None });
+    assert!(!is_open_to_desktop(&host.svc));
 
-    // Next 2 drain cycles (Stop = 2 sweeps, Clear = 2 sweeps; Resume never destructively drains
-    // retained pending_cleanup!) return CleanupPending -> handles MUST be retained, never dropped!
-    state.close_pending_count.store(4, Ordering::SeqCst);
+    // A window of the app that goes away takes nothing from the owner at the browser.
+    host.svc.on_client_disconnect(21);
+    assert!(!is_open_to_desktop(&host.svc) && host.status().browser_running);
 
-    let stop_pending = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(
-        matches!(stop_pending, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-        "{stop_pending:?}"
-    );
-    assert_eq!(state.closes.load(Ordering::SeqCst), 0);
+    host.state.close_pending_count.store(1, Ordering::SeqCst);
+    assert_eq!(host.refused(HostRequest::BrowserAuthStop), "browser-cleanup-pending");
+    assert_eq!((host.status().state, host.status().browser_running), (BrowserAuthState::Stopped, true));
+    assert!(!is_open_to_desktop(&host.svc));
 
-    let resume_pending = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resume_pending, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-        "{resume_pending:?}"
-    );
-    assert_eq!(state.closes.load(Ordering::SeqCst), 0);
+    assert!(!host.owner(HostRequest::BrowserAuthStop).browser_running);
+    assert_eq!(host.state.closes.load(Ordering::SeqCst), 1);
+    assert!(is_open_to_desktop(&host.svc));
+}
 
-    let clear_pending = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-    assert!(
-        matches!(clear_pending, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-        "{clear_pending:?}"
-    );
-    assert!(profile_dir.join("cookies.db").is_file(), "Clear MUST NOT delete profile while cleanup is pending!");
+#[test]
+fn a_browser_that_does_not_end_is_kept_and_blocks_open_and_clear() {
+    let host = MockHost::connected();
+    let saved = host.home.path().join("browser/host-profile/cookies.db");
+    std::fs::write(&saved, b"keep-until-closed").unwrap();
 
-    // Next attempt succeeds on the RETAINED session handle!
-    let stop_ok = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(
-        matches!(stop_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-        "{stop_ok:?}"
-    );
-    assert_eq!(state.closes.load(Ordering::SeqCst), 1, "retained session handle must be closed on retry");
-    assert!(profile_dir.join("cookies.db").is_file(), "Stop must preserve saved profile");
+    host.state.close_pending_count.store(3, Ordering::SeqCst);
+    let requests = [
+        HostRequest::BrowserAuthStop,
+        HostRequest::BrowserAuthOpen { request_id: None },
+        HostRequest::BrowserAuthClear,
+    ];
+    for request in requests {
+        assert_eq!(host.refused(request), "browser-cleanup-pending");
+        assert!(host.status().browser_running);
+    }
+    assert!(saved.is_file(), "Clear must not delete the profile of a browser that may still run");
+    assert_eq!((host.state.browser_starts(), host.state.closes.load(Ordering::SeqCst)), (1, 0));
 
-    let clear_ok = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-    assert!(
-        matches!(clear_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle),
-        "{clear_ok:?}"
-    );
-    assert!(!profile_dir.exists());
+    let stopped = host.owner(HostRequest::BrowserAuthStop);
+    assert_eq!((stopped.state, stopped.browser_running), (BrowserAuthState::Stopped, false));
+    assert_eq!(host.state.closes.load(Ordering::SeqCst), 1, "the browser that was kept is closed");
+    assert!(saved.is_file(), "Stop keeps the saved profile");
 
-    // Also prove CloseSession pending honesty on BOTH Isolated and Authenticated targets!
-    let proj = test_project(1, "demo");
-    let worker = test_worker(10, 1, "w1", Some(100));
-    assert!(svc
-        .handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-        )
-        .is_ok());
-    state.close_pending_count.store(1, Ordering::SeqCst);
-    let iso_close_pending = svc.handle_board_call(
-        &worker,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::CloseSession },
-    );
-    assert!(
-        matches!(iso_close_pending, Err(BoardError::Refused(_))),
-        "CloseSession on Isolated must NOT return ok: true when cleanup is pending: {iso_close_pending:?}"
-    );
-    let closes_before_iso_retry = state.closes.load(Ordering::SeqCst);
-    assert!(svc.stop_member_sessions(10, Some(100)) >= 1);
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_iso_retry + 1);
-
-    // Authenticated CloseSession pending honesty:
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    let _ = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(svc
-        .handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_ok());
-    let closes_before_auth_close = state.closes.load(Ordering::SeqCst);
-    state.close_pending_count.store(1, Ordering::SeqCst);
-    let auth_close_pending = svc.handle_board_call(
-        &worker,
-        &proj,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-    );
-    assert!(
-        matches!(auth_close_pending, Err(BoardError::Refused(_))),
-        "CloseSession on Authenticated must NOT return ok: true when cleanup is pending: {auth_close_pending:?}"
-    );
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_auth_close);
-    let retry_stop = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(matches!(retry_stop, HostResponse::BrowserAuth { .. }), "{retry_stop:?}");
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_auth_close + 1);
+    assert_eq!(host.owner(HostRequest::BrowserAuthClear).state, BrowserAuthState::Idle);
+    assert!(!saved.parent().unwrap().exists());
 }
 
 #[test]
@@ -1375,34 +1149,10 @@ fn a_member_may_use_the_browser_only_when_its_run_was_launched_with_it() {
 
 #[test]
 fn authenticated_mode_strict_redaction_blocks_otp_query_fragment_and_console() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc =
-        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(tmp.path().join("browser"));
-    let proj = test_project(1, "auth-redact");
-    let worker = test_worker(10, 1, "w1", Some(100));
-
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    let _ = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-
-    state.fail_auth_with_otp_canaries.store(true, Ordering::SeqCst);
-    let BoardReply::BrowserAction { result } = svc
-        .handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .unwrap()
-    else {
-        panic!("expected BrowserAction");
-    };
+    let host = MockHost::connected();
+    let (worker, ..) = team();
+    host.state.fail_auth_with_otp_canaries.store(true, Ordering::SeqCst);
+    let result = host.act(&worker, BrowserAction::Inspect).unwrap();
     assert!(!result.ok);
     assert_eq!(result.url.as_deref(), Some("https://app.example.test/otp/[redacted]"));
     let failure = result.failure.as_ref().expect("expected failure diagnostics");
@@ -1415,16 +1165,9 @@ fn authenticated_mode_strict_redaction_blocks_otp_query_fragment_and_console() {
     }
 
     // Raw vendor error returned by engine in authenticated mode MUST be replaced with a fixed safe message!
-    *state.fail_next_perform_err.lock().unwrap() =
+    *host.state.fail_next_perform_err.lock().unwrap() =
         Some(BrowserEngineError::Internal("VENDOR_ERR_SECRET selectTab raw crash".to_owned()));
-    let err = svc
-        .handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .unwrap_err();
-    let msg = err.to_string();
+    let msg = host.act(&worker, BrowserAction::Inspect).unwrap_err();
     assert!(!msg.contains("VENDOR_ERR_SECRET"), "raw vendor error leaked in authenticated mode: {msg}");
     assert!(msg.contains("authenticated browser action failed"), "{msg}");
 }
@@ -1511,119 +1254,6 @@ fn authenticated_encoded_path_tokens_and_chained_markers_redacted() {
     assert_eq!(bad_pct.url.as_deref(), Some("https://example.test/invite/[redacted]"));
 }
 
-/// Starts `BrowserAuthOpen` on its own thread and returns once it has raised the host-auth fence and
-/// is waiting for the start or close that the caller still holds paused.
-///
-/// A sleep cannot stand in for this: `BrowserAuthOpen` runs a native OS preflight before it fences.
-fn spawn_auth_open_until_it_waits(
-    svc: &Arc<BrowserService>,
-    identity: &HostIdentity,
-    env: &Env,
-) -> std::thread::JoinHandle<HostResponse> {
-    let generation_before = svc.core.start_gate.host_auth_gen();
-    let (svc_open, identity, env) = (Arc::clone(svc), identity.clone(), env.clone());
-    let handle = std::thread::spawn(move || {
-        svc_open.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        )
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while svc.core.start_gate.host_auth_gen() == generation_before {
-        assert!(Instant::now() < deadline, "BrowserAuthOpen must raise the host-auth fence");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // With the mock engine, only in-memory work lies between the fence and the drain wait.
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(!handle.is_finished(), "BrowserAuthOpen must wait for the paused start or close");
-    handle
-}
-
-#[test]
-fn close_reservation_prevents_auth_open_from_bypassing_in_flight_close_session() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = Arc::new(
-        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(tmp.path().join("browser")),
-    );
-    let proj = test_project(1, "close-race-proj");
-    let worker = test_worker(10, 1, "w1", Some(100));
-
-    // Open -> Resume -> start ControlledPersistent session.
-    let _ = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    let _ = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(svc
-        .handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-        .is_ok());
-
-    // Pause CloseSession inside `close()` while returning CleanupPending twice (once on CloseSession,
-    // once on AuthOpen's post-drain re-sweep). AuthOpen MUST wait via `StartGate::reserve_close`,
-    // detect `pending_cleanup`, return `browser-cleanup-pending`, and NEVER launch ManualOnly!
-    let manual_starts_before =
-        state.starts.lock().unwrap().iter().filter(|r| r.mode == BrowserLaunchMode::ManualOnly).count();
-    state.close_pending_count.store(2, Ordering::SeqCst);
-
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let release_rx = Arc::new(Mutex::new(release_rx));
-    *state.close_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::ControlledPersistent {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_close = Arc::clone(&svc);
-    let proj_close = proj.clone();
-    let w_close = worker.clone();
-    let close_handle = std::thread::spawn(move || {
-        svc_close.handle_board_call(
-            &w_close,
-            &proj_close,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-        )
-    });
-
-    entered_rx.recv_timeout(Duration::from_secs(2)).expect("CloseSession must enter close_hook");
-    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
-    let _ = release_tx.send(());
-
-    let close_res = close_handle.join().unwrap();
-    let open_res = open_handle.join().unwrap();
-    assert!(matches!(close_res, Err(BoardError::Refused(_))), "{close_res:?}");
-    assert!(
-        matches!(open_res, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-        "AuthOpen must wait for in-flight CloseSession and catch pending_cleanup: {open_res:?}"
-    );
-    let manual_starts_after =
-        state.starts.lock().unwrap().iter().filter(|r| r.mode == BrowserLaunchMode::ManualOnly).count();
-    assert_eq!(
-        manual_starts_after, manual_starts_before,
-        "AuthOpen must NEVER launch ManualOnly while CloseSession is CleanupPending!"
-    );
-
-    // Retry Stop now succeeds on the retained controlled handle!
-    *state.close_hook.lock().unwrap() = None;
-    let stop_ok = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(matches!(stop_ok, HostResponse::BrowserAuth { .. }), "{stop_ok:?}");
-}
-
 #[test]
 fn isolated_close_session_retry_stays_refused_while_cleanup_pending() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1675,169 +1305,49 @@ fn isolated_close_session_retry_stays_refused_while_cleanup_pending() {
 }
 
 #[test]
-fn start_gate_post_drain_resweep_catches_late_cleanup_pending_diagnostic() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = Arc::new(
-        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(tmp.path().join("browser")),
-    );
-    let proj = test_project(1, "resweep-proj");
-    let worker = test_worker(10, 1, "w1", Some(100));
+fn stop_waits_for_a_page_check_that_is_starting_and_it_never_runs() {
+    for unclosed in [0, 2] {
+        let host = MockHost::new();
+        let (worker, ..) = team();
+        // The check fails to close its own browser, and Stop's first try fails too.
+        host.state.close_pending_count.store(unclosed, Ordering::SeqCst);
+        let (gate, starting, open) = Gate::new();
+        *host.state.start_hook.lock().unwrap() = Some(gate.hook(BrowserLaunchMode::Disposable));
 
-    // Exact race scenario: diagnostic close returns CleanupPending twice (once on self-close, once
-    // on AuthOpen's post-drain re-sweep). AuthOpen MUST detect it, return `browser-cleanup-pending`,
-    // and NEVER launch ManualOnly!
-    state.close_pending_count.store(2, Ordering::SeqCst);
-
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let release_rx = Arc::new(Mutex::new(release_rx));
-    *state.start_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::Disposable {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_diag = Arc::clone(&svc);
-    let proj_diag = proj.clone();
-    let w_diag = worker.clone();
-    let diag_handle = std::thread::spawn(move || {
-        svc_diag.handle_board_call(
-            &w_diag,
-            &proj_diag,
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::InternalTraceMetrics,
-                url: Some("http://127.0.0.1:3000/resweep".to_owned()),
-            },
-        )
-    });
-
-    entered_rx.recv_timeout(Duration::from_secs(2)).expect("diagnostic start must enter hook");
-    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
-    let _ = release_tx.send(());
-
-    let diag_res = diag_handle.join().unwrap();
-    let open_res = open_handle.join().unwrap();
-    assert!(matches!(diag_res, Err(BoardError::Refused(_))), "{diag_res:?}");
-    assert_eq!(state.diagnose_calls.load(Ordering::SeqCst), 0);
-    assert!(
-        matches!(open_res, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-        "AuthOpen post-drain re-sweep must catch CleanupPending diagnostic: {open_res:?}"
-    );
-    let launched_manual = state.starts.lock().unwrap().iter().any(|r| r.mode == BrowserLaunchMode::ManualOnly);
-    assert!(!launched_manual, "AuthOpen must NEVER launch ManualOnly when a late diagnostic is CleanupPending!");
-
-    // Subsequent Stop retries the retained diagnostic handle (count is now 0) and closes it cleanly!
-    let stop_res = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(matches!(stop_res, HostResponse::BrowserAuth { .. }), "{stop_res:?}");
-    assert_eq!(state.closes.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn start_gate_fences_in_flight_diagnostic_and_authenticated_starts() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = Arc::new(
-        BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(tmp.path().join("browser")),
-    );
-    let proj = test_project(1, "race-proj");
-    let worker = test_worker(10, 1, "w1", Some(100));
-
-    // Case 1: Pause BrowserDiagnose inside engine.start while BrowserAuthOpen bumps the StartGate!
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
-    let release_rx = Arc::new(Mutex::new(release_rx));
-    *state.start_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::Disposable {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
-        }
-    }));
-
-    let svc_diag = Arc::clone(&svc);
-    let proj_diag = proj.clone();
-    let w_diag = worker.clone();
-    let diag_handle = std::thread::spawn(move || {
-        svc_diag.handle_board_call(
-            &w_diag,
-            &proj_diag,
-            BoardCall::BrowserDiagnose {
+        let svc = Arc::clone(&host.svc);
+        let check = std::thread::spawn(move || {
+            let call = BoardCall::BrowserDiagnose {
                 target: BrowserTarget::Isolated,
                 kind: BrowserDiagnosticKind::InternalTraceMetrics,
                 url: Some("http://127.0.0.1:3000/race".to_owned()),
-            },
-        )
-    });
+            };
+            svc.handle_board_call(&worker, &test_project(1, "race-proj"), call)
+        });
+        starting.recv_timeout(SOON).unwrap();
+        let generation = host.svc.core.start_gate.host_auth_gen();
+        let (svc, env) = (Arc::clone(&host.svc), host.env.clone());
+        let stop = std::thread::spawn(move || {
+            svc.handle_host_request(HostRequest::BrowserAuthStop, &test_identity("macos"), &env, None)
+        });
+        wait_until("Stop's fence", || host.svc.core.start_gate.host_auth_gen() != generation);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!stop.is_finished(), "Stop waits for the start");
+        open.send(()).unwrap();
 
-    entered_rx.recv_timeout(Duration::from_secs(2)).expect("diagnostic start must enter hook");
-    let open_handle = spawn_auth_open_until_it_waits(&svc, &identity, &env);
-    let _ = release_tx.send(());
-
-    let diag_res = diag_handle.join().unwrap();
-    let open_res = open_handle.join().unwrap();
-    assert!(matches!(diag_res, Err(BoardError::Refused(_))), "raced diagnostic must be refused: {diag_res:?}");
-    assert_eq!(state.diagnose_calls.load(Ordering::SeqCst), 0, "raced diagnostic must NEVER run diagnose()");
-    assert!(state.closes.load(Ordering::SeqCst) >= 1, "raced diagnostic session must self-close");
-    assert!(
-        matches!(open_res, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-        "{open_res:?}"
-    );
-
-    // Case 2: Pause ControlledPersistent start while BrowserAuthOpen bumps the fence!
-    *state.start_hook.lock().unwrap() = None;
-    let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated)
-    );
-
-    let (entered_tx2, entered_rx2) = std::sync::mpsc::channel::<()>();
-    let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
-    let entered_tx2 = Arc::new(Mutex::new(Some(entered_tx2)));
-    let release_rx2 = Arc::new(Mutex::new(release_rx2));
-    *state.start_hook.lock().unwrap() = Some(Arc::new(move |req: &BrowserLaunchRequest| {
-        if req.mode == BrowserLaunchMode::ControlledPersistent {
-            if let Some(tx) = entered_tx2.lock().unwrap().take() {
-                let _ = tx.send(());
-                let _ = release_rx2.lock().unwrap().recv_timeout(Duration::from_secs(3));
-            }
+        assert!(matches!(check.join().unwrap(), Err(BoardError::Refused(_))));
+        assert_eq!(host.state.diagnose_calls.load(Ordering::SeqCst), 0);
+        let stopped = stop.join().unwrap();
+        if unclosed == 0 {
+            assert!(matches!(stopped, HostResponse::BrowserAuth { .. }), "{stopped:?}");
+        } else {
+            assert!(
+                matches!(&stopped, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"),
+                "{stopped:?}"
+            );
+            host.owner(HostRequest::BrowserAuthStop);
         }
-    }));
-
-    let svc_auth = Arc::clone(&svc);
-    let proj_auth = proj.clone();
-    let w_auth = worker.clone();
-    let auth_handle = std::thread::spawn(move || {
-        svc_auth.handle_board_call(
-            &w_auth,
-            &proj_auth,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        )
-    });
-
-    entered_rx2.recv_timeout(Duration::from_secs(2)).expect("auth start must enter hook");
-    let open_handle2 = spawn_auth_open_until_it_waits(&svc, &identity, &env);
-    let _ = release_tx2.send(());
-
-    let auth_res = auth_handle.join().unwrap();
-    let open_res2 = open_handle2.join().unwrap();
-    assert!(matches!(auth_res, Err(BoardError::Refused(_))), "raced auth launch must be refused: {auth_res:?}");
-    assert_eq!(state.perform_calls.load(Ordering::SeqCst), 0, "raced auth session must NEVER run perform()");
-    assert!(
-        matches!(open_res2, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-        "{open_res2:?}"
-    );
+        assert_eq!(host.state.closes.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
@@ -2236,276 +1746,80 @@ fn sanitize_action_result_scrubs_clipped_short_and_overlapping_fill_fields_input
 }
 
 #[test]
-fn full_browser_auth_lifecycle_host_shared_profile_exclusivity_and_diagnostics_rules() {
-    let tmp = tempfile::tempdir().unwrap();
-    let browser_root = tmp.path().join("browser");
-    let (mock, state) = MockEngine::new();
-    let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
-    let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root.clone());
+fn the_saved_login_is_one_per_host_and_survives_stop_but_not_clear() {
+    let host = MockHost::new();
+    let browser_root = host.home.path().join("browser");
+    let (worker_a, _, worker_b) = team();
 
-    let proj_a = test_project(1, "project-a");
-    let proj_b = test_project(2, "project-b");
-    let worker_a = test_worker(10, 1, "w1", Some(100));
-    let worker_b = test_worker(20, 2, "w2", Some(200));
-
-    // Legacy `<browser_root>/profiles/<slug>` folders from older builds MUST NEVER be imported or
-    // deleted automatically!
-    let legacy_dir = browser_root.join("profiles").join("project-a");
-    std::fs::create_dir_all(&legacy_dir).unwrap();
-    let legacy_cookie = legacy_dir.join("cookies.db");
+    // Folders of older versions are neither imported nor deleted.
+    let legacy_cookie = browser_root.join("profiles/project-a/cookies.db");
+    std::fs::create_dir_all(legacy_cookie.parent().unwrap()).unwrap();
     std::fs::write(&legacy_cookie, b"legacy-untouched").unwrap();
 
-    // 1. Initial status is Idle (ignoring legacy `profiles/`) with honest host-shared notice.
-    let HostResponse::BrowserAuth { session } =
-        svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-    else {
-        panic!("expected BrowserAuth");
-    };
-    assert_eq!(session.state, BrowserAuthState::Idle);
-    let notice = session.same_user_notice.as_deref().unwrap_or("");
-    assert_eq!(notice, SAME_USER_NOTICE);
-    assert!(notice.contains("shared across projects on this host"), "{notice}");
-    assert!(notice.contains("same OS user account"), "{notice}");
-    assert!(notice.contains("suspends authenticated browser automation"), "{notice}");
-    assert!(notice.contains("isolated disposable browser sessions remain available"), "{notice}");
+    let fresh = host.owner(HostRequest::BrowserAuthStatus);
+    assert_eq!((fresh.state, fresh.browser_running), (BrowserAuthState::Idle, false));
+    assert_eq!(fresh.same_user_notice.as_deref(), Some(SAME_USER_NOTICE));
 
-    // Authenticated target refused while Idle.
-    let idle_auth = svc.handle_board_call(
-        &worker_a,
-        &proj_a,
-        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-    );
-    assert!(matches!(idle_auth, Err(BoardError::Refused(_))));
-
-    // 2. Bad URL scheme rejected on BrowserAuthOpen before launching anything.
-    let bad_open = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: Some("file:///etc/passwd".to_owned()), focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(matches!(bad_open, HostResponse::Error { ref code, .. } if code == "invalid-url"), "{bad_open:?}");
-
-    // 3. BrowserAuthOpen transitions Idle -> AwaitingLogin and launches ManualOnly browser on `<browser_root>/host-profile`.
-    let HostResponse::BrowserAuth { session } = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: Some("https://app.example.test/login".to_owned()), focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    ) else {
-        panic!("expected BrowserAuth");
-    };
-    assert_eq!(session.state, BrowserAuthState::AwaitingLogin);
-    let host_profile = browser_root.join("host-profile");
-    assert!(host_profile.is_dir(), "host profile dir must exist under <browser_root>/host-profile");
-    std::fs::write(host_profile.join("cookies.db"), b"durable-cookie-fixture").unwrap();
-
-    // During AwaitingLogin: agent Authenticated AND BrowserDiagnose are REFUSED host-wide
-    // (on BOTH project-a and project-b!), while BrowserRun(Isolated) STILL WORKS cleanly on BOTH!
-    for (w, p) in [(&worker_a, &proj_a), (&worker_b, &proj_b)] {
-        let auth_during_login = svc.handle_board_call(
-            w,
-            p,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-        );
-        assert!(matches!(auth_during_login, Err(BoardError::Refused(_))));
-
-        let diag_during_login = svc.handle_board_call(
-            w,
-            p,
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: Some("http://127.0.0.1:3000".to_owned()),
-            },
-        );
-        assert!(matches!(diag_during_login, Err(BoardError::Refused(_))));
-
-        let iso_during_login = svc.handle_board_call(
-            w,
-            p,
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Isolated,
-                action: BrowserAction::Open {
-                    url: "http://127.0.0.1:3000/preview".to_owned(),
-                    viewport: None,
-                    color_scheme: None,
-                },
-            },
-        );
-        assert!(matches!(iso_during_login, Ok(BoardReply::BrowserAction { result }) if result.ok));
-    }
-
-    // 4. BrowserAuthResume closes manual browser, verifies host profile, transitions -> Authenticated.
-    let closes_before_resume = state.closes.load(Ordering::SeqCst);
-    let HostResponse::BrowserAuth { session } =
-        svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None)
-    else {
-        panic!("expected BrowserAuth");
-    };
-    assert_eq!(session.state, BrowserAuthState::Authenticated);
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_resume + 1, "manual browser must be closed");
-
-    // Agent Authenticated now works on project-a!
-    let BoardReply::BrowserAction { result: auth_a } = svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Authenticated,
-                action: BrowserAction::Open {
+    // Agents of two projects use one browser on the one host profile.
+    for worker in [&worker_a, &worker_b] {
+        let opened = host
+            .act(
+                worker,
+                BrowserAction::Open {
                     url: "https://app.example.test/dashboard".to_owned(),
                     viewport: None,
                     color_scheme: None,
                 },
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected BrowserAction");
-    };
-    assert!(auth_a.ok && auth_a.target == BrowserTarget::Authenticated);
-
-    // Once worker_a, the only one on the shared browser, closes its session, worker_b on project-b
-    // starts a fresh browser on the SAME `<browser_root>/host-profile`.
-    assert!(svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-        )
-        .is_ok());
-    let BoardReply::BrowserAction { result: auth_b } = svc
-        .handle_board_call(
-            &worker_b,
-            &proj_b,
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Authenticated,
-                action: BrowserAction::Open {
-                    url: "https://app.example.test/project-b".to_owned(),
-                    viewport: None,
-                    color_scheme: None,
-                },
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected BrowserAction");
-    };
-    assert!(auth_b.ok && auth_b.target == BrowserTarget::Authenticated);
-    assert_ne!(
-        auth_a.title, auth_b.title,
-        "project-b must launch a fresh ControlledPersistent session, not inherit A's"
-    );
-    {
-        let starts = state.starts.lock().unwrap();
-        let auth_starts: Vec<_> = starts.iter().filter(|s| s.mode == BrowserLaunchMode::ControlledPersistent).collect();
-        assert_eq!(auth_starts.len(), 2);
-        assert_eq!(auth_starts[0].profile_dir.as_deref(), Some(host_profile.as_path()));
-        assert_eq!(auth_starts[1].profile_dir.as_deref(), Some(host_profile.as_path()));
-        assert_ne!(auth_starts[0].session_key, auth_starts[1].session_key);
+            )
+            .unwrap();
+        assert!(opened.ok && opened.target == BrowserTarget::Authenticated);
     }
-    assert!(svc
-        .handle_board_call(
-            &worker_b,
-            &proj_b,
-            BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::CloseSession },
-        )
-        .is_ok());
+    let profile = browser_root.join("host-profile");
+    let launch = host.state.starts.lock().unwrap().clone();
+    assert_eq!(launch.len(), 1);
+    assert_eq!((launch[0].mode, launch[0].profile_dir.as_deref()), (BrowserLaunchMode::Standing, Some(&*profile)));
 
-    // 5. Layer 3 Diagnostics: allowlist works, bad URLs and Authenticated target rejected before spawn,
-    //    and child teardown runs on both success and failure!
-    let starts_before_bad_diag = state.starts.lock().unwrap().len();
-    for bad_url in ["file:///etc/hosts", "chrome://version", "javascript:void(0)", "data:text/plain,x"] {
-        let res = svc.handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: Some(bad_url.to_owned()),
-            },
-        );
-        assert!(matches!(res, Err(BoardError::Refused(_))), "bad diagnostic URL {bad_url} must be refused");
-    }
-    let auth_diag = svc.handle_board_call(
-        &worker_a,
-        &proj_a,
-        BoardCall::BrowserDiagnose {
-            target: BrowserTarget::Authenticated,
-            kind: BrowserDiagnosticKind::InternalTraceMetrics,
-            url: Some("https://app.example.test/dashboard".to_owned()),
-        },
-    );
-    assert!(matches!(auth_diag, Err(BoardError::Refused(_))), "diagnostics must refuse Authenticated target");
-    assert_eq!(
-        state.starts.lock().unwrap().len(),
-        starts_before_bad_diag,
-        "rejected diagnostics must never spawn a child"
-    );
+    std::fs::write(profile.join("cookies.db"), b"durable-cookie-fixture").unwrap();
+    assert_eq!(host.owner(HostRequest::BrowserAuthStop).state, BrowserAuthState::Stopped);
+    assert!(profile.join("cookies.db").is_file(), "Stop keeps the saved login");
 
-    let closes_before_diag = state.closes.load(Ordering::SeqCst);
-    let BoardReply::BrowserDiagnostic { result: diag_ok } = svc
-        .handle_board_call(
-            &worker_a,
-            &proj_a,
-            BoardCall::BrowserDiagnose {
-                target: BrowserTarget::Isolated,
-                kind: BrowserDiagnosticKind::LighthousePerformanceSeo,
-                url: Some("http://127.0.0.1:3000/home?secret=1".to_owned()),
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected BrowserDiagnostic");
-    };
-    assert!(diag_ok.ok);
-    assert_eq!(diag_ok.performance_score, Some(96));
-    assert_eq!(diag_ok.seo_score, Some(92));
-    assert_eq!(diag_ok.url.as_deref(), Some("http://127.0.0.1:3000/home"));
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_diag + 1, "diagnostic child must close");
-
-    // Even when diagnostic returns an engine error, child is STILL torn down!
-    state.diagnose_should_fail.store(true, Ordering::SeqCst);
-    let diag_err = svc.handle_board_call(
-        &worker_a,
-        &proj_a,
-        BoardCall::BrowserDiagnose {
-            target: BrowserTarget::Isolated,
-            kind: BrowserDiagnosticKind::InternalTraceMetrics,
-            url: Some("http://127.0.0.1:3000/home".to_owned()),
-        },
-    );
-    assert!(diag_err.is_err());
-    assert_eq!(state.closes.load(Ordering::SeqCst), closes_before_diag + 2, "failed diagnostic child must close");
-
-    // 6. BrowserAuthStop -> Stopped, saved host profile PRESERVED on disk!
-    let HostResponse::BrowserAuth { session: stopped } =
-        svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None)
-    else {
-        panic!("expected BrowserAuth");
-    };
-    assert_eq!(stopped.state, BrowserAuthState::Stopped);
-    assert!(host_profile.join("cookies.db").is_file(), "Stop MUST preserve saved host profile on disk");
-
-    // 7. BrowserAuthClear -> Idle, `<browser_root>/host-profile` and downloads DELETED, legacy `profiles/` untouched!
     let downloads = browser_root.join("downloads");
     std::fs::create_dir_all(downloads.join("one")).unwrap();
-    std::fs::write(downloads.join("one").join("statement.pdf"), b"private").unwrap();
-    let HostResponse::BrowserAuth { session: cleared } =
-        svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None)
-    else {
-        panic!("expected BrowserAuth");
+    std::fs::write(downloads.join("one/statement.pdf"), b"private").unwrap();
+    assert_eq!(host.owner(HostRequest::BrowserAuthClear).state, BrowserAuthState::Idle);
+    assert!(!profile.exists(), "Clear removes the saved login");
+    assert!(!downloads.exists(), "Clear removes what was downloaded while signed in");
+    assert_eq!(std::fs::read(&legacy_cookie).unwrap(), b"legacy-untouched");
+}
+
+#[test]
+fn page_checks_take_only_web_pages_never_the_signed_in_browser_and_always_close_theirs() {
+    let host = MockHost::connected();
+    let (worker, ..) = team();
+    let check = |target: BrowserTarget, url: &str| {
+        let kind = BrowserDiagnosticKind::LighthousePerformanceSeo;
+        let call = BoardCall::BrowserDiagnose { target, kind, url: Some(url.to_owned()) };
+        match host.svc.handle_board_call(&worker, &test_project(1, "project-a"), call) {
+            Ok(BoardReply::BrowserDiagnostic { result }) => Ok(result),
+            Ok(other) => panic!("{other:?}"),
+            Err(why) => Err(why.to_string()),
+        }
     };
-    assert_eq!(cleared.state, BrowserAuthState::Idle);
-    assert!(!host_profile.exists(), "Clear MUST remove saved host profile directory");
-    assert!(!downloads.exists(), "Clear must remove what was downloaded while signed in");
-    assert_eq!(
-        std::fs::read(&legacy_cookie).unwrap(),
-        b"legacy-untouched",
-        "legacy <browser_root>/profiles/<slug> must NEVER be modified or deleted by Clear"
-    );
+    for bad_url in ["file:///etc/hosts", "chrome://version", "javascript:void(0)", "data:text/plain,x"] {
+        assert!(check(BrowserTarget::Isolated, bad_url).is_err(), "bad diagnostic URL {bad_url} must be refused");
+    }
+    assert!(check(BrowserTarget::Authenticated, "https://app.example.test/dashboard").is_err());
+    assert_eq!(host.state.starts.lock().unwrap().len(), 1, "a refused check starts nothing");
+
+    let checked = check(BrowserTarget::Isolated, "http://127.0.0.1:3000/home?secret=1").unwrap();
+    assert_eq!((checked.ok, checked.performance_score, checked.seo_score), (true, Some(96), Some(92)));
+    assert_eq!(checked.url.as_deref(), Some("http://127.0.0.1:3000/home"));
+    assert_eq!(host.state.closes.load(Ordering::SeqCst), 1);
+
+    host.state.diagnose_should_fail.store(true, Ordering::SeqCst);
+    assert!(check(BrowserTarget::Isolated, "http://127.0.0.1:3000/home").is_err());
+    assert_eq!(host.state.closes.load(Ordering::SeqCst), 2, "a check that failed closes its browser too");
+    assert_eq!(host.status().state, BrowserAuthState::Ready, "the signed-in browser goes on");
 }
 
 #[test]
@@ -2513,19 +1827,13 @@ fn active_diagnostic_stop_all_retains_cleanup_pending_and_pending_disposable_res
     use super::process::{ActiveDiagnosticRegistry, StartGate};
 
     // 1. ActiveDiagnosticRegistry::stop_all MUST retain CleanupPending handles!
-    let (_mock, state) = MockEngine::new();
-    let diag_session: Arc<dyn OwnedBrowserSession> = Arc::new(MockSession {
-        launch: BrowserLaunchRequest {
-            mode: BrowserLaunchMode::Disposable,
-            session_key: "diag-stop-all-1".to_owned(),
-            profile_dir: None,
-            url: None,
-        },
-        state: Arc::clone(&state),
-        current_url: Mutex::new(None),
-        scopes: Mutex::new(Vec::new()),
-        closed: AtomicBool::new(false),
-    });
+    let (mock, state) = MockEngine::new();
+    let launch = BrowserLaunchRequest {
+        mode: BrowserLaunchMode::Disposable,
+        session_key: "diag-stop-all-1".to_owned(),
+        profile_dir: None,
+    };
+    let diag_session: Arc<dyn OwnedBrowserSession> = Arc::from(mock.start(launch).unwrap());
     let registry = ActiveDiagnosticRegistry::default();
     let gate = Arc::new(StartGate::default());
     let _guard = registry.register(1, Some(1), Some(10), diag_session);
@@ -2542,7 +1850,6 @@ fn active_diagnostic_stop_all_retains_cleanup_pending_and_pending_disposable_res
     let browser_root = tmp.path().join("browser");
     let (mock2, state2) = MockEngine::new();
     let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-    let identity = test_identity("macos");
     let svc = Arc::new(
         BrowserService::with_engine(Arc::new(mock2)).with_env(env.clone()).with_browser_root(browser_root.clone()),
     );
@@ -2598,85 +1905,6 @@ fn active_diagnostic_stop_all_retains_cleanup_pending_and_pending_disposable_res
     let _ = stop_handle.join().unwrap();
     inv_handle.join().unwrap();
     assert_eq!(state2.closes.load(Ordering::SeqCst), 1);
-
-    // 3. Pre-launch handover marker rollback semantics:
-    //    - Clean saved profile (`Authenticated -> Stop`) + failed `BrowserAuthOpen` (`fail_next_start`)
-    //      rolls back marker so `Resume` STILL succeeds!
-    //    - Interrupted profile (`Open -> Stop` during AwaitingLogin) + failed `BrowserAuthOpen`
-    //      preserves marker so `Resume` STILL refuses with `browser-handover-interrupted`!
-    *state2.close_hook.lock().unwrap() = None;
-    let open_clean = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(
-        matches!(open_clean, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-        "{open_clean:?}"
-    );
-    let resumed_clean = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resumed_clean, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-        "{resumed_clean:?}"
-    );
-    let stopped_clean = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(
-        matches!(stopped_clean, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-        "{stopped_clean:?}"
-    );
-
-    // Failed ManualOnly launch on a clean saved profile MUST roll back the pre-launch marker!
-    state2.fail_next_start.store(true, Ordering::SeqCst);
-    let failed_open_clean = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(
-        matches!(failed_open_clean, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-        "{failed_open_clean:?}"
-    );
-    let resume_still_clean = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resume_still_clean, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-        "failed ManualOnly launch on clean saved profile must roll back pre-launch marker: {resume_still_clean:?}"
-    );
-
-    // Now launch ManualOnly, abort via manual Stop during AwaitingLogin, and fail a reopen:
-    // marker MUST remain set and Resume MUST refuse with `browser-handover-interrupted`!
-    let open_abort = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(
-        matches!(open_abort, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-        "{open_abort:?}"
-    );
-    let stop_abort = svc.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-    assert!(
-        matches!(stop_abort, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-        "{stop_abort:?}"
-    );
-    state2.fail_next_start.store(true, Ordering::SeqCst);
-    let failed_reopen_after_abort = svc.handle_host_request(
-        HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-        &identity,
-        &env,
-        None,
-    );
-    assert!(
-        matches!(failed_reopen_after_abort, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-        "{failed_reopen_after_abort:?}"
-    );
-    let resume_after_abort = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-    assert!(
-        matches!(resume_after_abort, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-        "failed reopen after interrupted sign-in must NEVER clear interrupted marker: {resume_after_abort:?}"
-    );
 }
 
 #[test]
@@ -2777,11 +2005,10 @@ fn windows_npm_discovery_prefers_npm_cli_js_falls_back_to_npm_cmd_and_never_pick
 }
 
 #[test]
-fn vendor_provenance_parsers_and_profile_state_detection() {
-    use super::auth::HANDOVER_INTERRUPTED_MARKER;
+fn vendor_provenance_parsers() {
+    use super::discovery::{check_google_chrome, VerifiedVendorBrowser};
     use super::playwright::{
-        classify_linux_vendor_elf_path, has_existing_profile_state, parse_macos_codesign_output,
-        parse_windows_authenticode_output, verify_vendor_signed_browser, VerifiedVendorBrowser, BROWSER_BINDING_FILE,
+        classify_linux_vendor_elf_path, parse_macos_codesign_output, parse_windows_authenticode_output,
     };
 
     // 1. macOS codesign provenance parser: requires exact paired (TeamIdentifier, Identifier).
@@ -2914,144 +2141,31 @@ fn vendor_provenance_parsers_and_profile_state_detection() {
 
     // 4. Fail-closed verification on missing or zero-byte binaries (no OS subprocesses spawned).
     let tmp = tempfile::tempdir().unwrap();
-    assert_eq!(verify_vendor_signed_browser(&tmp.path().join("missing-browser")), None);
+    assert!(check_google_chrome(&tmp.path().join("missing-browser")).is_err());
     let zero_byte = tmp.path().join("empty-browser");
     std::fs::write(&zero_byte, "").unwrap();
-    assert_eq!(verify_vendor_signed_browser(&zero_byte), None);
-
-    // 5. `has_existing_profile_state` ignores CF4 markers and detects real browser profile state.
-    let profile_dir = tmp.path().join("host-profile");
-    assert!(!has_existing_profile_state(&profile_dir));
-    std::fs::create_dir_all(&profile_dir).unwrap();
-    assert!(!has_existing_profile_state(&profile_dir));
-    std::fs::write(profile_dir.join(BROWSER_BINDING_FILE), "{}").unwrap();
-    std::fs::write(profile_dir.join(HANDOVER_INTERRUPTED_MARKER), "1").unwrap();
-    std::fs::write(profile_dir.join(".cf4-storage-probe-1"), "1").unwrap();
-    assert!(!has_existing_profile_state(&profile_dir), "CF4 markers alone must not count as profile state");
-    std::fs::write(profile_dir.join("Local State"), r#"{"os_crypt":{}}"#).unwrap();
-    assert!(has_existing_profile_state(&profile_dir), "Local State counts as existing profile state");
-}
-
-#[test]
-fn stderr_credential_store_failure_pattern_matcher_precision() {
-    use super::playwright::stderr_line_indicates_credential_store_failure;
-
-    // Pattern matcher precision: catches known Chromium credential-store failures, spares benign lines.
-    for bad in [
-        "[123:456:ERROR:os_crypt_mac.mm(100)] Encryption is not available.",
-        "ERROR: Keychain Not Found while opening login keychain",
-        "Failed to connect to Secret Service (org.freedesktop.secrets)",
-        "gnome-keyring error: unable to unlock default keyring",
-        "KWallet error: could not open wallet",
-        "password-store failed to initialize",
-        "DPAPI CryptProtectData failed with error 5",
-    ] {
-        assert!(stderr_line_indicates_credential_store_failure(bad), "expected failure match: {bad}");
-    }
-    for benign in [
-        "DevTools listening on ws://127.0.0.1:9222",
-        "INFO: Using kwallet5 backend",
-        "INFO: os_crypt initialized successfully",
-    ] {
-        assert!(!stderr_line_indicates_credential_store_failure(benign), "unexpected false positive: {benign}");
-    }
-}
-
-#[test]
-fn manual_stderr_stream_catches_os_crypt_after_overlong_lines_and_fails_closed_on_incomplete_scan() {
-    use super::playwright::{scan_manual_stderr_stream, ManualBrowserSession};
-
-    // 1. Overlong line followed by failure on the next line.
-    for prefix_len in [4095usize, 4096, 4200] {
-        let mut payload = vec![b'x'; prefix_len];
-        payload.push(b'\n');
-        payload.extend_from_slice(b"[1:2:ERROR:os_crypt_mac.mm(100)] Encryption is not available.\n");
-        let failed = AtomicBool::new(false);
-        let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
-        assert!(reached_eof, "prefix_len={prefix_len}: clean stream should reach EOF");
-        assert!(
-            failed.load(Ordering::SeqCst),
-            "prefix_len={prefix_len}: must catch Encryption is not available after overlong line"
-        );
-    }
-
-    // 2. Failure phrase on the SAME overlong line at offsets 4075, 4095, 4096, and 4200
-    //    (including split right across the 4096-byte chunk boundary!).
-    for offset in [4075usize, 4095, 4096, 4200] {
-        let mut payload = vec![b'a'; offset];
-        payload.extend_from_slice(b"Encryption is not available.");
-        payload.extend_from_slice(&[b'b'; 200]);
-        payload.push(b'\n');
-        let failed = AtomicBool::new(false);
-        let reached_eof = scan_manual_stderr_stream(payload.as_slice(), &failed);
-        assert!(reached_eof, "same-line offset={offset}: clean stream should reach EOF");
-        assert!(
-            failed.load(Ordering::SeqCst),
-            "same-line offset={offset}: must catch Encryption is not available on the same line"
-        );
-    }
-
-    // 3. Phrase split across arbitrary small reads (13-byte chunks).
-    struct SmallChunkReader<'a> {
-        data: &'a [u8],
-        pos: usize,
-        step: usize,
-    }
-    impl std::io::Read for SmallChunkReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.pos >= self.data.len() {
-                return Ok(0);
-            }
-            let take = (self.data.len() - self.pos).min(self.step).min(buf.len());
-            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
-            self.pos += take;
-            Ok(take)
-        }
-    }
-    let mut split_payload = vec![b'z'; 4090];
-    split_payload.extend_from_slice(b"Encryption is not available\n");
-    let failed_split = AtomicBool::new(false);
-    assert!(scan_manual_stderr_stream(SmallChunkReader { data: &split_payload, pos: 0, step: 13 }, &failed_split));
-    assert!(failed_split.load(Ordering::SeqCst), "small-chunk boundary split must still match");
-
-    // 4. Subsystem at byte 10 + failure word at byte 5000 on the SAME line -> caught!
-    let mut same_line_pair = vec![b' '; 10];
-    same_line_pair.extend_from_slice(b"os_crypt");
-    same_line_pair.resize(5000, b'x');
-    same_line_pair.extend_from_slice(b" failed\n");
-    let failed_pair = AtomicBool::new(false);
-    assert!(scan_manual_stderr_stream(same_line_pair.as_slice(), &failed_pair));
-    assert!(
-        failed_pair.load(Ordering::SeqCst),
-        "subsystem at byte 10 + failure word at byte 5000 on same line must match"
-    );
-
-    // 5. Subsystem on line 1 + unrelated failure word on line 2 -> per-line flags reset on '\n'.
-    let cross_line = b"initialized os_crypt ok\nnetwork request failed\n";
-    let failed_cross = AtomicBool::new(false);
-    assert!(scan_manual_stderr_stream(cross_line.as_slice(), &failed_cross));
-    assert!(!failed_cross.load(Ordering::SeqCst), "per-line flags must reset at newline");
-
-    // 6. I/O error mid-stream must report reached_eof = false so ManualBrowserSession fails closed.
-    struct FailingReader;
-    impl std::io::Read for FailingReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("simulated broken stderr pipe"))
-        }
-    }
-    let failed_io = AtomicBool::new(false);
-    assert!(!scan_manual_stderr_stream(FailingReader, &failed_io));
-
-    // 7. Fail-closed contract on ManualBrowserSession::credential_store_failed().
-    assert!(!ManualBrowserSession::for_scan_state_test(false, false, true).credential_store_failed());
-    assert!(ManualBrowserSession::for_scan_state_test(true, false, true).credential_store_failed());
-    assert!(ManualBrowserSession::for_scan_state_test(false, true, true).credential_store_failed());
-    assert!(ManualBrowserSession::for_scan_state_test(false, false, false).credential_store_failed());
+    assert!(check_google_chrome(&zero_byte).is_err());
 }
 
 // ---------------------------------------------------------------------------
 // Unix-only integration tests (pipes, symlinks, Unix sockets, real subprocesses)
 // ---------------------------------------------------------------------------
+
+/// Chrome holds this file open without sharing it, and one that ended badly may leave it behind.
+#[cfg(windows)]
+#[test]
+fn a_profile_is_locked_only_while_its_lockfile_is_held_open() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let profile = tempfile::tempdir().unwrap();
+    let lockfile = profile.path().join("lockfile");
+    verify_profile_unlocked(profile.path()).unwrap();
+    let held = std::fs::OpenOptions::new().write(true).create(true).share_mode(0).open(&lockfile).unwrap();
+    assert_eq!(verify_profile_unlocked(profile.path()).unwrap_err(), auth::PROFILE_LOCKED_ERR);
+    drop(held);
+    verify_profile_unlocked(profile.path()).unwrap();
+    assert!(!lockfile.exists());
+}
 
 #[cfg(unix)]
 mod unix_tests {
@@ -3066,6 +2180,7 @@ mod unix_tests {
     use cf_proto::{BrowserViewerInputEvent, HostEvent};
     use tokio::sync::mpsc;
 
+    use super::adapter::connect_adapter;
     use super::*;
     use crate::browser::playwright::{materialize_adapter_script, PlaywrightEngineConfig};
     use crate::browser::process::{
@@ -3091,7 +2206,7 @@ mod unix_tests {
         let (tx, _rx) = mpsc::channel(8);
         let owner = ViewerOwner { conn_id: 1, event_tx: tx };
 
-        // BrowserViewerStart while Idle MUST be refused before touching Xvnc!
+        // BrowserViewerStart without a browser MUST be refused before touching Xvnc!
         let viewer_res = svc.handle_host_request(
             HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) },
             &linux_identity,
@@ -3099,24 +2214,20 @@ mod unix_tests {
             Some(owner),
         );
         assert!(
-            matches!(viewer_res, HostResponse::Error { ref code, .. } if code == "viewer-not-awaiting-login"),
-            "Idle host must reject BrowserViewerStart: {viewer_res:?}"
+            matches!(viewer_res, HostResponse::Error { ref code, .. } if code == "browser-not-open"),
+            "{viewer_res:?}"
         );
 
         // Headless Linux BrowserAuthOpen requires Xvnc and never silently redirects to laptop.
-        let open_res = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            None,
-        );
+        let open_res =
+            svc.handle_host_request(HostRequest::BrowserAuthOpen { request_id: None }, &linux_identity, &env, None);
         match open_res {
             HostResponse::Error { code, message } => {
-                assert_eq!(code, "viewer-unavailable");
+                assert_eq!(code, "browser-unavailable");
                 assert!(message.contains("tigervnc-standalone-server"), "{message}");
                 assert!(message.contains("never silently redirects"), "{message}");
             }
-            other => panic!("expected viewer-unavailable error, got {other:?}"),
+            other => panic!("expected browser-unavailable error, got {other:?}"),
         }
     }
 
@@ -3196,8 +2307,7 @@ mod unix_tests {
         );
 
         // 2. BrowserAuthOpen & BoardCall::BrowserRun both hit the EXACT SAME shared engine!
-        let open_err =
-            owner_client.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
+        let open_err = owner_client.request(HostRequest::BrowserAuthOpen { request_id: None }).await.unwrap();
         assert!(
             matches!(open_err, HostResponse::Error { ref message, .. } if message == "counting-engine-probe-1"),
             "{open_err:?}"
@@ -3237,9 +2347,16 @@ mod unix_tests {
             data_base64: "AAAA".to_owned(),
         };
         assert!(shared_browser.send_viewer_frame("viewer-1", frame.clone()));
-        let got = tokio::time::timeout(Duration::from_secs(2), owner_events.recv()).await.unwrap().unwrap();
+        // Both windows also hear how the browser is.
+        let next_frame = async |events: &mut tokio::sync::broadcast::Receiver<HostEvent>| loop {
+            match events.recv().await.unwrap() {
+                HostEvent::BrowserAuthChanged { .. } => {}
+                other => return other,
+            }
+        };
+        let got = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut owner_events)).await.unwrap();
         assert_eq!(got, frame);
-        let leaked = tokio::time::timeout(Duration::from_millis(80), other_events.recv()).await;
+        let leaked = tokio::time::timeout(Duration::from_millis(80), next_frame(&mut other_events)).await;
         assert!(leaked.is_err(), "viewer frame must NEVER leak to non-owning client");
 
         // 6. Disconnecting owner_client invokes browser.on_client_disconnect(owner_conn_id) and removes viewer-1.
@@ -3298,7 +2415,7 @@ while IFS= read -r line; do
     *'"action":"open"'*)
       url=$(printf '%s\n' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
       printf '%s' "$url" > "$STATE_FILE"
-      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"opened %s in %s","failure":null}}\n' "$id" "$url" "$url" "$CF4_SESSION_KEY"
+      printf '{"id":%s,"ok":true,"result":{"ok":true,"tabRef":"tab-1","openTabs":["tab-1"],"url":"%s","title":"Mock","observation":"opened %s","failure":null}}\n' "$id" "$url" "$url"
       ;;
     *'"action":"inspect"'*)
       cur=$(cat "$STATE_FILE" 2>/dev/null || echo "")
@@ -3594,7 +2711,7 @@ done
         let owner = ViewerOwner { conn_id: 101, event_tx: owner_tx };
         let intruder = ViewerOwner { conn_id: 202, event_tx: other_tx };
 
-        // 0. BrowserViewerStart while Idle MUST be refused and spawn ZERO Xvnc!
+        // 0. Without a browser there is nothing to show, and no Xvnc starts.
         let idle_viewer = svc.handle_host_request(
             HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
             &linux_identity,
@@ -3602,33 +2719,19 @@ done
             Some(owner.clone()),
         );
         assert!(
-            matches!(idle_viewer, HostResponse::Error { ref code, .. } if code == "viewer-not-awaiting-login"),
-            "Idle host must reject BrowserViewerStart: {idle_viewer:?}"
+            matches!(idle_viewer, HostResponse::Error { ref code, .. } if code == "browser-not-open"),
+            "{idle_viewer:?}"
         );
-        assert!(!recorded_args_file.exists(), "Idle BrowserViewerStart must spawn ZERO Xvnc processes");
+        assert!(!recorded_args_file.exists(), "a refused viewer must spawn ZERO Xvnc processes");
 
-        // 1. Open manual sign-in as owner (conn 101), verify foreign AuthOpen is rejected as
-        //    `browser-auth-busy`, then start viewer as owner (conn 101).
-        let opened_1 = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
+        // 1. The browser opens on the host's private display, and conn 101 looks at it.
+        let opened = svc.handle_host_request(
+            HostRequest::BrowserAuthOpen { request_id: None },
             &linux_identity,
             &env,
             Some(owner.clone()),
         );
-        assert!(
-            matches!(opened_1, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened_1:?}"
-        );
-        let foreign_open = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(intruder.clone()),
-        );
-        assert!(
-            matches!(foreign_open, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-            "foreign conn must be rejected by browser-auth-busy: {foreign_open:?}"
-        );
+        assert!(matches!(opened, HostResponse::BrowserAuth { ref session } if session.browser_running), "{opened:?}");
 
         let start_resp = svc.handle_host_request(
             HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
@@ -3790,56 +2893,40 @@ done
             "{hijack_stop:?}"
         );
 
-        // 5. Owner stops viewer cleanly -> socket dir removed & count back to 0.
-        let sock_path_1 = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
+        // 5. A viewer that ends, by its owner or with its connection, leaves the browser and its
+        //    display alone: the next one shows the same screen.
+        let display = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
         let stopped = svc.handle_host_request(
             HostRequest::BrowserViewerStop { viewer_id: session.viewer_id.clone() },
             &linux_identity,
             &env,
-            Some(owner.clone()),
+            Some(owner),
         );
         assert_eq!(stopped, HostResponse::BrowserViewerStopped);
         assert_eq!(svc.active_viewer_count(101), 0);
-        assert!(!sock_path_1.exists(), "viewer socket must be removed on BrowserViewerStop");
 
-        // 6. Headless BrowserAuthOpen + BrowserViewerStart + on_client_disconnect tears down
-        //    RFB viewer, Xvnc socket, AND manual browser, transitioning auth state to Stopped!
-        let auth_open = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner.clone()),
-        );
-        assert!(
-            matches!(auth_open, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{auth_open:?}"
-        );
-        let closes_before_dc = mock_state.closes.load(Ordering::SeqCst);
-
-        let HostResponse::BrowserViewer { session: s2 } = svc.handle_host_request(
-            HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
-            &linux_identity,
-            &env,
-            Some(owner),
-        ) else {
-            panic!("expected second BrowserViewer");
+        let start_other = HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) };
+        let HostResponse::BrowserViewer { session: other } =
+            svc.handle_host_request(start_other, &linux_identity, &env, Some(intruder))
+        else {
+            panic!("the display is free for another window");
         };
-        assert_eq!(svc.active_viewer_count(101), 1);
-        let sock_path_2 = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        let removed = svc.on_client_disconnect(101);
-        assert!(removed.contains(&s2.viewer_id));
-        assert_eq!(svc.active_viewer_count(101), 0);
-        assert!(!sock_path_2.exists(), "viewer socket must be removed on client disconnect");
-        assert_eq!(
-            mock_state.closes.load(Ordering::SeqCst),
-            closes_before_dc + 1,
-            "client disconnect must also close the headless manual browser!"
-        );
-        let status_after_dc = svc.handle_host_request(HostRequest::BrowserAuthStatus, &linux_identity, &env, None);
-        assert!(
-            matches!(status_after_dc, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "client disconnect must transition headless AwaitingLogin to Stopped: {status_after_dc:?}"
-        );
+        assert_eq!(svc.on_client_disconnect(202), [other.viewer_id]);
+        assert_eq!(svc.active_viewer_count(202), 0);
+        assert!(svc.current_auth_status().browser_running && display.exists());
+        assert_eq!(std::fs::read_to_string(&handoff_sock_file).unwrap().trim(), display.to_string_lossy());
+        assert_eq!(mock_state.closes.load(Ordering::SeqCst), 0);
+
+        // 6. The display ends with the browser, and with one that does not start.
+        let stop = svc.handle_host_request(HostRequest::BrowserAuthStop, &linux_identity, &env, None);
+        assert!(matches!(stop, HostResponse::BrowserAuth { .. }), "{stop:?}");
+        assert!(!display.exists());
+        mock_state.fail_next_start.store(true, Ordering::SeqCst);
+        let open = HostRequest::BrowserAuthOpen { request_id: None };
+        let failed = svc.handle_host_request(open, &linux_identity, &env, None);
+        assert!(matches!(&failed, HostResponse::Error { code, .. } if code == "browser-unavailable"), "{failed:?}");
+        let unused = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
+        assert!(unused != display && !unused.exists());
 
         server_stop.store(true, Ordering::SeqCst);
         let _ = rfb_server_thread.join();
@@ -4043,335 +3130,99 @@ done
     }
 
     #[test]
-    fn manual_prelaunch_binding_and_exec_failures_allow_peer_work_and_repaired_login() {
-        use crate::browser::auth::HANDOVER_INTERRUPTED_MARKER;
-        use crate::browser::playwright::BROWSER_BINDING_FILE;
+    #[ignore = "runs as the pretended browser of the next test"]
+    fn sits_in_the_place_of_a_browser() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
 
-        // A short absolute shebang keeps the missing interpreter deterministic.
-        let tmp = tempfile::tempdir_in("/tmp").unwrap();
-        let lock = tmp.path().join("session.lock");
-        let marker = tmp.path().join("session.lock.sign-in.pending");
-        let home = tmp.path().join("a");
-        let root = home.join("browser");
-        let profile = root.join("host-profile");
-        let binding = profile.join(BROWSER_BINDING_FILE);
-        let fake = tmp.path().join("fake-browser");
-        std::fs::write(&fake, format!("#!{}/missing-interpreter\n", tmp.path().display())).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir_all(root.join("obstruction")).unwrap();
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            browser_root_override: Some(root.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(fake.clone()),
-            executable_override: Some(fake.clone()),
-            disable_vendor_discovery: true,
-            before_profile_binding_write: Some(|profile| {
-                // Refuse the first atomic rename, after the absence check passed.
-                let obstruction = profile.parent().unwrap().join("obstruction");
-                if obstruction.is_dir() {
-                    std::fs::rename(obstruction, profile.join(BROWSER_BINDING_FILE)).unwrap();
-                }
-            }),
-            ..PlaywrightEngineConfig::default()
-        });
-        let (owner, send) = BrowserService::desktop_test_browser_with_engine(&home, &lock, Arc::new(engine));
-        let (peer, _request) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
-        let expect_no_launch = |detail: &str| {
-            let response = send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false });
-            assert!(
-                matches!(&response, HostResponse::Error { code, message }
-                if code == "browser-unavailable" && message.contains(detail)),
-                "{response:?}"
-            );
-            assert!(!root.join(OWNED_PROCESSES_FILE).exists());
-            assert!(!marker.exists());
-            assert!(!profile.join(HANDOVER_INTERRUPTED_MARKER).exists());
-            assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
+    #[test]
+    fn only_a_browsers_own_name_makes_a_program_one() {
+        for browser in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/opt/google/chrome/chrome",
+            "/opt/google/chrome/chrome (deleted)",
+            "/opt/microsoft/msedge/msedge",
+            "/usr/lib/chromium/chromium",
+        ] {
+            assert!(auth::is_browser_program(Path::new(browser)), "{browser}");
+        }
+        for other in [
+            "/usr/libexec/knowledge-agent",
+            "/usr/libexec/siriknowledged",
+            "/usr/libexec/spotlightknowledged.updater",
+            "/opt/google/chrome/chrome_crashpad_handler",
+            "/usr/bin/chromatic",
+        ] {
+            assert!(!auth::is_browser_program(Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_profile_is_locked_only_while_a_browser_runs_on_it() {
+        let host = MockHost::new();
+        let profile = host.home.path().join("browser/host-profile");
+        let lock = profile.join("SingletonLock");
+        let plant = |links: &[(&str, &str)]| {
+            let _ = std::fs::remove_dir_all(&profile);
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(profile.join("cookies.db"), b"keep").unwrap();
+            for (name, target) in links {
+                symlink(target, profile.join(name)).unwrap();
+            }
+        };
+        let open_and_stop = || {
+            host.owner(HostRequest::BrowserAuthOpen { request_id: None });
+            host.owner(HostRequest::BrowserAuthStop);
         };
 
-        expect_no_launch("failed to persist browser profile binding metadata");
-        std::fs::remove_dir(&binding).unwrap();
-        expect_no_launch("failed to launch CF4 manual browser");
-        assert!(binding.is_file());
-        assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
-        assert_eq!(owner.reconcile_orphans(&home), 0);
-        assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-
-        std::fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        assert!(matches!(send(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-            HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin));
-        assert!(root.join(OWNED_PROCESSES_FILE).is_file() && marker.is_file());
-        assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-        assert!(matches!(send(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
-        assert!(!marker.exists());
-        assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-    }
-
-    #[test]
-    fn manual_only_browser_enforces_sandbox_strips_secrets_and_refuses_automation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let args_log = tmp.path().join("manual-args.txt");
-        let env_log = tmp.path().join("manual-env.txt");
-        let env_log_tmp = tmp.path().join("manual-env.tmp");
-        let fake_chrome = tmp.path().join("fake-chromium.sh");
-        std::fs::write(
-            &fake_chrome,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}' && mv '{}' '{}'\nexec sleep 30\n",
-                args_log.display(),
-                env_log_tmp.display(),
-                env_log_tmp.display(),
-                env_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("PLAYWRIGHT_MCP_EXTENSION_TOKEN", "MANUAL_CANARY_EXT"),
-            ("CF4_MEMBER", "rg-manual-canary"),
-        ]);
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            executable_override: Some(fake_chrome),
-            ..PlaywrightEngineConfig::default()
-        });
-        let profile_dir = browser_root.join("host-profile");
-        let session = engine
-            .start_in_env(
-                BrowserLaunchRequest {
-                    mode: BrowserLaunchMode::ManualOnly,
-                    session_key: "manual-host-1".to_owned(),
-                    profile_dir: Some(profile_dir.clone()),
-                    url: Some("https://app.example.test/signin".to_owned()),
-                },
-                &env,
-                Some(":95"),
-            )
-            .unwrap();
-
-        // Manual session MUST refuse automation and diagnostics by construction.
-        assert!(matches!(session.perform(&BrowserAction::Inspect), Err(BrowserEngineError::Refused(_))));
-        assert!(matches!(
-            session.diagnose(BrowserDiagnosticKind::LighthousePerformanceSeo, Some("https://app.example.test")),
-            Err(BrowserEngineError::Refused(_))
-        ));
-
-        // Wait briefly for fake-chromium to write its args & env logs.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !env_log.is_file() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(15));
+        // A live browser, whatever the computer was called when it started.
+        let run_as = |name: &str| {
+            let program = host.home.path().join(name);
+            std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            cf_process::Program::new(&program)
+                .args(["--ignored", "--exact", "browser::tests::unix_tests::sits_in_the_place_of_a_browser"])
+                .spawn_piped()
+                .unwrap()
+        };
+        let mut browser = run_as("Google Chrome");
+        for computer in ["this-mac.local", "another-name.invalid"] {
+            plant(&[("SingletonLock", &format!("{computer}-{}", browser.id()))]);
+            for request in [HostRequest::BrowserAuthOpen { request_id: None }, HostRequest::BrowserAuthClear] {
+                assert_eq!(host.refused(request), "profile-locked");
+            }
+            assert!(std::fs::symlink_metadata(&lock).is_ok() && profile.join("cookies.db").is_file());
         }
+        browser.kill().unwrap();
+        browser.wait().unwrap();
 
-        let argv = std::fs::read_to_string(&args_log).unwrap();
-        assert!(argv.contains(&format!("--user-data-dir={}", profile_dir.display())), "{argv}");
-        assert!(argv.contains("https://app.example.test/signin"), "{argv}");
-        for forbidden in [
-            "--no-sandbox",
-            "--use-mock-keychain",
-            "--password-store=basic",
-            "--remote-debugging-port",
-            "--remote-debugging-pipe",
-            "--enable-automation",
-        ] {
-            assert!(!argv.contains(forbidden), "forbidden flag {forbidden} passed to manual browser: {argv}");
+        // A process that is gone, and a number that belongs to another program now.
+        let mut other = run_as("knowledge-agent");
+        for pid in [browser.id(), other.id()] {
+            let named = format!("another-name.invalid-{pid}");
+            let left_over =
+                [("SingletonLock", named.as_str()), ("SingletonSocket", "/tmp/dead"), ("SingletonCookie", "1234")];
+            plant(&left_over);
+            open_and_stop();
+            assert!(left_over.iter().all(|(name, _)| std::fs::symlink_metadata(profile.join(name)).is_err()));
+            assert!(profile.join("cookies.db").is_file());
+            plant(&left_over);
+            host.owner(HostRequest::BrowserAuthClear);
+            assert!(!profile.exists());
         }
+        other.kill().unwrap();
+        other.wait().unwrap();
 
-        let child_env = std::fs::read_to_string(&env_log).unwrap();
-        assert!(child_env.contains("DISPLAY=:95"), "{child_env}");
-        assert!(!child_env.contains("MANUAL_CANARY_EXT"), "{child_env}");
-        assert!(!child_env.contains("rg-manual-canary"), "{child_env}");
-
-        assert_eq!(session.close(3000).unwrap(), BrowserShutdownState::Closed);
-        assert!(profile_dir.is_dir(), "closing manual browser must preserve saved profile");
-    }
-
-    #[test]
-    fn headless_unattached_awaiting_login_watchdog_reaps_manual_and_xvnc() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let handoff_sock_file = tmp.path().join("watchdog-sock.txt");
-        let fake_xvnc = tmp.path().join("fake-xvnc-watchdog.sh");
-        // Fake Xvnc creates a regular placeholder file at `-rfbunixpath` so ensure_project_display
-        // sees it immediately, then sleeps until reaped by the watchdog.
-        std::fs::write(
-            &fake_xvnc,
-            format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-rfbunixpath\" ]; then\n    shift\n    : > \"$1\"\n    printf '%s' \"$1\" > '{}'\n    break\n  fi\n  shift\ndone\nexec sleep 30\n",
-                handoff_sock_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().as_ref()),
-        ]);
-        let linux_identity = test_identity("linux");
-        let svc = BrowserService::with_engine(Arc::new(mock))
-            .with_env(env.clone())
-            .with_browser_root(browser_root)
-            .with_awaiting_login_timeout(Duration::from_millis(80));
-
-        // Open headless manual browser WITHOUT ever calling BrowserViewerStart!
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let sock_path = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        assert!(sock_path.exists());
-        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
-
-        // Background watchdog must automatically reap both manual browser AND Xvnc!
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while state.closes.load(Ordering::SeqCst) == 0 || sock_path.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "unattached headless AwaitingLogin watchdog did not reap manual browser + Xvnc"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        // What is no browser's lock is nobody's to delete.
+        for name in ["SingletonLock", "SingletonSocket"] {
+            plant(&[]);
+            std::fs::write(profile.join(name), b"regular-file").unwrap();
+            for request in [HostRequest::BrowserAuthOpen { request_id: None }, HostRequest::BrowserAuthClear] {
+                assert_eq!(host.refused(request), "profile-locked");
+            }
+            assert!(profile.join(name).is_file());
         }
-
-        let status = svc.handle_host_request(HostRequest::BrowserAuthStatus, &linux_identity, &env, None);
-        assert!(
-            matches!(status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status:?}"
-        );
-
-        // Watchdog-reaped AwaitingLogin MUST leave the handover-pending marker on disk so Resume
-        // fails with `browser-handover-interrupted` and NEVER grants Authenticated!
-        let resume_after_watchdog =
-            svc.handle_host_request(HostRequest::BrowserAuthResume, &linux_identity, &env, None);
-        assert!(
-            matches!(resume_after_watchdog, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "Resume after watchdog expiry during AwaitingLogin must fail with browser-handover-interrupted: {resume_after_watchdog:?}"
-        );
-    }
-
-    #[test]
-    fn verify_profile_unlocked_fails_closed_on_live_or_unverified_locks_and_cleans_dead_pid() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let profile_dir = browser_root.join("host-profile");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        std::fs::write(profile_dir.join("cookies.db"), b"keep").unwrap();
-
-        let (mock, _) = MockEngine::new();
-        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]);
-        let identity = test_identity("macos");
-        let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root);
-
-        let local_host = rustix::system::uname().nodename().to_string_lossy().trim().to_owned();
-        let lock_path = profile_dir.join("SingletonLock");
-
-        // Case A: Live PID on local host -> BOTH Resume and Clear fail closed and preserve lock & profile!
-        symlink(format!("{local_host}-{}", std::process::id()), &lock_path).unwrap();
-        let resume_live = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_live, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "{resume_live:?}"
-        );
-        let clear_live = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(clear_live, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "{clear_live:?}"
-        );
-        assert!(std::fs::symlink_metadata(&lock_path).is_ok(), "live SingletonLock must NEVER be deleted");
-        assert!(profile_dir.join("cookies.db").is_file(), "profile must NEVER be deleted while locked");
-
-        // Case B: Mismatched host symlink -> fails closed!
-        std::fs::remove_file(&lock_path).unwrap();
-        symlink("other-host.invalid-999999", &lock_path).unwrap();
-        let clear_other_host = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(clear_other_host, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "{clear_other_host:?}"
-        );
-        assert!(std::fs::symlink_metadata(&lock_path).is_ok());
-
-        // Case C: Non-symlink regular file named SingletonLock -> fails closed!
-        std::fs::remove_file(&lock_path).unwrap();
-        std::fs::write(&lock_path, b"regular-file").unwrap();
-        let clear_regular = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(clear_regular, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "{clear_regular:?}"
-        );
-
-        // Case D: Standalone SingletonSocket without proven-dead SingletonLock -> fails closed!
-        std::fs::remove_file(&lock_path).unwrap();
-        let socket_path = profile_dir.join("SingletonSocket");
-        std::fs::write(&socket_path, b"stale-or-live-unknown").unwrap();
-        let clear_orphan_sock = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(clear_orphan_sock, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "{clear_orphan_sock:?}"
-        );
-
-        // Case E: Proven-dead PID on local host with a REGULAR FILE at SingletonSocket ->
-        //         MUST fail closed and NEVER delete a regular file at SingletonSocket!
-        let true_bin = if std::path::Path::new("/usr/bin/true").is_file() { "/usr/bin/true" } else { "/bin/true" };
-        let mut short_child = spawn_tracked(TrackedSpawn {
-            kind: OwnedProcessKind::Adapter,
-            program: PathBuf::from(true_bin),
-            args: Vec::new(),
-            cwd: None,
-            env: Vec::new(),
-            clear_env: false,
-            stdio: SpawnStdio::NullAll,
-            hide_window: true,
-            browser_root: tmp.path().join("short-root"),
-            owned_temp_root: None,
-        })
-        .unwrap();
-        let dead_pid = short_child.child.id();
-        let _ = short_child.child.wait();
-
-        symlink(format!("{local_host}-{dead_pid}"), &lock_path).unwrap();
-        let resume_regular_sock = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_regular_sock, HostResponse::Error { ref code, .. } if code == "profile-locked"),
-            "regular file at SingletonSocket next to dead SingletonLock MUST fail closed: {resume_regular_sock:?}"
-        );
-        assert!(socket_path.is_file(), "regular file at SingletonSocket must NEVER be deleted!");
-
-        // Case F: Proven-dead PID on local host with real symlink/socket SingletonSocket + symlink
-        //         SingletonCookie -> cleaned safely and transitions to Authenticated!
-        std::fs::remove_file(&socket_path).unwrap();
-        let _ = std::fs::remove_file(&lock_path);
-        symlink(format!("{local_host}-{dead_pid}"), &lock_path).unwrap();
-        symlink("/tmp/dead-chromium-sock", &socket_path).unwrap();
-        let cookie_path = profile_dir.join("SingletonCookie");
-        symlink("1234567890", &cookie_path).unwrap();
-
-        let resume_dead = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_dead, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "proven-dead local PID lock + symlink siblings should be cleaned safely: {resume_dead:?}"
-        );
-        assert!(std::fs::symlink_metadata(&lock_path).is_err());
-        assert!(std::fs::symlink_metadata(&socket_path).is_err());
-        assert!(std::fs::symlink_metadata(&cookie_path).is_err());
-
-        let clear_ok = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(clear_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle)
-        );
-        assert!(!profile_dir.exists());
     }
 
     #[test]
@@ -4429,543 +3280,6 @@ done
 
         let _ = innocent.child.kill();
         let _ = innocent.child.wait();
-    }
-
-    #[test]
-    fn auth_open_owner_binding_rejects_foreign_and_cleans_up_on_disconnect_without_viewer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let handoff_sock_file = tmp.path().join("owner-bind-sock.txt");
-        let fake_xvnc = tmp.path().join("fake-xvnc-owner-bind.sh");
-        std::fs::write(
-            &fake_xvnc,
-            format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-rfbunixpath\" ]; then\n    shift\n    : > \"$1\"\n    printf '%s' \"$1\" > '{}'\n    break\n  fi\n  shift\ndone\nexec sleep 30\n",
-                handoff_sock_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().as_ref()),
-        ]);
-        let linux_identity = test_identity("linux");
-        let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root);
-
-        let (tx_a, _rx_a) = mpsc::channel(4);
-        let (tx_b, _rx_b) = mpsc::channel(4);
-        let owner_a = ViewerOwner { conn_id: 501, event_tx: tx_a };
-        let owner_b = ViewerOwner { conn_id: 502, event_tx: tx_b };
-
-        // Owner A opens manual sign-in WITHOUT calling BrowserViewerStart yet.
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_a),
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let sock_path = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        assert!(sock_path.exists());
-
-        // Foreign Owner B is rejected on BOTH BrowserAuthOpen (`browser-auth-busy`) AND BrowserViewerStart (`viewer-busy`)!
-        let b_open = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_b.clone()),
-        );
-        assert!(matches!(b_open, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"), "{b_open:?}");
-
-        let b_viewer = svc.handle_host_request(
-            HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
-            &linux_identity,
-            &env,
-            Some(owner_b),
-        );
-        assert!(matches!(b_viewer, HostResponse::Error { ref code, .. } if code == "viewer-busy"), "{b_viewer:?}");
-
-        // Owner A disconnects BEFORE ever starting the viewer -> manual browser + Xvnc STILL tear down cleanly!
-        let _ = svc.on_client_disconnect(501);
-        assert_eq!(state.closes.load(Ordering::SeqCst), 1, "disconnecting auth owner must close manual browser");
-        assert!(!sock_path.exists(), "disconnecting auth owner must tear down headless Xvnc");
-        let status = svc.handle_host_request(HostRequest::BrowserAuthStatus, &linux_identity, &env, None);
-        assert!(
-            matches!(status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status:?}"
-        );
-
-        // Disconnecting mid-login MUST leave the handover-pending marker intact so Resume refuses!
-        let resume_after_dc = svc.handle_host_request(HostRequest::BrowserAuthResume, &linux_identity, &env, None);
-        assert!(
-            matches!(resume_after_dc, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "Resume after mid-login disconnect must fail with browser-handover-interrupted: {resume_after_dc:?}"
-        );
-    }
-
-    #[test]
-    fn manual_browser_resume_requires_positive_clean_exit_no_forced_kill() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root_a = tmp.path().join("browser-a");
-        let browser_root_b = tmp.path().join("browser-b");
-        let browser_root_c = tmp.path().join("browser-c");
-        let pid_file = tmp.path().join("manual-live.pid");
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("TERM_PROGRAM", "iTerm.app"),
-        ]);
-        let identity = test_identity("macos");
-
-        // Helper executable that IGNORES graceful SIGTERM (simulating a stubborn browser with an
-        // open prompt that does not close on graceful request): Resume MUST NOT SIGKILL it!
-        let live_script = tmp.path().join("manual-stay-open.sh");
-        std::fs::write(
-            &live_script,
-            format!(
-                "#!/bin/sh\ntrap '' TERM\nprintf '%s' \"$$\" > '{}'\nwhile true; do sleep 1; done\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&live_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Helper executable that obeys graceful SIGTERM cleanly (simulating real Chrome flushing
-        // cookies/storage and exiting 0 when owner clicks single-click `Done`).
-        let graceful_pid_file = tmp.path().join("manual-graceful.pid");
-        let graceful_script = tmp.path().join("manual-graceful-term.sh");
-        std::fs::write(
-            &graceful_script,
-            format!(
-                "#!/bin/sh\nmkdir -p \"$1\" 2>/dev/null || true\ntrap 'exit 0' TERM\nprintf '%s' \"$$\" > '{}'\nwhile true; do sleep 1; done\n",
-                graceful_pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&graceful_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let dummy_adapter = tmp.path().join("dummy-adapter.sh");
-        std::fs::write(&dummy_adapter, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&dummy_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Case A0 (`m-6131` single-click Done): Chrome-like browser that obeys graceful SIGTERM
-        // exits 0 on `BrowserAuthResume` in ONE click, confirms zero orphans, and grants Authenticated!
-        let browser_root_graceful = tmp.path().join("browser-graceful");
-        let engine_graceful = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_graceful.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(graceful_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_graceful = BrowserService::with_engine(Arc::new(engine_graceful))
-            .with_env(env.clone())
-            .with_browser_root(browser_root_graceful.clone());
-        let opened_g = svc_graceful.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened_g, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-        fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> u32 {
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                if let Ok(raw) = std::fs::read_to_string(path) {
-                    if let Ok(pid) = raw.trim().parse::<u32>() {
-                        return pid;
-                    }
-                }
-                assert!(std::time::Instant::now() < deadline, "timed out waiting for pid in {}", path.display());
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
-
-        let g_pid = wait_for_pid_file(&graceful_pid_file, Duration::from_secs(2));
-        // Seed initialized profile metadata as Chrome writes before graceful exit.
-        let g_profile = browser_root_graceful.join("host-profile");
-        std::fs::create_dir_all(g_profile.join("Default")).unwrap();
-        std::fs::write(g_profile.join("Local State"), b"{}").unwrap();
-        let resumed_g = svc_graceful.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resumed_g, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "single-click Done/Resume must gracefully close Chrome-like process and grant Authenticated: {resumed_g:?}"
-        );
-        assert!(cf_process::identity::of(g_pid).is_none(), "gracefully closed manual browser must have zero survivors");
-
-        // Case A0b (`T-1961` Blocker #2): root exits 0 immediately while a background helper
-        // descendant still lingers -> Resume MUST NOT escalate to SIGKILL! It must return
-        // `browser-still-open`, keep the helper alive, retain ownership in AwaitingLogin, and
-        // succeed cleanly once the helper exits on its own.
-        let helper_pid_file = tmp.path().join("manual-helper.pid");
-        let helper_stop_file = tmp.path().join("manual-helper.stop");
-        let helper_script = tmp.path().join("manual-lingering-helper.sh");
-        std::fs::write(
-            &helper_script,
-            format!(
-                "#!/bin/sh\n/bin/sh -c 'while [ ! -f \"{stop}\" ]; do sleep 0.05; done; exit 0' </dev/null >/dev/null 2>&1 &\nprintf '%s' \"$!\" > '{pid}'\nexit 0\n",
-                pid = helper_pid_file.display(),
-                stop = helper_stop_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let browser_root_helper = tmp.path().join("browser-helper");
-        let engine_helper = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_helper.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(helper_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_helper = BrowserService::with_engine(Arc::new(engine_helper))
-            .with_env(env.clone())
-            .with_browser_root(browser_root_helper.clone());
-        let opened_h = svc_helper.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened_h, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-        let helper_pid = wait_for_pid_file(&helper_pid_file, Duration::from_secs(2));
-        let h_profile = browser_root_helper.join("host-profile");
-        std::fs::create_dir_all(h_profile.join("Default")).unwrap();
-        std::fs::write(h_profile.join("Local State"), b"{}").unwrap();
-
-        // Root exited 0 while helper still lives -> Resume MUST refuse with `browser-still-open`,
-        // NEVER SIGKILL the helper, and stay in `AwaitingLogin` retaining ownership!
-        let resume_lingering = svc_helper.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_lingering, HostResponse::Error { ref code, .. } if code == "browser-still-open"),
-            "root exit 0 with lingering helper must refuse Resume with browser-still-open (never SIGKILL!): {resume_lingering:?}"
-        );
-        assert!(
-            cf_process::identity::of(helper_pid).is_some(),
-            "Resume MUST NEVER force-kill lingering helper descendants!"
-        );
-        assert_eq!(svc_helper.current_auth_status().state, BrowserAuthState::AwaitingLogin);
-
-        // Once the helper exits cleanly on its own, retrying Resume succeeds with Authenticated!
-        std::fs::write(&helper_stop_file, b"done").unwrap();
-        let wait_helper_gone = std::time::Instant::now() + Duration::from_secs(2);
-        while cf_process::identity::of(helper_pid).is_some() && std::time::Instant::now() < wait_helper_gone {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let resume_after_helper = svc_helper.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_after_helper, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "retrying Resume after lingering helper exits cleanly must succeed: {resume_after_helper:?}"
-        );
-
-        // Case A0c (`T-1963` High #2): abnormal non-zero root exit WITH a TERM-ignoring lingering
-        // helper -> FIRST Resume retains the handle without force-killing, SECOND Resume refuses
-        // `browser-handover-interrupted` BEFORE any destructive drain so the helper STILL lives,
-        // and explicit `BrowserAuthStop` then tears it down cleanly!
-        let abn_pid_file = tmp.path().join("manual-abn-helper.pid");
-        let abn_script = tmp.path().join("manual-abnormal-term-ignoring-helper.sh");
-        std::fs::write(
-            &abn_script,
-            format!(
-                "#!/bin/sh\n/bin/sh -c 'trap \"\" TERM; while true; do sleep 1; done' </dev/null >/dev/null 2>&1 &\nprintf '%s' \"$!\" > '{pid}'\nexit 1\n",
-                pid = abn_pid_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&abn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let browser_root_abn = tmp.path().join("browser-abn-helper");
-        let engine_abn = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_abn.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(abn_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_abn = BrowserService::with_engine(Arc::new(engine_abn))
-            .with_env(env.clone())
-            .with_browser_root(browser_root_abn.clone());
-        let opened_abn = svc_abn.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened_abn, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-        let abn_helper_pid = wait_for_pid_file(&abn_pid_file, Duration::from_secs(2));
-
-        // First Resume: abnormal root exit -> `browser-handover-interrupted`, helper STILL alive!
-        let r1 = svc_abn.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(r1, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "first Resume on abnormal root must report browser-handover-interrupted: {r1:?}"
-        );
-        assert!(cf_process::identity::of(abn_helper_pid).is_some(), "first Resume must NOT kill lingering helper");
-
-        // Second Resume: MUST refuse BEFORE any destructive drain so the retained TERM-ignoring
-        // helper is STILL NOT force-killed by Resume!
-        let r2 = svc_abn.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(r2, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending" || code == "browser-handover-interrupted"),
-            "second Resume must refuse without destructively draining retained helper: {r2:?}"
-        );
-        assert!(
-            cf_process::identity::of(abn_helper_pid).is_some(),
-            "second Resume MUST NOT destructively drain/SIGKILL retained helper!"
-        );
-
-        // Explicit Stop DOES terminate the retained helper cleanly with zero orphans.
-        let stop_abn = svc_abn.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-        assert!(
-            matches!(stop_abn, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped)
-        );
-        assert!(cf_process::identity::of(abn_helper_pid).is_none(), "explicit Stop must clean up retained helper");
-
-        // Case A: Still running & ignoring graceful SIGTERM -> Resume returns `browser-still-open`,
-        // NEVER SIGKILLs child, stays AwaitingLogin!
-        let engine_live = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_a.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(live_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_live =
-            BrowserService::with_engine(Arc::new(engine_live)).with_env(env.clone()).with_browser_root(browser_root_a);
-
-        let opened = svc_live.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let child_pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
-
-        let resume_open = svc_live.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_open, HostResponse::Error { ref code, .. } if code == "browser-still-open"),
-            "still-open manual browser must refuse Resume with browser-still-open: {resume_open:?}"
-        );
-        assert!(cf_process::identity::of(child_pid).is_some(), "Resume MUST NOT force-kill an open manual browser!");
-        let status_still = svc_live.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(status_still, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{status_still:?}"
-        );
-        // Cleanly stop the live child during AwaitingLogin -> Resume MUST fail with
-        // `browser-handover-interrupted` (manual Stop mid-login never grants Authenticated!).
-        let stopped_a = svc_live.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-        assert!(
-            matches!(stopped_a, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{stopped_a:?}"
-        );
-        let resume_after_manual_stop =
-            svc_live.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_after_manual_stop, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "manual Stop during AwaitingLogin must leave handover-interrupted marker: {resume_after_manual_stop:?}"
-        );
-
-        // Case B: Non-zero exit -> Resume returns `browser-handover-interrupted` and transitions to Stopped (NEVER Authenticated)!
-        let crash_script = tmp.path().join("manual-exit-nonzero.sh");
-        std::fs::write(&crash_script, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&crash_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let engine_crash = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_b.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(crash_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_crash = BrowserService::with_engine(Arc::new(engine_crash))
-            .with_env(env.clone())
-            .with_browser_root(browser_root_b.clone());
-
-        let _ = svc_crash.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        let resume_interrupted = svc_crash.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_interrupted, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "non-zero exit must refuse Resume with browser-handover-interrupted: {resume_interrupted:?}"
-        );
-        let status_b = svc_crash.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(status_b, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status_b:?}"
-        );
-
-        // Retrying Resume a SECOND time MUST STILL fail with `browser-handover-interrupted`
-        // and NEVER bypass clean exit!
-        let resume_interrupted_retry =
-            svc_crash.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_interrupted_retry, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "second Resume retry after interrupted handover must STILL fail: {resume_interrupted_retry:?}"
-        );
-        // Even across a simulated host restart (fresh BrowserService on same browser_root),
-        // the persisted `.cf4-handover-interrupted` marker still refuses Resume!
-        let (mock_restart, _) = MockEngine::new();
-        let svc_restarted =
-            BrowserService::with_engine(Arc::new(mock_restart)).with_env(env.clone()).with_browser_root(browser_root_b);
-        let resume_after_restart =
-            svc_restarted.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_after_restart, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "persisted handover-interrupted marker must survive host restart: {resume_after_restart:?}"
-        );
-
-        // Case C: Normal exit 0 with initialized Chromium profile metadata -> Resume succeeds and grants Authenticated!
-        let clean_done = tmp.path().join("manual-exit-zero.done");
-        let clean_script = tmp.path().join("manual-exit-zero.sh");
-        std::fs::write(
-            &clean_script,
-            format!(
-                "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
-                clean_done.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&clean_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let engine_clean = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_c.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter),
-            executable_override: Some(clean_script),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_clean =
-            BrowserService::with_engine(Arc::new(engine_clean)).with_env(env.clone()).with_browser_root(browser_root_c);
-
-        let _ = svc_clean.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        let clean_deadline = Instant::now() + Duration::from_secs(5);
-        while !clean_done.exists() && Instant::now() < clean_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(clean_done.exists(), "clean manual browser must finish initializing profile");
-        let resume_ok = svc_clean.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "clean exit 0 manual browser must resume to Authenticated: {resume_ok:?}"
-        );
-
-        // Legitimate saved-profile reuse after clean Stop -> Resume still works cleanly!
-        let clean_stop = svc_clean.handle_host_request(HostRequest::BrowserAuthStop, &identity, &env, None);
-        assert!(
-            matches!(clean_stop, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped)
-        );
-        let reuse_ok = svc_clean.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(reuse_ok, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "saved profile after clean Stop must remain reusable via Resume: {reuse_ok:?}"
-        );
-    }
-
-    #[test]
-    fn authenticated_pipe_crash_and_rpc_error_never_leak_stderr_or_vendor_text() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let profile_dir = browser_root.join("host-profile");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-
-        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("PATH", "/usr/bin:/bin")]);
-        let script = tmp.path().join("auth-error-adapter.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  [ -z "$id" ] && id=1
-  case "$line" in
-    *'"method":"init"'*)
-      printf '{"id":%s,"ok":true,"result":{"ready":true}}\n' "$id"
-      ;;
-    *'"action":"selectTab"'*)
-      printf '{"id":%s,"ok":false,"error":{"code":"adapter-error","message":"VENDOR_ERR_SECRET raw tab failure"}}\n' "$id"
-      ;;
-    *'"action":"inspect"'*)
-      printf 'STDERR_SECRET_CANARY raw crash trace\n' >&2
-      exit 1
-      ;;
-    *'"method":"close"'*)
-      printf '{"id":%s,"ok":true,"result":{"closed":true}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(script),
-            ..PlaywrightEngineConfig::default()
-        });
-
-        let session = engine
-            .start_in_env(
-                BrowserLaunchRequest {
-                    mode: BrowserLaunchMode::ControlledPersistent,
-                    session_key: "auth-pipe-1".to_owned(),
-                    profile_dir: Some(profile_dir),
-                    url: None,
-                },
-                &env,
-                None,
-            )
-            .unwrap();
-
-        // 1. Outer RPC error containing VENDOR_ERR_SECRET -> fixed safe message only!
-        let rpc_err = session.perform(&BrowserAction::SelectTab { tab_ref: "tab-99".to_owned() }).unwrap_err();
-        let rpc_msg = rpc_err.to_string();
-        assert!(!rpc_msg.contains("VENDOR_ERR_SECRET"), "raw RPC error leaked in auth mode: {rpc_msg}");
-        assert!(rpc_msg.contains("authenticated browser action failed"), "{rpc_msg}");
-
-        // 2. Crash with STDERR_SECRET_CANARY on stderr -> fixed safe message only!
-        let crash_err = session.perform(&BrowserAction::Inspect).unwrap_err();
-        let crash_msg = crash_err.to_string();
-        assert!(!crash_msg.contains("STDERR_SECRET_CANARY"), "raw stderr leaked in auth mode: {crash_msg}");
-        assert!(crash_msg.contains("authenticated browser session exited unexpectedly"), "{crash_msg}");
-
-        let _ = session.close(2000);
     }
 
     #[test]
@@ -5032,363 +3346,6 @@ done
             .unwrap();
         let fp2 = good_engine.runtime_fingerprint_in_env(&env);
         assert_ne!(fp1, fp2, "runtime_fingerprint_in_env must change when adapter override changes");
-    }
-
-    /// End-to-end two-client IPC test over real `HostServer` + `HostClient` proving:
-    /// 1. Client A calling `BrowserViewerStart` on an `Idle` project is refused (`viewer-not-awaiting-login`);
-    /// 2. Client B calling `BrowserAuthOpen` binds `conn_id_B` (passed through by `server.rs`);
-    /// 3. Client A calling `BrowserViewerStart` or `BrowserAuthOpen` is refused (`viewer-busy` /
-    ///    `browser-auth-busy`) and CANNOT hijack first attachment;
-    /// 4. Disconnecting Client B BEFORE `BrowserViewerStart` triggers `on_client_disconnect(conn_id_B)`
-    ///    and tears down the `AwaitingLogin` manual browser cleanly, transitioning state to `Stopped`!
-    #[tokio::test]
-    async fn two_client_host_server_ipc_auth_open_owner_binding_and_disconnect_teardown() {
-        use crate::client::HostClient;
-        use crate::server::HostServer;
-        use crate::BoardConfig;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("host-auth-owner.sock");
-        let work_dir = tmp.path().join("demo-repo");
-        std::fs::create_dir_all(&work_dir).unwrap();
-        let browser_root = tmp.path().join("browser");
-
-        let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("DISPLAY", ":99"),
-        ]);
-        let shared_browser =
-            Arc::new(BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root));
-
-        let cfg = BoardConfig {
-            ledger_path: tmp.path().join("board.sqlite3"),
-            launches_root: tmp.path().join("launches"),
-            cf4: "/usr/bin/true".into(),
-            env,
-            harnesses: Vec::new(),
-            leftovers: crate::Leftovers::default(),
-            #[cfg(feature = "fault-inject")]
-            crash_at: None,
-        };
-
-        let server = Arc::new(HostServer::new(&sock).with_browser(Arc::clone(&shared_browser)).with_board(cfg));
-        let shutdown = server.shutdown_handle();
-        let run_task = {
-            let srv = Arc::clone(&server);
-            tokio::spawn(async move { srv.run().await })
-        };
-        for _ in 0..100 {
-            if sock.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        {
-            let ledger = cf_ledger::Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
-            ledger.project_add("demo", "Demo", &work_dir.to_string_lossy(), 1).unwrap();
-        }
-
-        let (client_a, _) = HostClient::connect(&sock, "desktop-client-a").await.unwrap();
-        let (client_b, _) = HostClient::connect(&sock, "desktop-client-b").await.unwrap();
-
-        // 1. Client A calling BrowserViewerStart while Idle MUST be refused!
-        let a_idle_viewer =
-            client_a.request(HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) }).await.unwrap();
-        assert!(
-            matches!(a_idle_viewer, HostResponse::Error { ref code, .. } if code == "viewer-not-awaiting-login"),
-            "Idle BrowserViewerStart must be refused: {a_idle_viewer:?}"
-        );
-
-        // 2. Client B calling BrowserAuthOpen succeeds and binds conn_id_B!
-        let b_open = client_b.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(b_open, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{b_open:?}"
-        );
-        assert_eq!(state.starts.lock().unwrap().len(), 1);
-        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
-
-        // 3. Client A calling BrowserViewerStart or BrowserAuthOpen is refused (`viewer-busy` / `browser-auth-busy`)!
-        let a_hijack_viewer =
-            client_a.request(HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) }).await.unwrap();
-        assert!(
-            matches!(a_hijack_viewer, HostResponse::Error { ref code, .. } if code == "viewer-busy"),
-            "Client A must NOT hijack first attachment while Client B owns AwaitingLogin: {a_hijack_viewer:?}"
-        );
-
-        let a_hijack_open =
-            client_a.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(a_hijack_open, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-            "Client A must get browser-auth-busy while Client B owns AwaitingLogin: {a_hijack_open:?}"
-        );
-        // Client A ALSO cannot Resume, Clear, or Stop Client B's active AwaitingLogin session (even when
-        // Client B's manual browser exited cleanly)!
-        let a_hijack_resume = client_a.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(a_hijack_resume, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-            "Client A must NOT Resume Client B's AwaitingLogin: {a_hijack_resume:?}"
-        );
-        let a_hijack_clear = client_a.request(HostRequest::BrowserAuthClear).await.unwrap();
-        assert!(
-            matches!(a_hijack_clear, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-            "Client A must NOT Clear Client B's AwaitingLogin: {a_hijack_clear:?}"
-        );
-        let a_hijack_stop = client_a.request(HostRequest::BrowserAuthStop).await.unwrap();
-        assert!(
-            matches!(a_hijack_stop, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-            "Client A must NOT Stop Client B's AwaitingLogin: {a_hijack_stop:?}"
-        );
-        assert_eq!(state.starts.lock().unwrap().len(), 1, "foreign Auth calls must NOT spawn or alter manual browser");
-        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
-
-        // 4. Disconnecting Client B BEFORE BrowserViewerStart triggers on_client_disconnect(conn_id_B)
-        //    and tears down the AwaitingLogin manual browser cleanly -> state becomes Stopped!
-        drop(client_b);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.closes.load(Ordering::SeqCst) == 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "disconnecting Client B before BrowserViewerStart did not close manual browser"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert!(!shared_browser.observed_disconnects().is_empty());
-
-        let status_after = client_a.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(status_after, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "disconnecting Client B must move auth state to Stopped: {status_after:?}"
-        );
-
-        // 5. Because Client B disconnected mid-login without a CleanZero exit, the pre-launch
-        //    `.cf4-handover-interrupted` marker MUST prevent Resume from granting Authenticated!
-        let resume_after_dc = client_a.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resume_after_dc, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "Resume after Client B disconnected mid-login must fail with browser-handover-interrupted: {resume_after_dc:?}"
-        );
-        let status_still_stopped = client_a.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(status_still_stopped, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "auth state must stay Stopped after refused Resume: {status_still_stopped:?}"
-        );
-
-        drop(client_a);
-        let _ = shutdown.send(true);
-        let _ = run_task.await;
-    }
-
-    #[tokio::test]
-    async fn failed_reopen_tears_down_prior_viewer_and_display_preventing_inheritance() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let handoff_sock_file = tmp.path().join("reopen-sock.txt");
-        let fake_xvnc = tmp.path().join("fake-xvnc-reopen.sh");
-        std::fs::write(
-            &fake_xvnc,
-            format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-rfbunixpath\" ]; then\n    shift\n    printf '%s' \"$1\" > '{}'\n    break\n  fi\n  shift\ndone\nexec sleep 30\n",
-                handoff_sock_file.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let srv_stop = Arc::clone(&stop_flag);
-        let handoff_watch = handoff_sock_file.clone();
-        let rfb_thread = std::thread::spawn(move || {
-            let mut last_bound = String::new();
-            while !srv_stop.load(Ordering::SeqCst) {
-                if let Ok(path_str) = std::fs::read_to_string(&handoff_watch) {
-                    let trimmed = path_str.trim().to_owned();
-                    if !trimmed.is_empty() && trimmed != last_bound {
-                        last_bound = trimmed.clone();
-                        let sock_path = PathBuf::from(&trimmed);
-                        let _ = std::fs::remove_file(&sock_path);
-                        if let Ok(listener) = UnixListener::bind(&sock_path) {
-                            let _ = listener.set_nonblocking(true);
-                            let stop_conn = Arc::clone(&srv_stop);
-                            std::thread::spawn(move || {
-                                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                                while !stop_conn.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                                    match listener.accept() {
-                                        Ok((mut stream, _)) => {
-                                            let _ = stream.set_nonblocking(false);
-                                            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                                            let _ = stream.write_all(b"RFB 003.008\n");
-                                            let mut ver = [0u8; 12];
-                                            if stream.read_exact(&mut ver).is_err() {
-                                                continue;
-                                            }
-                                            let _ = stream.write_all(&[1, 1]);
-                                            let mut ch = [0u8; 1];
-                                            if stream.read_exact(&mut ch).is_err() {
-                                                continue;
-                                            }
-                                            let _ = stream.write_all(&0u32.to_be_bytes());
-                                            let mut ci = [0u8; 1];
-                                            if stream.read_exact(&mut ci).is_err() {
-                                                continue;
-                                            }
-                                            let mut init = Vec::new();
-                                            init.extend_from_slice(&64u16.to_be_bytes());
-                                            init.extend_from_slice(&48u16.to_be_bytes());
-                                            init.extend_from_slice(&[
-                                                32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0,
-                                            ]);
-                                            init.extend_from_slice(&4u32.to_be_bytes());
-                                            init.extend_from_slice(b"mock");
-                                            let _ = stream.write_all(&init);
-                                            while !stop_conn.load(Ordering::SeqCst) {
-                                                let mut b = [0u8; 64];
-                                                match stream.read(&mut b) {
-                                                    Ok(0) => break,
-                                                    Ok(_) => {}
-                                                    Err(e)
-                                                        if matches!(
-                                                            e.kind(),
-                                                            std::io::ErrorKind::WouldBlock
-                                                                | std::io::ErrorKind::TimedOut
-                                                        ) => {}
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                            std::thread::sleep(Duration::from_millis(10));
-                                        }
-                                        Err(_) => return,
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        });
-
-        let (mock, state) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().as_ref()),
-        ]);
-        let linux_identity = test_identity("linux");
-        let svc = BrowserService::with_engine(Arc::new(mock)).with_env(env.clone()).with_browser_root(browser_root);
-
-        let (tx_a, _rx_a) = mpsc::channel::<HostEvent>(16);
-        let (tx_b, _rx_b) = mpsc::channel::<HostEvent>(16);
-        let owner_a = ViewerOwner { conn_id: 701, event_tx: tx_a };
-        let owner_b = ViewerOwner { conn_id: 702, event_tx: tx_b };
-
-        // 1. Owner A opens manual browser AND attaches remote viewer.
-        let open_a = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_a.clone()),
-        );
-        assert!(
-            matches!(open_a, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-
-        let viewer_a = svc.handle_host_request(
-            HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
-            &linux_identity,
-            &env,
-            Some(owner_a.clone()),
-        );
-        assert!(matches!(viewer_a, HostResponse::BrowserViewer { ref session } if session.active), "{viewer_a:?}");
-        assert_eq!(svc.active_viewer_count(701), 1);
-        let sock_a = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        assert!(sock_a.exists());
-
-        // 2. Owner A calls BrowserAuthOpen again while engine.start fails -> MUST tear down A's prior
-        //    viewer AND Xvnc display completely!
-        state.fail_next_start.store(true, Ordering::SeqCst);
-        let reopen_fail = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_a.clone()),
-        );
-        assert!(
-            matches!(reopen_fail, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-            "{reopen_fail:?}"
-        );
-        assert_eq!(svc.active_viewer_count(701), 0, "failed reopen MUST tear down prior active viewer!");
-        assert!(!sock_a.exists(), "failed reopen MUST tear down prior Xvnc display socket!");
-
-        // 3. Owner B opening afterward gets a fresh display socket (cannot inherit A's display!)
-        //    and attaches its own viewer.
-        let open_b = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_b.clone()),
-        );
-        assert!(
-            matches!(open_b, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-        let viewer_b = svc.handle_host_request(
-            HostRequest::BrowserViewerStart { cols: Some(640), rows: Some(480) },
-            &linux_identity,
-            &env,
-            Some(owner_b.clone()),
-        );
-        assert!(matches!(viewer_b, HostResponse::BrowserViewer { ref session } if session.active), "{viewer_b:?}");
-        assert_eq!(svc.active_viewer_count(702), 1);
-        let sock_b = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        assert!(sock_b.exists());
-        assert_ne!(sock_a, sock_b, "Owner B must get a fresh display, never inherit Owner A's torn-down display");
-
-        // 4. Owner B repeats BrowserAuthOpen while drain fails with CleanupPending (`close_pending_count = 2`):
-        //    MUST return `browser-cleanup-pending`, IMMEDIATELY revoke Owner B's active viewer AND
-        //    tear down Owner B's Xvnc display socket so a later opener NEVER inherits B's display!
-        state.close_pending_count.store(2, Ordering::SeqCst);
-        let reopen_drain_fail = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_b),
-        );
-        assert!(
-            matches!(reopen_drain_fail, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-            "failed reopen drain must return browser-cleanup-pending: {reopen_drain_fail:?}"
-        );
-        assert_eq!(
-            svc.active_viewer_count(702),
-            0,
-            "failed reopen drain with CleanupPending MUST revoke prior active viewer!"
-        );
-        assert!(!sock_b.exists(), "failed reopen drain with CleanupPending MUST tear down prior Xvnc display socket!");
-
-        // Once pending close clears (`close_pending_count` is now 0), Owner A opens and gets a
-        // brand-new display socket, never inheriting Owner B's display/viewer!
-        let open_a2 = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &linux_identity,
-            &env,
-            Some(owner_a),
-        );
-        assert!(
-            matches!(open_a2, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{open_a2:?}"
-        );
-        let sock_a2 = PathBuf::from(std::fs::read_to_string(&handoff_sock_file).unwrap().trim());
-        assert!(sock_a2.exists());
-        assert_ne!(sock_a2, sock_b, "Owner A must get a brand-new display after B's failed reopen drain!");
-        assert_ne!(sock_a2, sock_a);
-
-        let _ = svc.stop_all_sessions();
-        stop_flag.store(true, Ordering::SeqCst);
-        let _ = rfb_thread.join();
     }
 
     #[test]
@@ -5544,7 +3501,6 @@ export default {{ chromium }};
                 mode: BrowserLaunchMode::Disposable,
                 session_key: "adapter-wire-1".to_owned(),
                 profile_dir: None,
-                url: None,
             })
             .expect("real embedded adapter should start with stub Playwright module");
 
@@ -5658,336 +3614,13 @@ export default {{ chromium }};
         assert!(calls.iter().any(|c| c["op"] == "close" && c["id"] == "page-1"), "{calls:?}");
     }
 
-    /// End-to-end verification of the single host-shared persistent CF4 browser profile (`m-5229`):
-    /// 1. Legacy `<browser_root>/profiles/<slug>` directories are NEVER auto-imported or deleted.
-    /// 2. `AwaitingLogin` suspends `BrowserRun(Authenticated)` and `BrowserDiagnose` host-wide
-    ///    across all projects while `BrowserRun(Isolated)` stays independent on every project.
-    /// 3. Agents of every project share one `ControlledPersistent` browser on the host profile.
-    /// 4. Host restart restores `Stopped` (never implicit `Authenticated`); explicit Owner
-    ///    `Resume` re-enables shared profile access.
-    /// 5. `Stop` preserves `<browser_root>/host-profile`; explicit Owner `Clear` deletes
-    ///    `<browser_root>/host-profile` while leaving legacy `profiles/` untouched.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_shared_profile_reused_across_projects_restart_and_explicit_stop_vs_clear() {
-        use crate::client::HostClient;
-        use crate::server::HostServer;
-        use crate::BoardConfig;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let sock1 = tmp.path().join("host-shared-1.sock");
-        let work_a = tmp.path().join("alpha-repo");
-        let work_b = tmp.path().join("beta-repo");
-        std::fs::create_dir_all(&work_a).unwrap();
-        std::fs::create_dir_all(&work_b).unwrap();
-        let browser_root = tmp.path().join("browser");
-        let ledger_path = tmp.path().join("board.sqlite3");
-
-        // Plant legacy per-project profile from older versions -> MUST be ignored and untouched!
-        let legacy_profile = browser_root.join("profiles").join("alpha");
-        std::fs::create_dir_all(&legacy_profile).unwrap();
-        let legacy_cookie = legacy_profile.join("Cookies");
-        std::fs::write(&legacy_cookie, b"LEGACY_UNTOUCHED").unwrap();
-
-        let (mock1, state1) = MockEngine::new();
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("DISPLAY", ":99"),
-        ]);
-        let shared_browser1 = Arc::new(
-            BrowserService::with_engine(Arc::new(mock1)).with_env(env.clone()).with_browser_root(browser_root.clone()),
-        );
-
-        let make_cfg = || BoardConfig {
-            ledger_path: ledger_path.clone(),
-            launches_root: tmp.path().join("launches"),
-            cf4: "/usr/bin/true".into(),
-            env: env.clone(),
-            harnesses: Vec::new(),
-            leftovers: crate::Leftovers::default(),
-            #[cfg(feature = "fault-inject")]
-            crash_at: None,
-        };
-
-        {
-            let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
-            ledger.project_add("alpha", "Alpha", &work_a.to_string_lossy(), 1000).unwrap();
-            ledger.project_add("beta", "Beta", &work_b.to_string_lossy(), 1001).unwrap();
-        }
-
-        let server1 =
-            Arc::new(HostServer::new(&sock1).with_browser(Arc::clone(&shared_browser1)).with_board(make_cfg()));
-        let shutdown1 = server1.shutdown_handle();
-        let run1 = {
-            let srv = Arc::clone(&server1);
-            tokio::spawn(async move { srv.run().await })
-        };
-        let (client, _) = loop {
-            if let Ok(conn) = HostClient::connect(&sock1, "desktop-shared").await {
-                break conn;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-
-        // 1. Legacy `profiles/alpha` does NOT populate host status (stays Idle).
-        let init_status = client.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(init_status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle),
-            "legacy profiles/ must never be auto-imported: {init_status:?}"
-        );
-
-        // 2. Owner opens sign-in browser -> `<browser_root>/host-profile` created; AwaitingLogin
-        //    suspends Authenticated and BrowserDiagnose host-wide while Isolated works on BOTH projects!
-        let opened = client.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let host_profile = AuthRegistry::host_profile_dir(&browser_root).unwrap();
-        assert_eq!(host_profile, browser_root.join("host-profile"));
-        assert!(host_profile.is_dir());
-        let host_cookie = host_profile.join("Cookies");
-        std::fs::write(&host_cookie, b"HOST_SHARED_COOKIES").unwrap();
-
-        for slug in ["alpha", "beta"] {
-            let auth_refused = client
-                .request(HostRequest::Board {
-                    member: None,
-                    project: Some(slug.into()),
-                    call: BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::Inspect,
-                    },
-                    session: None,
-                    op_id: None,
-                })
-                .await
-                .unwrap();
-            assert!(
-                matches!(auth_refused, HostResponse::Error { .. }),
-                "AwaitingLogin must suspend Authenticated on {slug}: {auth_refused:?}"
-            );
-
-            let diag_refused = client
-                .request(HostRequest::Board {
-                    member: None,
-                    project: Some(slug.into()),
-                    call: BoardCall::BrowserDiagnose {
-                        target: BrowserTarget::Isolated,
-                        kind: BrowserDiagnosticKind::InternalTraceMetrics,
-                        url: Some("http://127.0.0.1:3000/diag".into()),
-                    },
-                    session: None,
-                    op_id: None,
-                })
-                .await
-                .unwrap();
-            assert!(
-                matches!(diag_refused, HostResponse::Error { .. }),
-                "AwaitingLogin must suspend BrowserDiagnose on {slug}: {diag_refused:?}"
-            );
-
-            let iso_ok = client
-                .request(HostRequest::Board {
-                    member: None,
-                    project: Some(slug.into()),
-                    call: BoardCall::BrowserRun {
-                        target: BrowserTarget::Isolated,
-                        action: BrowserAction::Open {
-                            url: format!("http://127.0.0.1:3000/{slug}"),
-                            viewport: None,
-                            color_scheme: None,
-                        },
-                    },
-                    session: None,
-                    op_id: None,
-                })
-                .await
-                .unwrap();
-            assert!(
-                matches!(iso_ok, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
-                "Isolated must stay independent during AwaitingLogin on {slug}: {iso_ok:?}"
-            );
-        }
-        {
-            let starts = state1.starts.lock().unwrap();
-            let iso_starts: Vec<_> = starts.iter().filter(|s| s.mode == BrowserLaunchMode::Disposable).collect();
-            assert_eq!(iso_starts.len(), 2);
-            assert!(iso_starts.iter().all(|s| s.profile_dir.is_none()), "Isolated must never mount host-profile");
-        }
-
-        // 3. Resume -> Authenticated; alpha starts ControlledPersistent and beta joins the same browser.
-        let resumed = client.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "{resumed:?}"
-        );
-
-        let alpha_run = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("alpha".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/alpha".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let alpha_title = match alpha_run {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok BrowserAction on alpha, got {other:?}"),
-            },
-            other => panic!("expected Board reply on alpha, got {other:?}"),
-        };
-
-        let beta_run = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("beta".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/beta".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let beta_title = match beta_run {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok BrowserAction on beta, got {other:?}"),
-            },
-            other => panic!("expected Board reply on beta, got {other:?}"),
-        };
-        assert_eq!(alpha_title, beta_title, "beta must join the browser alpha started");
-        {
-            let starts = state1.starts.lock().unwrap();
-            let ctrl: Vec<_> = starts.iter().filter(|s| s.mode == BrowserLaunchMode::ControlledPersistent).collect();
-            assert_eq!(ctrl.len(), 1);
-            assert_eq!(ctrl[0].profile_dir.as_deref(), Some(host_profile.as_path()));
-        }
-
-        drop(client);
-        let _ = shutdown1.send(true);
-        let _ = run1.await;
-
-        // 4. Simulate host restart: status is `Stopped` (NEVER implicit `Authenticated`),
-        //    authenticated run is refused until Owner calls `Resume`!
-        let sock2 = tmp.path().join("host-shared-2.sock");
-        let (mock2, state2) = MockEngine::new();
-        let shared_browser2 = Arc::new(
-            BrowserService::with_engine(Arc::new(mock2)).with_env(env.clone()).with_browser_root(browser_root.clone()),
-        );
-        let server2 =
-            Arc::new(HostServer::new(&sock2).with_browser(Arc::clone(&shared_browser2)).with_board(make_cfg()));
-        let shutdown2 = server2.shutdown_handle();
-        let run2 = {
-            let srv = Arc::clone(&server2);
-            tokio::spawn(async move { srv.run().await })
-        };
-        let (client2, _) = loop {
-            if let Ok(conn) = HostClient::connect(&sock2, "desktop-shared-restarted").await {
-                break conn;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-
-        let status_restarted = client2.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(status_restarted, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "saved host-profile after restart must report Stopped (never implicit Authenticated): {status_restarted:?}"
-        );
-        let run_before_resume = client2
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("alpha".into()),
-                call: BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(matches!(run_before_resume, HostResponse::Error { .. }), "{run_before_resume:?}");
-
-        let resume2 = client2.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resume2, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "{resume2:?}"
-        );
-        let run_after_resume = client2
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("alpha".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/restarted".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(run_after_resume, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::BrowserAction { ref result } if result.ok)),
-            "{run_after_resume:?}"
-        );
-        assert_eq!(
-            state2.starts.lock().unwrap()[0].profile_dir.as_deref(),
-            Some(host_profile.as_path()),
-            "restarted host must reuse <browser_root>/host-profile"
-        );
-
-        // 5. Stop preserves `<browser_root>/host-profile`; explicit Clear deletes ONLY
-        //    `<browser_root>/host-profile` and leaves legacy `<browser_root>/profiles/alpha` untouched!
-        let stopped = client2.request(HostRequest::BrowserAuthStop).await.unwrap();
-        assert!(
-            matches!(stopped, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{stopped:?}"
-        );
-        assert_eq!(std::fs::read(&host_cookie).unwrap(), b"HOST_SHARED_COOKIES", "Stop must preserve host-profile");
-
-        let cleared = client2.request(HostRequest::BrowserAuthClear).await.unwrap();
-        assert!(
-            matches!(cleared, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle),
-            "{cleared:?}"
-        );
-        assert!(!host_profile.exists(), "explicit Owner Clear must remove <browser_root>/host-profile");
-        assert_eq!(
-            std::fs::read(&legacy_cookie).unwrap(),
-            b"LEGACY_UNTOUCHED",
-            "explicit Owner Clear must NEVER touch legacy <browser_root>/profiles/<slug>"
-        );
-
-        drop(client2);
-        let _ = shutdown2.send(true);
-        let _ = run2.await;
-    }
-
     /// End-to-end verification of `ProjectRemove` under the single host-shared browser profile (`m-5229`):
-    /// 1. Removing Project A stops/drains ONLY A's disposable + controlled sessions, preserves
-    ///    `<browser_root>/host-profile`, keeps host auth `Authenticated`, and retires A's
+    /// 1. Removing Project A stops/drains ONLY A's isolated sessions and its tabs, preserves
+    ///    `<browser_root>/host-profile`, keeps the CF4 browser `Ready`, and retires A's
     ///    in-memory incarnation token so a recreated project reusing the EXACT same SQLite `id`,
     ///    `slug`, and `created_at_ms` starts a fresh session boundary (zero inherited tabs/process).
-    /// 2. Removing an unrelated project does NOT interrupt another project's active
-    ///    `ControlledPersistent` holder.
-    /// 3. Removing a project does NOT interrupt an owner's active `AwaitingLogin` manual browser.
+    /// 2. Removing an unrelated project does NOT interrupt another project's run on the CF4 browser.
+    /// 3. Removing a project does NOT interrupt the owner's sign-in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn project_remove_invalidates_deleted_incarnation_without_clearing_profile_or_disrupting_others() {
         use crate::client::HostClient;
@@ -6043,281 +3676,52 @@ export default {{ chromium }};
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
 
-        // Sign in once into `<browser_root>/host-profile`.
-        let opened = client.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-        );
-        let host_profile = AuthRegistry::host_profile_dir(&browser_root).unwrap();
-        let host_cookie = host_profile.join("Cookies");
-        std::fs::write(&host_cookie, b"HOST_SHARED_COOKIE").unwrap();
-        let resumed = client.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated)
-        );
-
-        // 1. Project A ("demo") opens BOTH ControlledPersistent AND Isolated sessions.
-        let run_a_auth = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/a".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let auth_title_a = match run_a_auth {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok auth action, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
+        let on_board = async |project: &str, call: BoardCall| {
+            let request =
+                HostRequest::Board { member: None, project: Some(project.into()), call, session: None, op_id: None };
+            match client.request(request).await.unwrap() {
+                HostResponse::Board { reply, .. } => *reply,
+                other => panic!("expected a board reply, got {other:?}"),
+            }
         };
-        let run_a_iso = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Isolated,
-                    action: BrowserAction::Open {
-                        url: "http://127.0.0.1:3000/a-iso".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let iso_title_a = match run_a_iso {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok iso action, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
-        };
-
-        let closes_before_remove_a = state.closes.load(Ordering::SeqCst);
-        let removed_a = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::ProjectRemove,
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(removed_a, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. })),
-            "{removed_a:?}"
-        );
-        assert_eq!(
-            state.closes.load(Ordering::SeqCst),
-            closes_before_remove_a + 2,
-            "ProjectRemove must stop BOTH the deleted project's ControlledPersistent and Isolated sessions"
-        );
-        assert_eq!(
-            std::fs::read(&host_cookie).unwrap(),
-            b"HOST_SHARED_COOKIE",
-            "ProjectRemove must NEVER delete <browser_root>/host-profile"
-        );
-        let status_after_remove_a = client.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(status_after_remove_a, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "host auth state must stay Authenticated after ProjectRemove: {status_after_remove_a:?}"
-        );
-
-        // Recreate `"demo"` reusing the EXACT same SQLite `id`, `slug`, and `created_at_ms`!
-        let id_a_recreated = {
-            let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
-            ledger.project_add("demo", "Demo", &work_demo.to_string_lossy(), 1000).unwrap().id
-        };
-        assert_eq!(id_a_recreated, id_a, "SQLite rowid reuse verifies in-memory incarnation token handles exact reuse");
-
-        let run_a2_auth = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/a2".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let auth_title_a2 = match run_a2_auth {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok auth action on recreated demo, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
-        };
-        assert_ne!(auth_title_a, auth_title_a2, "recreated demo must launch a fresh ControlledPersistent session");
-
-        let run_a2_iso = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Isolated,
-                    action: BrowserAction::Open {
-                        url: "http://127.0.0.1:3000/a2-iso".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let iso_title_a2 = match run_a2_iso {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok iso action on recreated demo, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
-        };
-        assert_ne!(iso_title_a, iso_title_a2, "recreated demo must launch a fresh Isolated session");
-
-        // Close recreated demo's ControlledPersistent so `"keep"` can hold it for Sub-case 2.
-        let _ = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("demo".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::CloseSession,
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-
-        // 2. Non-interference with another project's active `ControlledPersistent` holder:
+        let act = async |project: &str, target: BrowserTarget, action: BrowserAction| match on_board(
+            project,
+            BoardCall::BrowserRun { target, action },
+        )
+        .await
         {
-            let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
-            ledger.project_add("keep", "Keep", &work_keep.to_string_lossy(), 2000).unwrap();
-            ledger.project_add("drop-me", "Drop Me", &work_drop.to_string_lossy(), 2001).unwrap();
-        }
-        let keep_open = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("keep".into()),
-                call: BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::Open {
-                        url: "https://app.example.test/keep".into(),
-                        viewport: None,
-                        color_scheme: None,
-                    },
-                },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let keep_title = match keep_open {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok auth action on keep, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
+            BoardReply::BrowserAction { result } if result.ok => result,
+            other => panic!("expected ok BrowserAction, got {other:?}"),
         };
 
-        let closes_before_drop = state.closes.load(Ordering::SeqCst);
-        let starts_before_drop = state.starts.lock().unwrap().len();
-        let removed_drop = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("drop-me".into()),
-                call: BoardCall::ProjectRemove,
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(removed_drop, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
-        );
-        assert_eq!(
-            state.closes.load(Ordering::SeqCst),
-            closes_before_drop,
-            "removing drop-me must NOT close keep's active ControlledPersistent session"
-        );
-        let keep_still = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("keep".into()),
-                call: BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        let keep_still_title = match keep_still {
-            HostResponse::Board { reply, .. } => match *reply {
-                BoardReply::BrowserAction { result } if result.ok => result.title.unwrap_or_default(),
-                other => panic!("expected ok Inspect on keep, got {other:?}"),
-            },
-            other => panic!("expected Board reply, got {other:?}"),
-        };
-        assert_eq!(keep_still_title, keep_title, "keep's live ControlledPersistent session must remain intact");
-        assert_eq!(state.starts.lock().unwrap().len(), starts_before_drop, "keep must NOT have restarted");
+        let signed_in = BrowserTarget::Authenticated;
+        assert_eq!(act("demo", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-1"));
+        let isolated = act("demo", BrowserTarget::Isolated, BrowserAction::Inspect).await;
+        let saved = browser_root.join("host-profile/Cookies");
+        std::fs::write(&saved, b"HOST_SHARED_COOKIE").unwrap();
 
-        // 3. Non-interference with an owner's active `AwaitingLogin` manual browser:
-        let reopen_login =
-            client.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(reopen_login, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{reopen_login:?}"
-        );
-        let closes_during_login = state.closes.load(Ordering::SeqCst);
-        let removed_keep = client
-            .request(HostRequest::Board {
-                member: None,
-                project: Some("keep".into()),
-                call: BoardCall::ProjectRemove,
-                session: None,
-                op_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(removed_keep, HostResponse::Board { ref reply, .. } if matches!(**reply, BoardReply::ProjectRemoved { .. }))
-        );
-        assert_eq!(
-            state.closes.load(Ordering::SeqCst),
-            closes_during_login,
-            "ProjectRemove must NOT close an owner's active AwaitingLogin manual browser"
-        );
-        let status_still_login = client.request(HostRequest::BrowserAuthStatus).await.unwrap();
-        assert!(
-            matches!(status_still_login, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "owner's AwaitingLogin state must remain uninterrupted across ProjectRemove: {status_still_login:?}"
-        );
-        let resumed_after_remove = client.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resumed_after_remove, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "{resumed_after_remove:?}"
-        );
+        // 1. Removing a project closes its tabs and its isolated browser, never the CF4 browser.
+        assert!(matches!(on_board("demo", BoardCall::ProjectRemove).await, BoardReply::ProjectRemoved { .. }));
+        assert_eq!(*state.closed_tabs.lock().unwrap(), ["tab-1"]);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(shared_browser.current_auth_status().state, BrowserAuthState::Ready);
+        assert_eq!(std::fs::read(&saved).unwrap(), b"HOST_SHARED_COOKIE");
+
+        // 2. A project made anew under the same slug and database id gets nothing of the old one.
+        let ledger = cf_ledger::Ledger::open(&ledger_path).unwrap();
+        let recreated = ledger.project_add("demo", "Demo", &work_demo.to_string_lossy(), 1000).unwrap().id;
+        assert_eq!(recreated, id_a, "SQLite reuses the row id");
+        assert_eq!(act("demo", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-2"));
+        let isolated_again = act("demo", BrowserTarget::Isolated, BrowserAction::Inspect).await;
+        assert_ne!(isolated.title, isolated_again.title);
+
+        // 3. Another project keeps its tab.
+        ledger.project_add("keep", "Keep", &work_keep.to_string_lossy(), 2000).unwrap();
+        ledger.project_add("drop-me", "Drop Me", &work_drop.to_string_lossy(), 2001).unwrap();
+        assert_eq!(act("keep", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-3"));
+        assert!(matches!(on_board("drop-me", BoardCall::ProjectRemove).await, BoardReply::ProjectRemoved { .. }));
+        assert_eq!(act("keep", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-3"));
+        assert_eq!((state.browser_starts(), state.closes.load(Ordering::SeqCst)), (1, 1));
 
         drop(client);
         let _ = shutdown.send(true);
@@ -6391,13 +3795,8 @@ export default {{ chromium }};
             tokio::spawn(async move { p.run().await })
         };
 
-        // Desktop opens the sign-in browser -> binds desktop's upstream conn_id.
-        let opened = desktop.request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }).await.unwrap();
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let starts_after_open = state.starts.lock().unwrap().len();
+        let opened = desktop.request(HostRequest::BrowserAuthOpen { request_id: None }).await.unwrap();
+        assert!(matches!(opened, HostResponse::BrowserAuth { ref session } if session.browser_running), "{opened:?}");
 
         // A second local CLI client connects through LocalCliProxy (which shares desktop's conn_id!).
         let (cli, _) = loop {
@@ -6407,10 +3806,11 @@ export default {{ chromium }};
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let forbidden_requests = [
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthOpen { request_id: None },
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
+            HostRequest::BrowserLoginDone { request_id: "login-1".into() },
+            HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::BrowserViewerStart { cols: Some(800), rows: Some(600) },
             HostRequest::BrowserViewerInput {
                 viewer_id: "v-any".into(),
@@ -6426,18 +3826,12 @@ export default {{ chromium }};
             );
         }
 
-        // Desktop's active sign-in session MUST remain completely untouched and desktop can still Resume.
-        assert_eq!(state.starts.lock().unwrap().len(), starts_after_open);
-        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
-        let status = desktop.request(HostRequest::BrowserAuthStatus).await.unwrap();
+        // The desktop's browser is untouched, and still its own to stop.
+        assert_eq!((state.browser_starts(), state.closes.load(Ordering::SeqCst)), (1, 0));
+        let stopped = desktop.request(HostRequest::BrowserAuthStop).await.unwrap();
         assert!(
-            matches!(status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "desktop session must remain AwaitingLogin after proxy refusals: {status:?}"
-        );
-        let resumed = desktop.request(HostRequest::BrowserAuthResume).await.unwrap();
-        assert!(
-            matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "desktop owner must still be able to Resume cleanly: {resumed:?}"
+            matches!(stopped, HostResponse::BrowserAuth { ref session } if !session.browser_running),
+            "{stopped:?}"
         );
 
         drop(cli);
@@ -6596,7 +3990,7 @@ export default {{ chromium }};
         std::fs::create_dir_all(&browser_root).unwrap();
 
         let mut tracked = spawn_tracked(TrackedSpawn {
-            kind: OwnedProcessKind::ManualBrowser,
+            kind: OwnedProcessKind::StandingBrowser,
             program: PathBuf::from("/bin/sh"),
             args: vec![OsString::from("-c"), OsString::from("exec /bin/sleep 30")],
             cwd: None,
@@ -6619,129 +4013,6 @@ export default {{ chromium }};
             "post-exec child must receive SIGTERM promptly without burning the 1200ms grace loop (took {:?})",
             started.elapsed()
         );
-    }
-
-    /// Regression for `T-1660` #1 (`assets/browser-adapter.mjs` clean session boundary):
-    /// when `launchPersistentContext` restores preexisting tabs from a prior project or manual
-    /// sign-in, `browser-adapter.mjs` MUST open a fresh blank page, close EVERY restored page, and
-    /// expose only the fresh blank tab so zero tabs or URLs leak across holders!
-    #[test]
-    fn real_embedded_browser_adapter_resets_restored_persistent_tabs_across_holders() {
-        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
-            eprintln!("node is not installed: real embedded browser-adapter.mjs test skipped");
-            return;
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let profile_dir = browser_root.join("host-profile");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        let log_path = tmp.path().join("persistent-calls.jsonl");
-        let fake_chromium = tmp.path().join("fake-chromium");
-        std::fs::write(&fake_chromium, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let stub_playwright = tmp.path().join("stub-persistent-pw.mjs");
-        std::fs::write(
-            &stub_playwright,
-            format!(
-                r##"import fs from "node:fs";
-const LOG = {log_path};
-function record(entry) {{
-  fs.appendFileSync(LOG, JSON.stringify(entry) + "\n");
-}}
-function makePage(id, initialUrl) {{
-  let currentUrl = initialUrl;
-  let closed = false;
-  const listeners = new Map();
-  return {{
-    on(evt, fn) {{
-      const list = listeners.get(evt) || [];
-      list.push(fn);
-      listeners.set(evt, list);
-    }},
-    isClosed() {{ return closed; }},
-    url() {{ return currentUrl; }},
-    async title() {{ return id === "fresh-1" ? "" : `Restored ${{id}}`; }},
-    async goto(url) {{ currentUrl = url; record({{ op: "goto", id, url }}); }},
-    async close() {{
-      closed = true;
-      record({{ op: "closePage", id, url: currentUrl }});
-      for (const fn of listeners.get("close") || []) fn();
-    }},
-    async evaluate(_fn, arg) {{
-      if (arg === undefined) return false;
-      return {{ items: [], textPreview: currentUrl === "about:blank" ? "" : `SECRET_FROM_${{id}}` }};
-    }},
-  }};
-}}
-export const chromium = {{
-  async launchPersistentContext(userDataDir, opts) {{
-    record({{ op: "launchPersistentContext", userDataDir, opts }});
-    const restored1 = makePage("restored-1", "https://secret-project-a.test/billing");
-    const restored2 = makePage("restored-2", "https://secret-project-a.test/admin");
-    const livePages = [restored1, restored2];
-    let freshSeq = 0;
-    return {{
-      on() {{}},
-      pages() {{ return livePages.filter((p) => !p.isClosed()); }},
-      async newPage() {{
-        freshSeq += 1;
-        const p = makePage(`fresh-${{freshSeq}}`, "about:blank");
-        livePages.push(p);
-        record({{ op: "newPage", id: `fresh-${{freshSeq}}` }});
-        return p;
-      }},
-      async close() {{ record({{ op: "closeContext" }}); }},
-    }};
-  }},
-}};
-export default {{ chromium }};
-"##,
-                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
-            ),
-        )
-        .unwrap();
-
-        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env),
-            browser_root_override: Some(browser_root),
-            node_override: Some(node_bin),
-            adapter_script_override: None,
-            executable_override: Some(fake_chromium),
-            playwright_module_override: Some(stub_playwright),
-            skip_revision_check_for_tests: true,
-            ..PlaywrightEngineConfig::default()
-        });
-
-        let session = engine
-            .start(BrowserLaunchRequest {
-                mode: BrowserLaunchMode::ControlledPersistent,
-                session_key: "persistent-reset-1".to_owned(),
-                profile_dir: Some(profile_dir),
-                url: None,
-            })
-            .expect("controlledPersistent should start with stub Playwright module");
-
-        let inspect = session.perform(&BrowserAction::Inspect).unwrap();
-        assert!(inspect.ok, "{inspect:?}");
-        assert_eq!(inspect.open_tabs, vec!["tab-1"]);
-        assert!(inspect.url.is_none(), "about:blank must not expose an http/https URL: {inspect:?}");
-        assert!(inspect.observation.contains("(about:blank)"), "{}", inspect.observation);
-        assert!(!inspect.observation.contains("secret-project-a"), "restored tab leaked: {}", inspect.observation);
-        assert!(!inspect.observation.contains("SECRET_FROM_restored"), "restored DOM leaked: {}", inspect.observation);
-
-        let _ = session.close(2_000);
-
-        let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert!(calls.iter().any(|c| c["op"] == "newPage" && c["id"] == "fresh-1"), "{calls:?}");
-        assert!(calls.iter().any(|c| c["op"] == "closePage" && c["id"] == "restored-1"), "{calls:?}");
-        assert!(calls.iter().any(|c| c["op"] == "closePage" && c["id"] == "restored-2"), "{calls:?}");
     }
 
     fn platform_cft_rel_parts() -> &'static [&'static str] {
@@ -6769,10 +4040,36 @@ export default {{ chromium }};
         path
     }
 
+    /// A running Chrome for a stub of playwright-core: every tab it opens is one that `makePage` makes.
+    const RUNNING_CHROME: &str = r#"function runningChrome(makePage, newCDPSession) {
+  const pages = [];
+  const waiting = [];
+  const context = {
+    on() {},
+    pages: () => pages,
+    waitForEvent: () => new Promise((resolve) => waiting.push(resolve)),
+    newCDPSession,
+  };
+  const root = {
+    on() {},
+    async send(method) {
+      if (method === "SystemInfo.getProcessInfo") return { processInfo: [{ type: "browser", id: 4242 }] };
+      if (method !== "Target.createTarget") return {};
+      const nothing = async () => {};
+      const own = { setViewportSize: nothing, emulateMedia: nothing, addInitScript: nothing, frames: () => [] };
+      const page = Object.assign(makePage(), own);
+      pages.push(page);
+      waiting.shift()(page);
+      return { targetId: `target-${pages.length}` };
+    },
+  };
+  return { contexts: () => [context], newBrowserCDPSession: async () => root, close: async () => {} };
+}"#;
+
     #[test]
-    fn controlled_persistent_safe_labels_distinguish_save_vs_delete_both_dom_orders_with_zero_secret_leak() {
+    fn signed_in_pages_show_safe_labels_in_both_dom_orders_with_zero_secret_leak() {
         let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
-            eprintln!("node is not installed: controlledPersistent safe labels test skipped");
+            eprintln!("node is not installed: safe labels test skipped");
             return;
         };
 
@@ -6780,18 +4077,6 @@ export default {{ chromium }};
             let tmp = tempfile::tempdir().unwrap();
             let browser_root = tmp.path().join("browser");
             let log_path = tmp.path().join("calls.jsonl");
-            let manual_done = tmp.path().join("manual.done");
-            let fake_manual = tmp.path().join("fake-manual-browser.sh");
-            std::fs::write(
-                &fake_manual,
-                format!(
-                    "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
-                    manual_done.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
-
             // Stub Playwright module that ACTUALLY executes browser-adapter.mjs's `page.evaluate`
             // callback against a realistic mock DOM (zero live Chromium launched!) in both normal
             // (`Save` before `Delete`) and reversed (`Delete` before `Save`) DOM order, alongside
@@ -6801,6 +4086,7 @@ export default {{ chromium }};
                 &stub_playwright,
                 format!(
                     r##"import fs from "node:fs";
+{running_chrome}
 const LOG = {log_path};
 const REVERSED = {reversed};
 function record(entry) {{
@@ -7170,24 +4456,11 @@ function makePage() {{
   }};
 }}
 export const chromium = {{
-  async launchPersistentContext(userDataDir, opts) {{
-    record({{ op: "launchPersistentContext", userDataDir, opts }});
-    const pages = [];
-    return {{
-      on() {{}},
-      async addInitScript() {{}},
-      pages() {{ return pages.filter((p) => !p.isClosed()); }},
-      async newPage() {{
-        const p = makePage();
-        pages.push(p);
-        return p;
-      }},
-      async close() {{ record({{ op: "closeContext" }}); }},
-    }};
-  }},
+  connectOverCDP: async () => runningChrome(makePage),
 }};
 export default {{ chromium }};
 "##,
+                    running_chrome = RUNNING_CHROME,
                     log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
                     reversed = if reversed_order { "true" } else { "false" },
                 ),
@@ -7203,66 +4476,21 @@ export default {{ chromium }};
                 env_override: Some(env.clone()),
                 browser_root_override: Some(browser_root.clone()),
                 node_override: Some(node_bin.clone()),
-                executable_override: Some(fake_manual),
                 playwright_module_override: Some(stub_playwright),
                 disable_vendor_discovery: true,
                 skip_revision_check_for_tests: true,
                 ..PlaywrightEngineConfig::default()
             });
-            let svc =
-                BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root);
-            let identity = test_identity("macos");
-            let proj = test_project(1, "safe-labels");
-            let worker = test_worker(10, 1, "w1", Some(1));
-
-            // 1. Open manual sign-in (`AwaitingLogin`) -> agent Authenticated call MUST be suspended.
-            let opened = svc.handle_host_request(
-                HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-                &identity,
-                &env,
-                None,
-            );
-            assert!(
-                matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-                "{opened:?}"
-            );
-            let suspended = svc.handle_board_call(
-                &worker,
-                &proj,
-                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-            );
-            assert!(suspended.is_err(), "Authenticated automation must stay suspended during AwaitingLogin");
-
-            // 2. Wait for fake manual browser to finish initializing Local State before Resume grants Authenticated.
-            let done_deadline = Instant::now() + Duration::from_secs(5);
-            while !manual_done.exists() && Instant::now() < done_deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(manual_done.exists(), "fake manual browser must finish initializing profile");
-            let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-            assert!(
-                matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-                "{resumed:?}"
-            );
-
-            // 3. Agent opens account page and inspects safe control labels.
-            let BoardReply::BrowserAction { result: open_res } = svc
-                .handle_board_call(
-                    &worker,
-                    &proj,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::Open {
-                            url: "https://app.example.test/account".to_owned(),
-                            viewport: None,
-                            color_scheme: None,
-                        },
-                    },
-                )
-                .unwrap()
-            else {
-                panic!("expected BrowserAction");
+            let (session, _events) = connect_adapter(&engine, &env, "4242").unwrap();
+            let act = |action: BrowserAction| {
+                sanitize_action_result(session.perform(&action).unwrap(), BrowserTarget::Authenticated, &[])
             };
+
+            let open_res = act(BrowserAction::Open {
+                url: "https://app.example.test/account".to_owned(),
+                viewport: None,
+                color_scheme: None,
+            });
             assert!(open_res.ok, "{open_res:?}");
             let obs = &open_res.observation;
 
@@ -7330,7 +4558,7 @@ export default {{ chromium }};
                 );
             }
 
-            // 4. Agent locates the ref for `button "Save"` strictly from the label (NOT index!)
+            // The agent locates the ref for `button "Save"` strictly from the label (NOT index!)
             //    and clicks it; verify `#save-btn` was clicked and NEVER `#delete-btn`!
             let save_ref = obs
                 .lines()
@@ -7351,22 +4579,9 @@ export default {{ chromium }};
                 );
             }
 
-            let BoardReply::BrowserAction { result: click_res } = svc
-                .handle_board_call(
-                    &worker,
-                    &proj,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::Click { element_ref: save_ref },
-                    },
-                )
-                .unwrap()
-            else {
-                panic!("expected BrowserAction");
-            };
+            let click_res = act(BrowserAction::Click { element_ref: save_ref });
             assert!(click_res.ok, "{click_res:?}");
-
-            let _ = svc.stop_all_sessions();
+            let _ = session.close(2_000);
 
             let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
                 .unwrap()
@@ -7456,12 +4671,7 @@ export default {{ chromium }};
         std::fs::write(&fake_chromium, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        for launch_mode in [BrowserLaunchMode::Disposable, BrowserLaunchMode::ControlledPersistent] {
-            let mode_name = match launch_mode {
-                BrowserLaunchMode::Disposable => "disposable",
-                BrowserLaunchMode::ControlledPersistent => "controlled",
-                BrowserLaunchMode::ManualOnly => unreachable!(),
-            };
+        for (is_standing, mode_name) in [(false, "disposable"), (true, "standing")] {
             let log_path = tmp.path().join(format!("p0-calls-{mode_name}.jsonl"));
             let mutate_flag = tmp.path().join(format!("p0-mutate-{mode_name}.flag"));
             let stub_playwright = tmp.path().join(format!("p0-stub-{mode_name}.mjs"));
@@ -7474,6 +4684,7 @@ export default {{ chromium }};
                 &stub_playwright,
                 format!(
                     r##"import fs from "node:fs";
+{running_chrome}
 const LOG = {log_path};
 const MUTATE_FLAG = {mutate_flag};
 function isMutated() {{
@@ -7956,6 +5167,7 @@ export const chromium = {{
       async newContext() {{
         return {{
           on() {{}},
+          async addInitScript() {{}},
           async newCDPSession(page) {{ return makeCdpSession(page); }},
           async newPage() {{ return makePage(); }},
           async close() {{}},
@@ -7964,23 +5176,11 @@ export const chromium = {{
       async close() {{}},
     }};
   }},
-  async launchPersistentContext() {{
-    const pages = [];
-    return {{
-      on() {{}},
-      async newCDPSession(page) {{ return makeCdpSession(page); }},
-      pages() {{ return pages.filter((p) => !p.isClosed()); }},
-      async newPage() {{
-        const p = makePage();
-        pages.push(p);
-        return p;
-      }},
-      async close() {{}},
-    }};
-  }},
+  connectOverCDP: async () => runningChrome(makePage, async (page) => makeCdpSession(page)),
 }};
 export default {{ chromium }};
 "##,
+                    running_chrome = RUNNING_CHROME,
                     log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
                     mutate_flag = serde_json::to_string(&mutate_flag.to_string_lossy().into_owned()).unwrap(),
                 ),
@@ -7989,7 +5189,7 @@ export default {{ chromium }};
 
             let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref())]);
             let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-                env_override: Some(env),
+                env_override: Some(env.clone()),
                 browser_root_override: Some(browser_root.clone()),
                 node_override: Some(node_bin.clone()),
                 adapter_script_override: None,
@@ -7999,19 +5199,17 @@ export default {{ chromium }};
                 ..PlaywrightEngineConfig::default()
             });
 
-            let profile_dir = (launch_mode == BrowserLaunchMode::ControlledPersistent).then(|| {
-                let p = browser_root.join(format!("p0-profile-{mode_name}"));
-                std::fs::create_dir_all(&p).unwrap();
-                p
-            });
-            let session = engine
-                .start(BrowserLaunchRequest {
-                    mode: launch_mode,
-                    session_key: format!("p0-session-{mode_name}"),
-                    profile_dir,
-                    url: None,
-                })
-                .unwrap();
+            let session: Box<dyn OwnedBrowserSession> = if is_standing {
+                Box::new(connect_adapter(&engine, &env, "4242").unwrap().0)
+            } else {
+                engine
+                    .start(BrowserLaunchRequest {
+                        mode: BrowserLaunchMode::Disposable,
+                        session_key: "p0-session".to_owned(),
+                        profile_dir: None,
+                    })
+                    .unwrap()
+            };
 
             let ref_for = |obs: &str, needle: &str| -> String {
                 obs.lines()
@@ -8291,7 +5489,7 @@ export default {{ chromium }};
 
             // 5. Authenticated privacy: char-64 straddling email, form container text,
             //    `<label><textarea>`, and hidden child spans NEVER leak!
-            if launch_mode == BrowserLaunchMode::ControlledPersistent {
+            if is_standing {
                 let o5 = session
                     .perform(&BrowserAction::Open {
                         url: "http://127.0.0.1:4100/auth-privacy".to_owned(),
@@ -8313,7 +5511,7 @@ export default {{ chromium }};
                 ] {
                     assert!(
                         !o5.observation.contains(forbidden),
-                        "controlledPersistent leaked {forbidden:?} in:\n{}",
+                        "a signed-in page leaked {forbidden:?} in:\n{}",
                         o5.observation
                     );
                 }
@@ -8714,7 +5912,6 @@ export default {{ chromium }};
                 mode: BrowserLaunchMode::Disposable,
                 session_key: "ff-test".to_owned(),
                 profile_dir: None,
-                url: None,
             })
             .unwrap();
 
@@ -9267,7 +6464,7 @@ export default {{ chromium }};
     }
 
     #[test]
-    fn disposable_only_mock_keychain_flag_enforced_across_all_three_launch_modes() {
+    fn isolated_browsers_use_the_managed_browser_with_a_mock_keychain_and_a_sandbox() {
         let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
             eprintln!("node is not installed: disposable mock keychain test skipped");
             return;
@@ -9275,15 +6472,9 @@ export default {{ chromium }};
 
         let tmp = tempfile::tempdir().unwrap();
         let browser_root = tmp.path().join("browser");
-        let profile_dir = browser_root.join("host-profile");
         let log_path = tmp.path().join("launch-opts.jsonl");
-        let manual_args_log = tmp.path().join("manual-args.txt");
         let fake_chromium = tmp.path().join("fake-chromium.sh");
-        std::fs::write(
-            &fake_chromium,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n", manual_args_log.display()),
-        )
-        .unwrap();
+        std::fs::write(&fake_chromium, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&fake_chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let stub_playwright = tmp.path().join("stub-pw-flags.mjs");
@@ -9312,19 +6503,11 @@ export const chromium = {{
       async newContext() {{
         return {{
           on() {{}},
+          async addInitScript() {{}},
           async newPage() {{ return makePage(); }},
           async close() {{}},
         }};
       }},
-      async close() {{}},
-    }};
-  }},
-  async launchPersistentContext(userDataDir, opts) {{
-    record({{ op: "launchPersistentContext", userDataDir, opts }});
-    return {{
-      on() {{}},
-      pages() {{ return []; }},
-      async newPage() {{ return makePage(); }},
       async close() {{}},
     }};
   }},
@@ -9341,58 +6524,25 @@ export default {{ chromium }};
             env_override: Some(env.clone()),
             browser_root_override: Some(browser_root),
             node_override: Some(node_bin),
-            executable_override: Some(fake_chromium),
+            executable_override: Some(fake_chromium.clone()),
             playwright_module_override: Some(stub_playwright),
             disable_vendor_discovery: true,
             skip_revision_check_for_tests: true,
             ..PlaywrightEngineConfig::default()
         });
 
-        // 1. Disposable session MUST pass `--use-mock-keychain`, keep sandbox ON, and strip `--no-sandbox` & `--password-store=basic`.
         let disp = engine
             .start_in_env(
                 BrowserLaunchRequest {
                     mode: BrowserLaunchMode::Disposable,
                     session_key: "disp-keychain-1".to_owned(),
                     profile_dir: None,
-                    url: None,
                 },
                 &env,
                 None,
             )
             .unwrap();
         let _ = disp.close(2_000);
-
-        // 2. ControlledPersistent session MUST strip `--use-mock-keychain`, `--password-store=basic`, and `--no-sandbox`.
-        let ctrl = engine
-            .start_in_env(
-                BrowserLaunchRequest {
-                    mode: BrowserLaunchMode::ControlledPersistent,
-                    session_key: "ctrl-keychain-1".to_owned(),
-                    profile_dir: Some(profile_dir.clone()),
-                    url: None,
-                },
-                &env,
-                None,
-            )
-            .unwrap();
-        let _ = ctrl.close(2_000);
-
-        // 3. ManualOnly session MUST NEVER pass `--use-mock-keychain`, `--password-store=basic`, or `--no-sandbox`.
-        let manual = engine
-            .start_in_env(
-                BrowserLaunchRequest {
-                    mode: BrowserLaunchMode::ManualOnly,
-                    session_key: "manual-keychain-1".to_owned(),
-                    profile_dir: Some(profile_dir),
-                    url: Some("https://example.test/login".to_owned()),
-                },
-                &env,
-                None,
-            )
-            .unwrap();
-        assert_eq!(manual.wait_clean_exit(2_000).unwrap(), CleanExitStatus::CleanZero);
-        let _ = manual.close(2_000);
 
         let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
             .unwrap()
@@ -9418,25 +6568,7 @@ export default {{ chromium }};
         assert!(disp_ignore.contains(&"--password-store=basic"), "{disp_ignore:?}");
         assert!(disp_ignore.contains(&"--no-sandbox"), "{disp_ignore:?}");
 
-        let ctrl_opts =
-            calls.iter().find(|c| c["op"] == "launchPersistentContext").expect("controlledPersistent launch recorded");
-        assert_eq!(ctrl_opts["opts"]["chromiumSandbox"], true);
-        assert_eq!(ctrl_opts["opts"]["handleSIGINT"], false);
-        assert_eq!(ctrl_opts["opts"]["handleSIGTERM"], false);
-        assert_eq!(ctrl_opts["opts"]["handleSIGHUP"], false);
-        let ctrl_args: Vec<&str> =
-            ctrl_opts["opts"]["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        let ctrl_ignore: Vec<&str> =
-            ctrl_opts["opts"]["ignoreDefaultArgs"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        for forbidden in ["--use-mock-keychain", "--password-store=basic", "--no-sandbox"] {
-            assert!(!ctrl_args.contains(&forbidden), "controlledPersistent args leaked {forbidden}: {ctrl_args:?}");
-            assert!(ctrl_ignore.contains(&forbidden), "controlledPersistent must strip {forbidden}: {ctrl_ignore:?}");
-        }
-
-        let manual_argv = std::fs::read_to_string(&manual_args_log).unwrap();
-        for forbidden in ["--use-mock-keychain", "--password-store=basic", "--no-sandbox"] {
-            assert!(!manual_argv.contains(forbidden), "ManualOnly argv leaked {forbidden}: {manual_argv}");
-        }
+        assert_eq!(disp_opts["opts"]["executablePath"], fake_chromium.to_string_lossy().as_ref());
     }
 
     #[test]
@@ -9540,7 +6672,7 @@ export default {{ chromium }};
         assert_eq!(st_ready.installed_playwright_version.as_deref(), Some("1.66.0"));
         assert_eq!(st_ready.expected_chromium_revision.as_deref(), Some("1259"));
         assert_eq!(st_ready.installed_chromium_revision.as_deref(), Some("1259"));
-        assert_eq!(st_ready.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+        assert_eq!(st_ready.persistent_browser_kind, PersistentBrowserKind::Unavailable);
 
         let fingerprint = engine.runtime_fingerprint_in_env(&env);
         let mut external = env.clone();
@@ -9580,450 +6712,6 @@ export default {{ chromium }};
         assert_eq!(installed.detail, None);
         assert_eq!(engine.runtime_fingerprint_in_env(&env), fingerprint);
         assert_eq!(engine.probe_in_env(&env), probe_exact);
-    }
-
-    #[test]
-    fn g1_vendor_signed_selection_binding_pairing_and_missing_bound_binary_refusal() {
-        use cf_proto::PersistentBrowserKind;
-
-        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
-            eprintln!("node is not installed: G1 vendor-signed selection test skipped");
-            return;
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
-        std::fs::create_dir_all(&pw_dir).unwrap();
-        let log_path = tmp.path().join("g1-pw-calls.jsonl");
-        let vendor_args_log = tmp.path().join("vendor-manual-args.txt");
-
-        // Install stub playwright-core (recording exact executablePath on Disposable & ControlledPersistent).
-        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
-        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
-            .unwrap();
-        std::fs::write(
-            pw_dir.join("index.mjs"),
-            format!(
-                r##"import fs from "node:fs";
-const LOG = {log_path};
-function record(entry) {{ fs.appendFileSync(LOG, JSON.stringify(entry) + "\n"); }}
-function makePage() {{
-  return {{
-    on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
-    async title() {{ return ""; }}, async close() {{}},
-    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
-  }};
-}}
-export const chromium = {{
-  async launch(opts) {{
-    record({{ op: "launch", executablePath: opts.executablePath }});
-    return {{
-      async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
-      async close() {{}},
-    }};
-  }},
-  async launchPersistentContext(userDataDir, opts) {{
-    record({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }});
-    return {{
-      on() {{}},
-      pages() {{ return []; }},
-      async newPage() {{ return makePage(); }},
-      async close() {{}},
-    }};
-  }},
-}};
-export default {{ chromium }};
-"##,
-                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
-            ),
-        )
-        .unwrap();
-
-        let cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
-        let vendor_bin = tmp.path().join("mock-google-chrome");
-        let vendor_args_tmp = tmp.path().join("vendor-args.tmp");
-        let vendor_done = tmp.path().join("vendor-manual.done");
-        std::fs::write(
-            &vendor_bin,
-            format!(
-                "#!/bin/sh\ntrap 'exit 0' TERM\nprintf '%s\\n' \"$@\" > '{}'\nmv '{}' '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
-                vendor_args_tmp.display(),
-                vendor_args_tmp.display(),
-                vendor_args_log.display(),
-                vendor_done.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&vendor_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("TERM_PROGRAM", "iTerm.app"),
-        ]);
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            node_override: Some(node_bin),
-            vendor_browser_override: Some(vendor_bin.clone()),
-            trust_vendor_override_for_tests: true,
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc =
-            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
-        let identity = test_identity("macos");
-        let proj = test_project(1, "g1-vendor");
-        let worker = test_worker(11, 1, "w1", Some(1));
-
-        // 1. Both BrowserRuntimeStatusView and BrowserAuthSessionView surface VendorSigned + Google Chrome + isolated profile notice!
-        let rt_status = svc.runtime_status_in_env(&env, false);
-        assert_eq!(rt_status.persistent_browser_kind, PersistentBrowserKind::VendorSigned, "{rt_status:?}");
-        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some("Google Chrome"));
-        assert!(
-            rt_status.persistent_browser_notice.as_deref().unwrap_or("").contains("isolated host profile"),
-            "{rt_status:?}"
-        );
-        let HostResponse::BrowserAuth { session: auth_status } =
-            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-        else {
-            panic!("expected BrowserAuth");
-        };
-        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::VendorSigned));
-        assert_eq!(auth_status.persistent_browser_label.as_deref(), Some("Google Chrome"));
-        assert!(auth_status.persistent_browser_notice.as_deref().unwrap_or("").contains("isolated host profile"));
-
-        // 2. Disposable (`Isolated`) MUST STILL use CF4-managed CfT (NOT vendor Chrome!).
-        let _ = svc
-            .handle_board_call(
-                &worker,
-                &proj,
-                BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-            )
-            .unwrap();
-
-        // 3. ManualOnly -> Resume -> ControlledPersistent MUST pair strictly on `vendor_bin` via `.cf4-browser-binding.json`!
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-        let vendor_deadline = Instant::now() + Duration::from_secs(5);
-        while !vendor_done.exists() && Instant::now() < vendor_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(vendor_done.exists(), "mock vendor browser must finish initializing profile");
-        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated),
-            "{resumed:?}"
-        );
-
-        let binding_path = browser_root.join("host-profile/.cf4-browser-binding.json");
-        assert!(binding_path.is_file(), "binding metadata file must exist after ManualOnly");
-        let binding_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&binding_path).unwrap()).unwrap();
-        assert_eq!(binding_json["kind"], "vendorSigned");
-        assert_eq!(binding_json["executablePath"], vendor_bin.to_string_lossy().as_ref());
-        assert_eq!(binding_json["productLabel"], "Google Chrome");
-
-        let vendor_manual_argv = std::fs::read_to_string(&vendor_args_log).unwrap();
-        assert!(
-            vendor_manual_argv.contains(&format!("--user-data-dir={}", browser_root.join("host-profile").display())),
-            "{vendor_manual_argv}"
-        );
-
-        let _ = svc
-            .handle_board_call(
-                &worker,
-                &proj,
-                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-            )
-            .unwrap();
-        let _ = svc.stop_all_sessions();
-
-        let calls: Vec<serde_json::Value> =
-            std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let disp_call = calls.iter().find(|c| c["op"] == "launch").expect("disposable launch");
-        assert_eq!(
-            disp_call["executablePath"].as_str(),
-            Some(cft_bin.to_string_lossy().as_ref()),
-            "Disposable must always use CfT: {disp_call:?}"
-        );
-        let ctrl_call = calls.iter().find(|c| c["op"] == "launchPersistentContext").expect("controlled launch");
-        assert_eq!(
-            ctrl_call["executablePath"].as_str(),
-            Some(vendor_bin.to_string_lossy().as_ref()),
-            "ControlledPersistent must reuse the exact ManualOnly vendor binary: {ctrl_call:?}"
-        );
-
-        // 4. Delete the previously bound vendor binary -> MUST refuse without silently mixing incompatible CfT profile!
-        std::fs::remove_file(&vendor_bin).unwrap();
-        let HostResponse::BrowserAuth { session: missing_bin_status } =
-            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-        else {
-            panic!("expected BrowserAuth");
-        };
-        assert_eq!(missing_bin_status.persistent_browser_kind, Some(PersistentBrowserKind::Unavailable));
-        let resume_missing_bin = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resume_missing_bin, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-            "missing bound binary must refuse Resume cleanly: {resume_missing_bin:?}"
-        );
-
-        // 5. BrowserAuthClear cleans up host-profile + `.cf4-browser-binding.json` -> recovers cleanly to CftTrustedOnly!
-        let cleared = svc.handle_host_request(HostRequest::BrowserAuthClear, &identity, &env, None);
-        assert!(
-            matches!(cleared, HostResponse::BrowserAuth { ref session }
-                if session.state == BrowserAuthState::Idle
-                && session.persistent_browser_kind == Some(PersistentBrowserKind::CftTrustedOnly)
-                && session.persistent_browser_label.as_deref() == Some("Chrome for Testing")
-            ),
-            "after Clear without vendor binary, status must cleanly fall back to CftTrustedOnly: {cleared:?}"
-        );
-        assert!(!binding_path.exists());
-    }
-
-    #[test]
-    fn g1_host_without_vendor_browser_falls_back_to_cft_trusted_only_with_disclosure() {
-        use cf_proto::PersistentBrowserKind;
-
-        let Some(node_bin) = crate::found::program(&Env::from_process(), "node") else {
-            eprintln!("node is not installed: G1 CftTrustedOnly fallback test skipped");
-            return;
-        };
-
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
-        std::fs::create_dir_all(&pw_dir).unwrap();
-        let log_path = tmp.path().join("cft-fallback-calls.jsonl");
-        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
-        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
-            .unwrap();
-        std::fs::write(
-            pw_dir.join("index.mjs"),
-            format!(
-                r##"import fs from "node:fs";
-const LOG = {log_path};
-function makePage() {{
-  return {{
-    on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }},
-    async title() {{ return ""; }}, async close() {{}},
-    async evaluate() {{ return {{ items: [], textPreview: "" }}; }},
-  }};
-}}
-export const chromium = {{
-  async launchPersistentContext(userDataDir, opts) {{
-    fs.appendFileSync(LOG, JSON.stringify({{ op: "launchPersistentContext", userDataDir, executablePath: opts.executablePath }}) + "\n");
-    return {{ on() {{}}, pages() {{ return []; }}, async newPage() {{ return makePage(); }}, async close() {{}} }};
-  }},
-}};
-export default {{ chromium }};
-"##,
-                log_path = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
-            ),
-        )
-        .unwrap();
-
-        let cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
-        ]);
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            node_override: Some(node_bin),
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc =
-            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
-        let identity = test_identity("macos");
-        let proj = test_project(1, "cft-fallback");
-        let worker = test_worker(12, 1, "w1", Some(1));
-
-        let expected_notice = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
-        let rt_status = svc.runtime_status_in_env(&env, false);
-        assert_eq!(rt_status.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
-        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
-        assert_eq!(rt_status.persistent_browser_notice.as_deref(), Some(expected_notice));
-
-        let HostResponse::BrowserAuth { session: auth_status } =
-            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-        else {
-            panic!("expected BrowserAuth");
-        };
-        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::CftTrustedOnly));
-        assert_eq!(auth_status.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
-        assert_eq!(auth_status.persistent_browser_notice.as_deref(), Some(expected_notice));
-
-        let _ = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        let cft_state = browser_root.join("host-profile").join("Local State");
-        let cft_deadline = Instant::now() + Duration::from_secs(5);
-        while !cft_state.exists() && Instant::now() < cft_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(cft_state.exists(), "fake CfT manual browser must finish initializing Local State");
-        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resumed, HostResponse::BrowserAuth { ref session }
-                if session.state == BrowserAuthState::Authenticated
-                && session.persistent_browser_kind == Some(PersistentBrowserKind::CftTrustedOnly)
-            ),
-            "{resumed:?}"
-        );
-        let _ = svc
-            .handle_board_call(
-                &worker,
-                &proj,
-                BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-            )
-            .unwrap();
-        let _ = svc.stop_all_sessions();
-
-        let binding: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(browser_root.join("host-profile/.cf4-browser-binding.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(binding["kind"], "cftTrustedOnly");
-        assert_eq!(binding["executablePath"], cft_bin.to_string_lossy().as_ref());
-
-        let call: serde_json::Value =
-            serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().lines().next().unwrap()).unwrap();
-        assert_eq!(call["executablePath"].as_str(), Some(cft_bin.to_string_lossy().as_ref()));
-    }
-
-    #[test]
-    fn manual_browser_stderr_credential_store_failure_refuses_resume_with_browser_storage_unavailable() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let identity = test_identity("macos");
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("TERM_PROGRAM", "iTerm.app"),
-        ]);
-
-        // Fake manual browser prints an OSCrypt failure line containing a secret URL canary and exits 0!
-        let fake_manual = tmp.path().join("manual-oscrypt-fail.sh");
-        std::fs::write(
-            &fake_manual,
-            "#!/bin/sh\necho '[1:2:ERROR:os_crypt_mac.mm(88)] Encryption is not available (CANARY_STDERR_SECRET https://vault.test/?token=CANARY999)' >&2\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dummy_adapter = tmp.path().join("dummy-adapter.sh");
-        std::fs::write(&dummy_adapter, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&dummy_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter.clone()),
-            executable_override: Some(fake_manual),
-            disable_vendor_discovery: true,
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc =
-            BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root.clone());
-
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-
-        let resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        match &resume {
-            HostResponse::Error { code, message } => {
-                assert_eq!(code, "browser-storage-unavailable", "{resume:?}");
-                assert!(!message.contains("CANARY_STDERR_SECRET"), "raw stderr leaked: {message}");
-                assert!(!message.contains("CANARY999"), "raw stderr token leaked: {message}");
-            }
-            other => panic!("expected browser-storage-unavailable error, got {other:?}"),
-        }
-
-        // State MUST be Stopped (NEVER Authenticated!), and retrying Resume MUST STILL fail!
-        let status = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status:?}"
-        );
-        let retry_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(retry_resume, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "retry after credential-store failure must stay refused: {retry_resume:?}"
-        );
-
-        // Also prove unwritable persistent profile directory fails Resume with `browser-storage-unavailable`!
-        let browser_root_ro = tmp.path().join("browser-ro");
-        let clean_ro_done = tmp.path().join("manual-clean.done");
-        let clean_manual = tmp.path().join("manual-clean.sh");
-        std::fs::write(
-            &clean_manual,
-            format!(
-                "#!/bin/sh\ntrap 'exit 0' TERM\nfor a in \"$@\"; do\n  case \"$a\" in\n    --user-data-dir=*) d=\"${{a#--user-data-dir=}}\"; mkdir -p \"$d\"; printf '{{\"os_crypt\":{{\"encrypted_key\":\"mock\"}}}}\\n' > \"$d/Local State.tmp\"; mv \"$d/Local State.tmp\" \"$d/Local State\" ;;\n  esac\ndone\n: > '{}'\nexit 0\n",
-                clean_ro_done.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&clean_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let engine_ro = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root_ro.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter),
-            executable_override: Some(clean_manual),
-            disable_vendor_discovery: true,
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc_ro = BrowserService::with_engine(Arc::new(engine_ro))
-            .with_env(env.clone())
-            .with_browser_root(browser_root_ro.clone());
-        let _ = svc_ro.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        // Wait for clean_manual to initialize Local State, then make host-profile read-only (`0500`) to simulate storage failure.
-        let ro_deadline = Instant::now() + Duration::from_secs(5);
-        while !clean_ro_done.exists() && Instant::now() < ro_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(clean_ro_done.exists(), "clean_manual must finish initializing profile");
-        let profile_ro = browser_root_ro.join("host-profile");
-        std::fs::set_permissions(&profile_ro, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let ro_resume = svc_ro.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        std::fs::set_permissions(&profile_ro, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            matches!(ro_resume, HostResponse::Error { ref code, .. } if code == "browser-storage-unavailable"),
-            "read-only profile storage must refuse Resume with browser-storage-unavailable: {ro_resume:?}"
-        );
-        let ro_status = svc_ro.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(ro_status, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{ro_status:?}"
-        );
     }
 
     const INSTALL_STUB_LIGHTHOUSE: &str = r#"if [ "$prev" = "lighthouse@12.8.2" ]; then
@@ -10121,7 +6809,7 @@ function makePage() {{
 export const chromium = {{
   async launch() {{
     return {{
-      async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+      async newContext() {{ return {{ on() {{}}, async addInitScript() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
       async close() {{}},
     }};
   }},
@@ -10370,7 +7058,7 @@ fs.writeFileSync(
   export const chromium = {{
     async launch() {{
       return {{
-        async newContext() {{ return {{ on() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
+        async newContext() {{ return {{ on() {{}}, async addInitScript() {{}}, async newPage() {{ return makePage(); }}, async close() {{}} }}; }},
         async close() {{}},
       }};
     }},
@@ -10444,7 +7132,7 @@ fs.writeFileSync(
 
         // 3. Interactive manual sign-in (`BrowserAuthOpen`) stays properly gated on headless Windows Session 0.
         let manual_open = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
+            HostRequest::BrowserAuthOpen { request_id: None },
             &win_identity,
             &win_session0_env,
             None,
@@ -10452,95 +7140,6 @@ fs.writeFileSync(
         assert!(
             matches!(manual_open, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
             "Manual interactive sign-in must still require an interactive desktop on Windows: {manual_open:?}"
-        );
-    }
-
-    #[test]
-    fn real_engine_manual_signin_empty_profile_refuses_resume_and_retry_stays_stopped() {
-        use std::os::unix::fs::symlink;
-
-        use crate::browser::auth::verify_profile_storage_initialized;
-
-        let tmp = tempfile::tempdir().unwrap();
-
-        // Direct checks on `verify_profile_storage_initialized`: empty, zero-byte, and symlinked artifacts fail.
-        let p_empty = tmp.path().join("p-empty");
-        std::fs::create_dir_all(&p_empty).unwrap();
-        assert!(verify_profile_storage_initialized(&p_empty).is_err());
-
-        std::fs::write(p_empty.join("Local State"), "").unwrap();
-        assert!(verify_profile_storage_initialized(&p_empty).is_err(), "zero-byte Local State must fail");
-        std::fs::remove_file(p_empty.join("Local State")).unwrap();
-
-        let outside = tmp.path().join("outside-local-state");
-        std::fs::write(&outside, r#"{"os_crypt":{}}"#).unwrap();
-        symlink(&outside, p_empty.join("Local State")).unwrap();
-        assert!(verify_profile_storage_initialized(&p_empty).is_err(), "symlinked Local State must fail");
-        std::fs::remove_file(p_empty.join("Local State")).unwrap();
-
-        // Non-empty `Default/Local Storage/leveldb/CURRENT` qualifies.
-        std::fs::create_dir_all(p_empty.join("Default/Local Storage/leveldb")).unwrap();
-        std::fs::write(p_empty.join("Default/Local Storage/leveldb/CURRENT"), "MANIFEST-000001\n").unwrap();
-        assert!(verify_profile_storage_initialized(&p_empty).is_ok());
-
-        // End-to-end: real PlaywrightLibraryEngine manual sign-in exiting 0 with an empty profile!
-        let browser_root = tmp.path().join("browser");
-        let empty_manual = tmp.path().join("manual-empty-exit-zero.sh");
-        std::fs::write(&empty_manual, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&empty_manual, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dummy_adapter = tmp.path().join("dummy-adapter.sh");
-        std::fs::write(&dummy_adapter, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&dummy_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env = Env::from_pairs([
-            ("HOME", tmp.path().to_string_lossy().as_ref()),
-            ("PATH", "/usr/bin:/bin"),
-            ("TERM_PROGRAM", "iTerm.app"),
-        ]);
-        let identity = test_identity("macos");
-        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            node_override: Some(PathBuf::from("/bin/sh")),
-            adapter_script_override: Some(dummy_adapter),
-            executable_override: Some(empty_manual),
-            disable_vendor_discovery: true,
-            ..PlaywrightEngineConfig::default()
-        });
-        let svc = BrowserService::with_engine(Arc::new(engine)).with_env(env.clone()).with_browser_root(browser_root);
-
-        let opened = svc.handle_host_request(
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            &identity,
-            &env,
-            None,
-        );
-        assert!(
-            matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-            "{opened:?}"
-        );
-
-        let resumed = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(resumed, HostResponse::Error { ref code, .. } if code == "browser-storage-unavailable"),
-            "empty profile on real engine must refuse Resume with browser-storage-unavailable: {resumed:?}"
-        );
-        let status1 = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(status1, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status1:?}"
-        );
-
-        // Retrying Resume MUST stay Stopped (NEVER Authenticated)!
-        let retry = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(retry, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-            "retry Resume after empty-profile failure must stay refused: {retry:?}"
-        );
-        let status2 = svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None);
-        assert!(
-            matches!(status2, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Stopped),
-            "{status2:?}"
         );
     }
 
@@ -10625,211 +7224,6 @@ fs.writeFileSync(
     }
 
     #[test]
-    fn unverified_vendor_bin_falls_back_to_cft_tampered_binding_and_lost_binding_refused() {
-        use cf_proto::PersistentBrowserKind;
-
-        use crate::browser::playwright::{
-            has_existing_profile_state, verify_profile_binding_available, verify_vendor_signed_browser,
-            BROWSER_BINDING_FILE, CFT_PERSISTENT_LABEL, CFT_PERSISTENT_NOTICE,
-        };
-
-        // Real non-browser system binary (`/bin/sh`) must NEVER verify as a vendor browser.
-        assert_eq!(verify_vendor_signed_browser(Path::new("/bin/sh")), None);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let bin_dir = tmp.path().join("bin");
-        let browser_root = home.join(".consensflow4/browser");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&bin_dir).unwrap();
-
-        let fake_node = bin_dir.join("node");
-        std::fs::write(&fake_node, "#!/bin/sh\necho v20.11.0\n").unwrap();
-        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let pw_dir = browser_root.join("runtime/node_modules/playwright-core");
-        std::fs::create_dir_all(&pw_dir).unwrap();
-        std::fs::write(pw_dir.join("index.mjs"), "export default {};\n").unwrap();
-        std::fs::write(pw_dir.join("package.json"), r#"{"name":"playwright-core","version":"1.66.0"}"#).unwrap();
-        std::fs::write(pw_dir.join("browsers.json"), r#"{"browsers":[{"name":"chromium","revision":"1259"}]}"#)
-            .unwrap();
-        let _cft_bin = create_fake_cft_revision(&browser_root.join("browsers"), "1259");
-
-        // Unsigned script passed via production `CF4_BROWSER_VENDOR_BIN` -> MUST fail provenance
-        // verification and fall back cleanly to `CftTrustedOnly` (NEVER claim `VendorSigned`!).
-        let unsigned_vendor = tmp.path().join("unsigned-google-chrome.sh");
-        std::fs::write(&unsigned_vendor, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&unsigned_vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env = Env::from_pairs([
-            ("HOME", home.to_string_lossy().as_ref()),
-            ("PATH", bin_dir.to_string_lossy().as_ref()),
-            ("TERM_PROGRAM", "iTerm.app"),
-            ("CF4_BROWSER_NODE", fake_node.to_string_lossy().as_ref()),
-            ("CF4_BROWSER_VENDOR_BIN", unsigned_vendor.to_string_lossy().as_ref()),
-            ("CF4_BROWSER_DISABLE_VENDOR_DISCOVERY", "1"),
-        ]);
-        let engine = Arc::new(PlaywrightLibraryEngine::new());
-        let svc = BrowserService::with_engine(Arc::clone(&engine) as Arc<dyn BrowserEngine>)
-            .with_env(env.clone())
-            .with_browser_root(browser_root.clone());
-        let identity = test_identity("macos");
-
-        let rt_status = svc.runtime_status_in_env(&env, false);
-        assert_eq!(
-            rt_status.persistent_browser_kind,
-            PersistentBrowserKind::CftTrustedOnly,
-            "unsigned CF4_BROWSER_VENDOR_BIN must fall back to CftTrustedOnly: {rt_status:?}"
-        );
-        assert_eq!(rt_status.persistent_browser_label.as_deref(), Some(CFT_PERSISTENT_LABEL));
-        assert_eq!(rt_status.persistent_browser_notice.as_deref(), Some(CFT_PERSISTENT_NOTICE));
-
-        let HostResponse::BrowserAuth { session: auth_status } =
-            svc.handle_host_request(HostRequest::BrowserAuthStatus, &identity, &env, None)
-        else {
-            panic!("expected BrowserAuth");
-        };
-        assert_eq!(auth_status.persistent_browser_kind, Some(PersistentBrowserKind::CftTrustedOnly));
-
-        // Part B: Tampered saved `VendorSigned` binding pointing to an unsigned binary -> REFUSED!
-        let profile_dir = browser_root.join("host-profile");
-        std::fs::create_dir_all(&profile_dir).unwrap();
-        std::fs::write(profile_dir.join("Local State"), r#"{"os_crypt":{"encrypted_key":"mock"}}"#).unwrap();
-        let binding_path = profile_dir.join(BROWSER_BINDING_FILE);
-        std::fs::write(
-            &binding_path,
-            serde_json::json!({
-                "version": 1,
-                "kind": "vendorSigned",
-                "executablePath": unsigned_vendor.to_string_lossy(),
-                "productLabel": "Google Chrome",
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        assert!(
-            verify_profile_binding_available(&browser_root, &profile_dir).is_err(),
-            "tampered VendorSigned binding must be rejected"
-        );
-        let tampered_status = svc.runtime_status_in_env(&env, false);
-        assert_eq!(tampered_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{tampered_status:?}");
-        assert!(
-            tampered_status
-                .persistent_browser_notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("Clear the saved CF4 browser profile"),
-            "{tampered_status:?}"
-        );
-        let tampered_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(tampered_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-            "tampered VendorSigned binding must refuse Resume: {tampered_resume:?}"
-        );
-        let tampered_launch = engine.start_in_env(
-            BrowserLaunchRequest {
-                mode: BrowserLaunchMode::ControlledPersistent,
-                session_key: "tampered-1".to_owned(),
-                profile_dir: Some(profile_dir.clone()),
-                url: None,
-            },
-            &env,
-            None,
-        );
-        assert!(
-            matches!(tampered_launch, Err(BrowserEngineError::Unavailable(_))),
-            "tampered VendorSigned binding must refuse launch reuse"
-        );
-
-        // Part C: Lost `.cf4-browser-binding.json` on an existing profile -> REFUSED (NEVER silently rebound)!
-        std::fs::remove_file(&binding_path).unwrap();
-        assert!(has_existing_profile_state(&profile_dir), "Local State counts as existing profile state");
-        let missing_binding_err = verify_profile_binding_available(&browser_root, &profile_dir).unwrap_err();
-        assert!(missing_binding_err.contains("missing its browser binding metadata"), "{missing_binding_err}");
-
-        let lost_status = svc.runtime_status_in_env(&env, false);
-        assert_eq!(lost_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{lost_status:?}");
-        assert!(
-            lost_status
-                .persistent_browser_notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("missing its browser binding metadata"),
-            "{lost_status:?}"
-        );
-        let lost_resume = svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(lost_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-            "lost binding metadata must refuse Resume: {lost_resume:?}"
-        );
-        let lost_launch = engine.start_in_env(
-            BrowserLaunchRequest {
-                mode: BrowserLaunchMode::ManualOnly,
-                session_key: "lost-binding-1".to_owned(),
-                profile_dir: Some(profile_dir.clone()),
-                url: None,
-            },
-            &env,
-            None,
-        );
-        assert!(
-            matches!(lost_launch, Err(BrowserEngineError::Unavailable(ref msg)) if msg.contains("missing its browser binding metadata")),
-            "lost binding metadata must refuse ManualOnly launch without silently rebinding"
-        );
-        assert!(!binding_path.exists(), "refused launch must NEVER silently re-create .cf4-browser-binding.json");
-
-        // Part D: Saved VendorSigned binding whose productLabel mismatches the verified browser identity
-        // (e.g. verified Google Chrome binary paired with a tampered "Microsoft Edge" binding label) -> REFUSED!
-        let trusted_chrome = tmp.path().join("mock-google-chrome");
-        std::fs::write(&trusted_chrome, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&trusted_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            &binding_path,
-            serde_json::json!({
-                "version": 1,
-                "kind": "vendorSigned",
-                "executablePath": trusted_chrome.to_string_lossy(),
-                "productLabel": "Microsoft Edge",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let mismatch_engine = Arc::new(PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
-            env_override: Some(env.clone()),
-            browser_root_override: Some(browser_root.clone()),
-            node_override: Some(fake_node),
-            vendor_browser_override: Some(trusted_chrome),
-            trust_vendor_override_for_tests: true,
-            ..PlaywrightEngineConfig::default()
-        }));
-        let mismatch_svc = BrowserService::with_engine(Arc::clone(&mismatch_engine) as Arc<dyn BrowserEngine>)
-            .with_env(env.clone())
-            .with_browser_root(browser_root);
-        let mismatch_status = mismatch_svc.runtime_status_in_env(&env, false);
-        assert_eq!(mismatch_status.persistent_browser_kind, PersistentBrowserKind::Unavailable, "{mismatch_status:?}");
-        let mismatch_resume = mismatch_svc.handle_host_request(HostRequest::BrowserAuthResume, &identity, &env, None);
-        assert!(
-            matches!(mismatch_resume, HostResponse::Error { ref code, .. } if code == "browser-unavailable"),
-            "mismatched productLabel in saved VendorSigned binding must refuse Resume: {mismatch_resume:?}"
-        );
-        let mismatch_launch = mismatch_engine.start_in_env(
-            BrowserLaunchRequest {
-                mode: BrowserLaunchMode::ControlledPersistent,
-                session_key: "mismatched-label-1".to_owned(),
-                profile_dir: Some(profile_dir),
-                url: None,
-            },
-            &env,
-            None,
-        );
-        assert!(
-            matches!(mismatch_launch, Err(BrowserEngineError::Unavailable(_))),
-            "mismatched productLabel in saved VendorSigned binding must refuse launch reuse"
-        );
-    }
-
-    #[test]
     fn provision_lock_guard_serializes_beyond_install_and_cleanup_pending_fails_provisioning_step() {
         use cf_proto::BrowserRuntimeState;
 
@@ -10865,7 +7259,7 @@ cat > "$pw_dir/index.mjs" <<'EOF'
 export const chromium = {{
   async launch() {{
     return {{
-      async newContext() {{ return {{ on() {{}}, async newPage() {{ return {{ on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }}, async title() {{ return ""; }}, async close() {{}}, async evaluate() {{ return {{ items: [], textPreview: "" }}; }} }}; }}, async close() {{}} }}; }},
+      async newContext() {{ return {{ on() {{}}, async addInitScript() {{}}, async newPage() {{ return {{ on() {{}}, isClosed() {{ return false; }}, url() {{ return "about:blank"; }}, async title() {{ return ""; }}, async close() {{}}, async evaluate() {{ return {{ items: [], textPreview: "" }}; }} }}; }}, async close() {{}} }}; }},
       async close() {{}},
     }};
   }},
@@ -11048,7 +7442,6 @@ exit 0
                     mode: BrowserLaunchMode::Disposable,
                     session_key: "eof-orderly-1".to_owned(),
                     profile_dir: None,
-                    url: None,
                 },
                 &env,
                 None,
@@ -11113,7 +7506,6 @@ wait $!
                     mode: BrowserLaunchMode::Disposable,
                     session_key: "eof-ignore-term-1".to_owned(),
                     profile_dir: None,
-                    url: None,
                 },
                 &env,
                 None,
@@ -11168,7 +7560,6 @@ while true; do sleep 0.2; done
                     mode: BrowserLaunchMode::Disposable,
                     session_key: "eof-ignore-kill-1".to_owned(),
                     profile_dir: None,
-                    url: None,
                 },
                 &env,
                 None,
@@ -11223,6 +7614,7 @@ export const chromium = {{
       async newContext() {{
         return {{
           on() {{}},
+          async addInitScript() {{}},
           async close() {{
             record("closeContextStart");
             await new Promise((r) => setTimeout(r, 250));
@@ -11432,7 +7824,6 @@ while true; do sleep 0.2; done
                     mode: BrowserLaunchMode::Disposable,
                     session_key: "tight-pipe-1".to_owned(),
                     profile_dir: None,
-                    url: None,
                 },
                 &env,
                 None,
@@ -12139,7 +8530,6 @@ mod login_handover_tests {
             observed_probe.lock().unwrap().push((resolution, drained));
         }));
 
-        // 1. Seed a pending request, expire it, then trigger expiry via `handle_board_call`.
         svc.handle_board_call(
             &worker,
             &proj,
@@ -12177,226 +8567,68 @@ mod login_handover_tests {
                 "no StartReservation may be held when login_notifier runs via handle_board_call"
             );
         }
-
-        // 2. Also verify the direct `handle_board_call_reserved` path when expiry occurs AFTER the
-        //    reservation was already acquired: `handle_request_login` must drop `reservation`
-        //    BEFORE invoking `login_notifier`.
-        svc.reaper.stop();
-        clock.advance(60_000);
-        let reservation = svc.reserve_start(StartScope::Isolated, Some(1), Some(worker_id), Some(1));
-        svc.handle_board_call_reserved(
-            &worker,
-            &proj,
-            1,
-            None,
-            reservation,
-            &|| true,
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Authenticated,
-                action: BrowserAction::RequestLogin {
-                    url: "https://third.example.test/login".to_owned(),
-                    reason: "Third login request expires second inside reserved path".to_owned(),
-                },
-            },
-        )
-        .unwrap();
-
-        let log = observed_drained.lock().unwrap();
-        assert_eq!(log.len(), 2, "expiry notifier must have run again on reserved path: {log:?}");
-        assert_eq!(
-            log[1],
-            (LoginResolution::Expired, true),
-            "handle_request_login must drop StartReservation before invoking login_notifier"
-        );
     }
 
     #[test]
-    fn auth_snapshots_have_strictly_monotonic_updated_at_and_serialized_concurrent_open_dismiss() {
-        let tmp = tempfile::tempdir().unwrap();
-        let browser_root = tmp.path().join("browser");
-        let clock = Arc::new(cf_base::time::ManualClock::at(500_000));
-        let (mock, mock_state) = MockEngine::new();
-        let env = Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "Terminal")]);
-        let identity = test_identity("macos");
-        let svc = Arc::new(
-            BrowserService::with_engine(Arc::new(mock))
-                .with_env(env.clone())
-                .with_browser_root(browser_root)
-                .with_clock(Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>)
-                .with_login_request_ttl(Duration::from_secs(900))
-                .with_host_os("macos")
-                .with_host_label("mono-host"),
-        );
-        let proj = test_project(1, "demo");
-        let worker = test_worker(10, proj.id, "w1", Some(1));
-        let mut auth_rx = svc.subscribe_auth();
+    fn a_newer_snapshot_always_has_a_newer_time_and_never_brings_a_dismissed_request_back() {
+        let host = MockHost::new();
+        let (w1, ..) = team();
+        let mut changes = host.svc.subscribe_auth();
+        let is_newer_or_same = |before: &BrowserAuthSessionView, after: &BrowserAuthSessionView| {
+            before.updated_at_ms < after.updated_at_ms || before == after
+        };
+        let dismiss = |id: &str| HostRequest::BrowserLoginDismiss { request_id: id.to_owned() };
 
-        // Part A: Rapid same-millisecond mutations with ManualClock held completely constant must
-        // yield strictly increasing `updated_at_ms` across every mutation and broadcast!
-        let mut prev_ts = svc.current_auth_status().updated_at_ms;
-        for (url, reason) in [
-            ("https://alpha.example.test/a", "First"),
-            ("https://alpha.example.test/a2", "Update"),
-            ("https://beta.example.test/b", "Second"),
-        ] {
-            svc.handle_board_call(
-                &worker,
-                &proj,
-                BoardCall::BrowserRun {
-                    target: BrowserTarget::Authenticated,
-                    action: BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() },
-                },
-            )
-            .unwrap();
-            let ev = auth_rx.try_recv().expect("RequestLogin must broadcast");
-            assert!(ev.updated_at_ms > prev_ts, "expected strictly monotonic ts: {} > {}", ev.updated_at_ms, prev_ts);
-            prev_ts = ev.updated_at_ms;
+        // The clock stands still: many changes within one millisecond.
+        for url in ["https://alpha.example.test/a", "https://alpha.example.test/a2", "https://beta.example.test/b"] {
+            host.ask_for_login(&w1, url);
         }
-
-        let alpha_id = svc
-            .current_auth_status()
-            .pending_login_requests
-            .iter()
-            .find(|r| r.origin == "https://alpha.example.test")
-            .unwrap()
-            .id
-            .clone();
-        for req in [
-            HostRequest::BrowserLoginDismiss { request_id: alpha_id },
-            HostRequest::BrowserAuthOpen { url: Some("https://beta.example.test/b".to_owned()), focus_if_open: false },
-            HostRequest::BrowserAuthResume,
-            HostRequest::BrowserAuthStop,
+        let mut last = host.status();
+        for request in [
+            dismiss("login-1"),
+            HostRequest::BrowserAuthOpen { request_id: None },
             HostRequest::BrowserAuthClear,
+            HostRequest::BrowserAuthStop,
         ] {
-            let resp = svc.handle_host_request(req, &identity, &env, None);
-            let HostResponse::BrowserAuth { session } = resp else {
-                panic!("expected BrowserAuth response, got {resp:?}");
-            };
-            let ev = auth_rx.try_recv().expect("auth mutation must broadcast");
-            assert_eq!(session.updated_at_ms, ev.updated_at_ms);
-            assert!(
-                ev.updated_at_ms > prev_ts,
-                "same-ms auth mutation must strictly advance updated_at_ms: {} > {}",
-                ev.updated_at_ms,
-                prev_ts
-            );
-            prev_ts = ev.updated_at_ms;
+            let answer = host.owner(request.clone());
+            assert!(is_newer_or_same(&last, &answer), "{request:?}: {last:?} {answer:?}");
+            last = answer;
         }
 
-        // Part B: Deterministic concurrent BrowserAuthOpen + BrowserLoginDismiss interleaving:
-        // pause Open right after `install_manual_session` drops `auth_op_lock` (before publishing),
-        // run Dismiss to empty `pending_login_requests`, then release publication and verify BOTH
-        // responses and ALL broadcasts serialize in non-decreasing `updated_at_ms` order with the
-        // fresh empty pending list (never resurrecting the dismissed request).
-        svc.handle_board_call(
-            &worker,
-            &proj,
-            BoardCall::BrowserRun {
-                target: BrowserTarget::Authenticated,
-                action: BrowserAction::RequestLogin {
-                    url: "https://race.example.test/login".to_owned(),
-                    reason: "Race test".to_owned(),
-                },
-            },
-        )
-        .unwrap();
-        while auth_rx.try_recv().is_ok() {}
-        let race_req_id = svc.current_auth_status().pending_login_requests[0].id.clone();
-
-        let (entered_start_tx, entered_start_rx) = std::sync::mpsc::channel::<()>();
-        let (release_start_tx, release_start_rx) = std::sync::mpsc::channel::<()>();
-        let release_start_rx = Arc::new(Mutex::new(release_start_rx));
-        *mock_state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
-            if launch.mode == BrowserLaunchMode::ManualOnly {
-                let _ = entered_start_tx.send(());
-                let _ = release_start_rx.lock().unwrap().recv();
-            }
-        }));
-
-        let svc_open = Arc::clone(&svc);
-        let id_open = identity.clone();
-        let env_open = env.clone();
-        let open_handle = std::thread::spawn(move || {
-            svc_open.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://race.example.test/login".to_owned()),
-                    focus_if_open: false,
-                },
-                &id_open,
-                &env_open,
-                None,
-            )
-        });
-
-        entered_start_rx.recv_timeout(Duration::from_secs(5)).expect("BrowserAuthOpen must reach start_in_env");
-        *mock_state.start_hook.lock().unwrap() = None;
-
-        // Hold `auth_publish_lock` before releasing `start_in_env` so Open completes
-        // `install_manual_session`, drops `auth_op_lock`, and pauses right before publishing!
-        let publish_guard = svc.core.auth_publish_lock.lock().unwrap();
-        release_start_tx.send(()).unwrap();
-        // Acquiring & dropping `auth_op_lock` deterministically proves Open finished installing
-        // the manual session and exited `_auth_guard`.
-        drop(svc.core.auth_op_lock.lock().unwrap());
-
-        let svc_dismiss = Arc::clone(&svc);
-        let id_dismiss = identity.clone();
-        let env_dismiss = env.clone();
-        let dismiss_handle = std::thread::spawn(move || {
-            svc_dismiss.handle_host_request(
-                HostRequest::BrowserLoginDismiss { request_id: race_req_id },
-                &id_dismiss,
-                &env_dismiss,
-                None,
-            )
-        });
-
-        // Wait until Dismiss has mutated `auth.entry` (removing the pending request) and reached
-        // `publish_auth_changed`.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !svc.current_auth_status().pending_login_requests.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "Dismiss must remove pending request without blocking");
-            std::thread::yield_now();
-        }
-
-        // Release publication so both Open and Dismiss serialize fresh snapshots on `auth_events`.
-        drop(publish_guard);
-
-        let open_resp = open_handle.join().unwrap();
-        let dismiss_resp = dismiss_handle.join().unwrap();
-        let HostResponse::BrowserAuth { session: open_session } = open_resp else {
-            panic!("expected BrowserAuth from Open, got {open_resp:?}");
+        // The owner opens a request in one window while another window dismisses it. Both changes are
+        // made before the first of them can be published.
+        host.ask_for_login(&w1, "https://race.example.test/login");
+        let (gate, starting, open) = Gate::new();
+        *host.state.start_hook.lock().unwrap() = Some(gate.hook(BrowserLaunchMode::Standing));
+        let in_window = |request: HostRequest| {
+            let (svc, env) = (Arc::clone(&host.svc), host.env.clone());
+            std::thread::spawn(move || svc.handle_host_request(request, &test_identity("macos"), &env, None))
         };
-        let HostResponse::BrowserAuth { session: dismiss_session } = dismiss_resp else {
-            panic!("expected BrowserAuth from Dismiss, got {dismiss_resp:?}");
-        };
-
-        assert_eq!(open_session.state, BrowserAuthState::AwaitingLogin);
-        assert!(
-            open_session.pending_login_requests.is_empty(),
-            "Open response must return fresh post-dismiss snapshot: {open_session:?}"
-        );
-        assert_eq!(dismiss_session.state, BrowserAuthState::AwaitingLogin);
-        assert!(dismiss_session.pending_login_requests.is_empty());
-
-        let mut events = Vec::new();
-        while let Ok(ev) = auth_rx.try_recv() {
-            events.push(ev);
+        let opened = in_window(HostRequest::BrowserAuthOpen { request_id: Some("login-3".to_owned()) });
+        starting.recv_timeout(SOON).unwrap();
+        let publishing = host.svc.core.auth_publish_lock.lock().unwrap();
+        open.send(()).unwrap();
+        drop(host.svc.core.auth_op_lock.lock().unwrap());
+        let mut before_dismissal = Vec::new();
+        while let Ok(change) = changes.try_recv() {
+            before_dismissal.push(change);
         }
-        assert_eq!(events.len(), 2, "both Open and Dismiss must publish serialized snapshots: {events:?}");
-        assert!(
-            events[0].updated_at_ms <= events[1].updated_at_ms,
-            "broadcast snapshots must be ordered monotonically: {} <= {}",
-            events[0].updated_at_ms,
-            events[1].updated_at_ms
-        );
-        for ev in &events {
-            assert_eq!(ev.state, BrowserAuthState::AwaitingLogin);
-            assert!(
-                ev.pending_login_requests.is_empty(),
-                "stale pre-dismiss pending request must NEVER overwrite empty list: {ev:?}"
-            );
+        let dismissed = in_window(dismiss("login-3"));
+        wait_until("the dismissal", || host.status().pending_login_requests.is_empty());
+        drop(publishing);
+        for answer in [opened, dismissed] {
+            let HostResponse::BrowserAuth { session } = answer.join().unwrap() else { panic!("refused") };
+            assert!(session.browser_running && session.pending_login_requests.is_empty(), "{session:?}");
         }
+
+        let mut published = before_dismissal;
+        let first_after_dismissal = published.len();
+        while let Ok(change) = changes.try_recv() {
+            published.push(change);
+        }
+        assert!(published.windows(2).all(|two| is_newer_or_same(&two[0], &two[1])));
+        assert!(published.len() > first_after_dismissal);
+        assert!(published[first_after_dismissal..].iter().all(|change| change.pending_login_requests.is_empty()));
     }
 
     #[test]
@@ -12695,6 +8927,36 @@ mod login_handover_tests {
                 }
             }
 
+            /// A Mac with a desktop.
+            fn new(clock: Arc<dyn cf_base::time::Clock>, ttl: Duration) -> Self {
+                Self::new_with(clock, ttl, "macos", Vec::new())
+            }
+
+            /// What a person at this host asks for.
+            fn owner(&self, request: HostRequest) -> BrowserAuthSessionView {
+                match self.browser.handle_host_request(request, &self.identity, &self.env, None) {
+                    HostResponse::BrowserAuth { session } => session,
+                    other => panic!("expected BrowserAuth, got {other:?}"),
+                }
+            }
+
+            /// What the run of `grant` does in a browser.
+            fn browse(&self, grant: &str, target: BrowserTarget, action: BrowserAction) -> BrowserActionResult {
+                match self.rt.handle(Some(grant), None, None, None, BoardCall::BrowserRun { target, action }) {
+                    Ok(BoardReply::BrowserAction { result }) if result.ok => result,
+                    other => panic!("expected an ok BrowserAction, got {other:?}"),
+                }
+            }
+
+            fn request_login(&self, grant: &str, url: &str, reason: &str) -> BrowserActionResult {
+                let action = BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() };
+                self.browse(grant, BrowserTarget::Authenticated, action)
+            }
+
+            fn notes_of(&self, member: &Member, task: &cf_ledger::Task) -> Vec<String> {
+                self.board_notes_for(member.project_id, member.id, Some(task.id))
+            }
+
             fn active_grant(&self, member_id: i64, task_id: Option<i64>) -> String {
                 let conn = rusqlite::Connection::open(&self.ledger_path).unwrap();
                 match task_id {
@@ -12729,769 +8991,21 @@ mod login_handover_tests {
             }
         }
 
+        /// Waits for a published state that is `wanted`.
+        async fn published(
+            changes: &mut tokio::sync::broadcast::Receiver<BrowserAuthSessionView>,
+            wanted: impl Fn(&BrowserAuthSessionView) -> bool,
+        ) {
+            let seen = async { while !wanted(&changes.recv().await.unwrap()) {} };
+            tokio::time::timeout(SOON, seen).await.expect("the change was not published");
+        }
+
         impl Drop for HandoverBoardFixture {
             fn drop(&mut self) {
                 self.rt.closing();
                 self.rt.closed();
                 let _ = self.browser.stop_all_sessions();
             }
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_handover_merges_cross_project_wakes_all_keeps_distinct_origins_and_isolated_moving() {
-            let clock = Arc::new(ManualClock::at(100_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "macos",
-                Vec::new(),
-            );
-            let mut auth_rx = fx.browser.subscribe_auth();
-
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
-
-            // 1. Seed an authenticated profile and have w1 hold ControlledPersistent while w4 holds
-            //    an independent Isolated disposable session.
-            assert!(matches!(
-                fx.browser.handle_host_request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }, &fx.identity, &fx.env, None),
-                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
-            ));
-            assert!(matches!(
-                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None),
-                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::Authenticated
-            ));
-            while auth_rx.try_recv().is_ok() {}
-
-            let w4_open = fx
-                .rt
-                .handle(
-                    Some(&g_w4),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Isolated,
-                        action: BrowserAction::Open {
-                            url: "http://127.0.0.1:4100/work".to_owned(),
-                            viewport: None,
-                            color_scheme: None,
-                        },
-                    },
-                )
-                .unwrap();
-            let BoardReply::BrowserAction { result: w4_res } = w4_open else { panic!("expected BrowserAction") };
-            let iso_title_before = w4_res.title.clone();
-
-            // Saved session reuse works seamlessly for w1.
-            let w1_auth = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                )
-                .unwrap();
-            assert!(matches!(w1_auth, BoardReply::BrowserAction { result } if result.ok));
-            let closes_before = fx.mock_state.closes.load(Ordering::SeqCst);
-
-            // 2. w1 calls RequestLogin -> cleanly yields ONLY w1's ControlledPersistent session,
-            //    keeps w4's Isolated session untouched, registers pending request, broadcasts!
-            let req1 = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "HTTPS://APP.Example.COM:443/login?next=/dashboard".to_owned(),
-                            reason: "Session expired\nneed staging sign-in".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            let BoardReply::BrowserAction { result: req1_res } = req1 else { panic!("expected BrowserAction") };
-            assert!(req1_res.ok);
-            assert_eq!(req1_res.target, BrowserTarget::Authenticated);
-            assert_eq!(req1_res.url.as_deref(), Some("https://app.example.com"));
-            assert!(req1_res.observation.contains("https://app.example.com"));
-            assert_eq!(
-                fx.mock_state.closes.load(Ordering::SeqCst),
-                closes_before + 1,
-                "RequestLogin must cleanly yield the requester's own ControlledPersistent session"
-            );
-            // w4's Isolated session is completely untouched and reuses the exact same session!
-            let w4_still = fx
-                .rt
-                .handle(
-                    Some(&g_w4),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-                )
-                .unwrap();
-            let BoardReply::BrowserAction { result: w4_after } = w4_still else { panic!("expected BrowserAction") };
-            assert_eq!(w4_after.title, iso_title_before, "Isolated session must not be closed by RequestLogin");
-
-            let ev1 = auth_rx.try_recv().expect("RequestLogin must broadcast BrowserAuthChanged");
-            assert_eq!(ev1.pending_login_requests.len(), 1);
-            assert_eq!(ev1.pending_login_requests[0].host_label, "TestHost");
-            assert_eq!(ev1.pending_login_requests[0].origin, "https://app.example.com");
-            assert_eq!(ev1.pending_login_requests[0].requesters.len(), 1);
-            assert_eq!(ev1.pending_login_requests[0].requesters[0].reason, "Session expired need staging sign-in");
-            assert_eq!(
-                ev1.pending_login_requests[0].requesters[0].task_id,
-                Some(cf_proto::board::task_label(fx.t1_a.id))
-            );
-
-            // 3. Repeat from w1 (same project incarnation + member + task) dedups and updates reason/TTL.
-            clock.advance(5_000);
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Isolated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://app.example.com/login-v2".to_owned(),
-                            reason: "Updated staging login reason".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            let ev_dedup = auth_rx.try_recv().expect("repeat RequestLogin must broadcast updated snapshot");
-            assert_eq!(ev_dedup.pending_login_requests.len(), 1);
-            assert_eq!(ev_dedup.pending_login_requests[0].requesters.len(), 1);
-            assert_eq!(ev_dedup.pending_login_requests[0].requesters[0].reason, "Updated staging login reason");
-            assert_eq!(ev_dedup.pending_login_requests[0].expires_at_ms, 105_000 + 900_000);
-
-            // 4. While w1's auto-opened manual sign-in is active (`AwaitingLogin`), ALL authenticated
-            //    agent automation across projects (including w3) MUST stay suspended, AND cross-project
-            //    equivalent RequestLogin from w2 merges cleanly WITHOUT interrupting or relaunching!
-            let w3_suspended = fx
-                .rt
-                .handle(
-                    Some(&g_w3),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                )
-                .unwrap_err();
-            assert!(
-                w3_suspended.to_string().contains("suspended"),
-                "authenticated automation must be suspended while auto-opened sign-in is active: {w3_suspended}"
-            );
-            let manual_starts_before =
-                fx.mock_state.starts.lock().unwrap().iter().filter(|l| l.mode == BrowserLaunchMode::ManualOnly).count();
-            let closes_before_merge = fx.mock_state.closes.load(Ordering::SeqCst);
-
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w2),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://app.example.com/settings".to_owned(),
-                            reason: "Need staging login from proj-b".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                fx.mock_state.closes.load(Ordering::SeqCst),
-                closes_before_merge,
-                "duplicate/merged RequestLogin must NEVER close the active manual sign-in browser"
-            );
-            assert_eq!(
-                fx.mock_state.starts.lock().unwrap().iter().filter(|l| l.mode == BrowserLaunchMode::ManualOnly).count(),
-                manual_starts_before,
-                "duplicate/merged RequestLogin must NEVER relaunch an already-active sign-in browser"
-            );
-            let ev_merged = auth_rx.try_recv().expect("cross-project merge must broadcast");
-            assert_eq!(ev_merged.state, BrowserAuthState::AwaitingLogin);
-            assert_eq!(ev_merged.active_login_origin.as_deref(), Some("https://app.example.com"));
-            assert_eq!(ev_merged.pending_login_requests.len(), 1);
-            assert_eq!(ev_merged.pending_login_requests[0].requesters.len(), 2);
-            assert_eq!(ev_merged.pending_login_requests[0].requesters[0].project_slug, "proj-a");
-            assert_eq!(ev_merged.pending_login_requests[0].requesters[1].project_slug, "proj-b");
-
-            // 5. Distinct origin from w3 stays SEPARATE and NEVER interrupts w1's active sign-in!
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w3),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://billing.example.org/signin".to_owned(),
-                            reason: "Need billing portal sign-in".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            let ev_two = auth_rx.try_recv().expect("distinct origin must broadcast");
-            assert_eq!(ev_two.state, BrowserAuthState::AwaitingLogin);
-            assert_eq!(ev_two.active_login_origin.as_deref(), Some("https://app.example.com"));
-            assert_eq!(ev_two.pending_login_requests.len(), 2);
-            assert_eq!(
-                fx.mock_state.starts.lock().unwrap().iter().filter(|l| l.mode == BrowserLaunchMode::ManualOnly).count(),
-                manual_starts_before,
-                "distinct-origin RequestLogin must NEVER interrupt active sign-in for another origin"
-            );
-
-            // 6. Owner clicks `Done` (`BrowserAuthResume`) directly (without needing another Open!):
-            //    clears ONLY `https://app.example.com`, wakes BOTH w1 and w2 with verification reminder,
-            //    keeps `https://billing.example.org` pending and w4's Isolated session alive!
-            let resumed = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            let HostResponse::BrowserAuth { session: after_resume } = resumed else {
-                panic!("expected BrowserAuth on resume, got {resumed:?}");
-            };
-            assert_eq!(after_resume.state, BrowserAuthState::Authenticated);
-            assert_eq!(after_resume.active_login_origin, None);
-            assert_eq!(after_resume.pending_login_requests.len(), 1, "distinct origin must stay pending");
-            assert_eq!(after_resume.pending_login_requests[0].origin, "https://billing.example.org");
-
-            let notes_w1 = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
-            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
-            let notes_w3 = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
-            assert_eq!(notes_w1.len(), 1, "w1 must receive wake note: {notes_w1:?}");
-            assert!(
-                notes_w1[0].contains("https://app.example.com")
-                    && notes_w1[0].contains("Recheck access")
-                    && notes_w1[0].contains("verify the intended page is actually accessible via open and inspect")
-            );
-            assert_eq!(notes_w2.len(), 1, "w2 in proj-b must receive wake note: {notes_w2:?}");
-            assert!(notes_w2[0].contains("https://app.example.com") && notes_w2[0].contains("Recheck access"));
-            assert!(notes_w3.is_empty(), "w3 waiting on distinct origin must not be woken yet: {notes_w3:?}");
-
-            // w4's Isolated session STILL works throughout the entire handover!
-            let w4_final = fx
-                .rt
-                .handle(
-                    Some(&g_w4),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun { target: BrowserTarget::Isolated, action: BrowserAction::Inspect },
-                )
-                .unwrap();
-            assert!(matches!(w4_final, BoardReply::BrowserAction { result } if result.title == iso_title_before));
-
-            // 7. Owner opens without a URL (`url: None`) + Resumes -> clears remaining pending requests and wakes w3.
-            let _ = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            let resumed_all =
-                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            assert!(
-                matches!(resumed_all, HostResponse::BrowserAuth { session } if session.pending_login_requests.is_empty()),
-                "manual open without URL + resume must resolve all remaining pending login requests"
-            );
-            let notes_w3_after = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
-            assert_eq!(notes_w3_after.len(), 1, "w3 must be woken on URL-less resume: {notes_w3_after:?}");
-            assert!(notes_w3_after[0].contains("https://billing.example.org"));
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_request_expiry_reaps_automatically_and_notifies_waiting_requesters() {
-            // Part A: Deterministic ManualClock expiry.
-            let clock = Arc::new(ManualClock::at(50_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(60),
-                "macos",
-                Vec::new(),
-            );
-            let mut auth_rx = fx.browser.subscribe_auth();
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-
-            for (grant, url) in [(&g_w1, "https://exp.example.test/a"), (&g_w2, "https://exp.example.test/b")] {
-                let _ = fx
-                    .rt
-                    .handle(
-                        Some(grant),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: url.to_owned(),
-                                reason: "Need login before expiry".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-            }
-            while auth_rx.try_recv().is_ok() {}
-
-            // Just before TTL: still active, zero expiry notes.
-            clock.advance(59_999);
-            assert_eq!(fx.browser.reap_expired_login_requests(), 0);
-            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).is_empty());
-
-            // Crossing TTL: expires, broadcasts BrowserAuthChanged, informs EVERY waiting requester!
-            clock.advance(1);
-            assert_eq!(fx.browser.reap_expired_login_requests(), 1);
-            let ev = auth_rx.try_recv().expect("expiry must broadcast BrowserAuthChanged");
-            assert!(ev.pending_login_requests.is_empty());
-
-            let notes_w1 = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
-            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
-            assert_eq!(notes_w1.len(), 1);
-            assert!(
-                notes_w1[0].contains("expired before sign-in completed")
-                    && notes_w1[0].contains("do not assume access succeeded"),
-                "{notes_w1:?}"
-            );
-            assert_eq!(notes_w2.len(), 1);
-            assert!(notes_w2[0].contains("expired before sign-in completed"));
-            drop(fx);
-
-            // Part B: Real SystemClock + short TTL -> BackgroundReaper expires automatically!
-            let fx_bg = HandoverBoardFixture::new_with(
-                Arc::new(cf_base::time::SystemClock),
-                Duration::from_millis(60),
-                "macos",
-                Vec::new(),
-            );
-            let mut bg_rx = fx_bg.browser.subscribe_auth();
-            let g_bg = fx_bg.active_grant(fx_bg.w1_a.id, Some(fx_bg.t1_a.id));
-            let _ = fx_bg
-                .rt
-                .handle(
-                    Some(&g_bg),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://bg-reap.example.test/login".to_owned(),
-                            reason: "Test automatic background reaper expiry".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            let _ = bg_rx.recv().await.unwrap(); // registration broadcast
-
-            let cleared_ev = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let ev = bg_rx.recv().await.unwrap();
-                    if ev.pending_login_requests.is_empty() {
-                        return ev;
-                    }
-                }
-            })
-            .await
-            .expect("background reaper must automatically clear expired login request and broadcast");
-            assert!(cleared_ev.pending_login_requests.is_empty());
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let notes = fx_bg.board_notes_for(fx_bg.proj_a.id, fx_bg.w1_a.id, Some(fx_bg.t1_a.id));
-                if !notes.is_empty() {
-                    assert!(notes[0].contains("expired before sign-in completed"));
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "background reaper must deliver expiry board note");
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_request_dismiss_and_clear_broadcast_and_notify_requesters() {
-            let clock = Arc::new(ManualClock::at(20_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "macos",
-                Vec::new(),
-            );
-            let mut auth_rx = fx.browser.subscribe_auth();
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-
-            // Empty request_id -> invalid-request.
-            let bad = fx.browser.handle_host_request(
-                HostRequest::BrowserLoginDismiss { request_id: "   ".to_owned() },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(matches!(bad, HostResponse::Error { ref code, .. } if code == "invalid-request"), "{bad:?}");
-
-            // Register two distinct origins (w1 + w2 share origin A; w3 holds origin B).
-            for (grant, url) in [
-                (&g_w1, "https://alpha.example.test/login"),
-                (&g_w2, "https://alpha.example.test/sso"),
-                (&g_w3, "https://beta.example.test/login"),
-            ] {
-                let _ = fx
-                    .rt
-                    .handle(
-                        Some(grant),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: url.to_owned(),
-                                reason: "Need portal sign-in".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-            }
-            while auth_rx.try_recv().is_ok() {}
-
-            let pending = fx.browser.current_auth_status().pending_login_requests;
-            assert_eq!(pending.len(), 2);
-            let alpha_id = pending.iter().find(|r| r.origin == "https://alpha.example.test").unwrap().id.clone();
-
-            // Dismiss origin A -> clears immediately, broadcasts, notifies BOTH w1 and w2; keeps origin B.
-            let dismissed = fx.browser.handle_host_request(
-                HostRequest::BrowserLoginDismiss { request_id: alpha_id.clone() },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            let HostResponse::BrowserAuth { session } = dismissed else {
-                panic!("expected BrowserAuth on dismiss, got {dismissed:?}");
-            };
-            assert_eq!(session.pending_login_requests.len(), 1);
-            assert_eq!(session.pending_login_requests[0].origin, "https://beta.example.test");
-            let ev_dismiss = auth_rx.try_recv().expect("dismiss must broadcast BrowserAuthChanged");
-            assert_eq!(ev_dismiss.pending_login_requests.len(), 1);
-
-            for (proj_id, member_id, task_id) in
-                [(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)), (fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id))]
-            {
-                let notes = fx.board_notes_for(proj_id, member_id, task_id);
-                assert_eq!(notes.len(), 1);
-                assert!(
-                    notes[0].contains("https://alpha.example.test")
-                        && notes[0].contains("was dismissed")
-                        && notes[0].contains("do not assume access succeeded"),
-                    "{notes:?}"
-                );
-            }
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id)).is_empty());
-
-            // Repeating dismiss for same ID is idempotent (no error, no duplicate notes, no broadcast).
-            let again = fx.browser.handle_host_request(
-                HostRequest::BrowserLoginDismiss { request_id: alpha_id },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(matches!(again, HostResponse::BrowserAuth { .. }));
-            assert!(auth_rx.try_recv().is_err(), "idempotent dismiss must not emit duplicate broadcast");
-            assert_eq!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).len(), 1);
-
-            // BrowserAuthClear clears remaining origin B, broadcasts, and notifies w3.
-            let cleared = fx.browser.handle_host_request(HostRequest::BrowserAuthClear, &fx.identity, &fx.env, None);
-            assert!(
-                matches!(cleared, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Idle && session.pending_login_requests.is_empty()),
-                "{cleared:?}"
-            );
-            let ev_clear = auth_rx.try_recv().expect("BrowserAuthClear must broadcast BrowserAuthChanged");
-            assert!(ev_clear.pending_login_requests.is_empty());
-            let notes_w3 = fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id));
-            assert_eq!(notes_w3.len(), 1);
-            assert!(
-                notes_w3[0].contains("https://beta.example.test")
-                    && notes_w3[0].contains("was cleared")
-                    && notes_w3[0].contains("do not assume access succeeded"),
-                "{notes_w3:?}"
-            );
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_handover_remote_headless_linux_with_fake_xvnc_opens_url_and_wakes_requester() {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let tmp_bin = tempfile::tempdir().unwrap();
-            let fake_xvnc = tmp_bin.path().join("fake-xvnc.sh");
-            std::fs::write(
-                &fake_xvnc,
-                "#!/bin/sh\nsock=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-rfbunixpath\" ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$sock\" ]; then\n  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4); time.sleep(30)' \"$sock\" &\nfi\nexec sleep 30\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-            let clock = Arc::new(ManualClock::at(30_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "linux",
-                vec![("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().into_owned())],
-            );
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-
-            // 1. Agent calls RequestLogin on headless Linux with Xvnc installed -> succeeds!
-            let requested = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://remote-sso.example.test/login".to_owned(),
-                            reason: "Need headless remote SSO sign-in".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            assert!(matches!(requested, BoardReply::BrowserAction { result } if result.ok));
-            let status = fx.browser.current_auth_status();
-            assert!(status.interactive_viewer_available);
-            assert_eq!(status.pending_login_requests.len(), 1);
-            assert_eq!(status.pending_login_requests[0].url, "https://remote-sso.example.test/login");
-
-            // 2. Owner opens ManualOnly directly to requested URL on headless Linux Xvnc display!
-            let opened = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://remote-sso.example.test/login".to_owned()),
-                    focus_if_open: false,
-                },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(
-                matches!(opened, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin),
-                "{opened:?}"
-            );
-            {
-                let starts = fx.mock_state.starts.lock().unwrap();
-                let manual_launch = starts.iter().find(|l| l.mode == BrowserLaunchMode::ManualOnly).unwrap();
-                assert_eq!(manual_launch.url.as_deref(), Some("https://remote-sso.example.test/login"));
-            }
-
-            // 3. Owner completes sign-in -> BrowserAuthResume clears request & wakes w1!
-            let resumed = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            assert!(
-                matches!(resumed, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty()),
-                "{resumed:?}"
-            );
-            let notes = fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id));
-            assert_eq!(notes.len(), 1);
-            assert!(notes[0].contains("https://remote-sso.example.test") && notes[0].contains("Recheck access"));
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_requests_are_cleaned_up_on_lifecycle_events() {
-            let clock = Arc::new(ManualClock::at(40_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "macos",
-                Vec::new(),
-            );
-            let mut auth_rx = fx.browser.subscribe_auth();
-
-            // 1. Stale requester cleanup on TaskCancel (zero wake notes, broadcasts removal!).
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://cancel.example.test/login".to_owned(),
-                            reason: "Wait for cancel cleanup".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            while auth_rx.try_recv().is_ok() {}
-            fx.rt
-                .handle(
-                    None,
-                    Some(&fx.proj_a.slug),
-                    None,
-                    None,
-                    BoardCall::TaskCancel {
-                        task_id: cf_proto::board::task_label(fx.t1_a.id),
-                        reason: Some("no longer needed".to_owned()),
-                    },
-                )
-                .unwrap();
-            let after_cancel = fx.browser.current_auth_status();
-            assert!(after_cancel.pending_login_requests.is_empty());
-            assert_ne!(
-                after_cancel.state,
-                BrowserAuthState::AwaitingLogin,
-                "cancelling last requester must tear down auto-opened browser and end host pause: {after_cancel:?}"
-            );
-            assert!(auth_rx.try_recv().is_ok(), "TaskCancel cleanup must broadcast BrowserAuthChanged");
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).is_empty());
-
-            // 2. Stale requester cleanup on TaskAccept (zero wake notes, tears down auto-opened browser!).
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w3),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://accept.example.test/login".to_owned(),
-                            reason: "Wait for accept cleanup".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            // Finish task 3 so it can be accepted cleanly.
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w3),
-                    None,
-                    None,
-                    None,
-                    BoardCall::TaskFinish {
-                        task_id: Some(cf_proto::board::task_label(fx.t3_a.id)),
-                        result: "Done without login".to_owned(),
-                        outcome: None,
-                        memory: None,
-                    },
-                )
-                .unwrap();
-            while auth_rx.try_recv().is_ok() {}
-            fx.rt
-                .handle(
-                    None,
-                    Some(&fx.proj_a.slug),
-                    None,
-                    None,
-                    BoardCall::TaskAccept { task_id: cf_proto::board::task_label(fx.t3_a.id), outcome: None },
-                )
-                .unwrap();
-            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
-            assert_ne!(
-                fx.browser.current_auth_status().state,
-                BrowserAuthState::AwaitingLogin,
-                "accepting last requester must tear down auto-opened browser"
-            );
-            assert!(auth_rx.try_recv().is_ok(), "TaskAccept cleanup must broadcast BrowserAuthChanged");
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w3_a.id, Some(fx.t3_a.id)).is_empty());
-
-            // 2b. Stale requester cleanup on MemberStop (zero wake notes!).
-            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w4),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://member-stop.example.test/login".to_owned(),
-                            reason: "Wait for member stop cleanup".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            while auth_rx.try_recv().is_ok() {}
-            fx.rt
-                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStop { name: "w4".to_owned() })
-                .unwrap();
-            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
-            assert!(auth_rx.try_recv().is_ok(), "MemberStop cleanup must broadcast BrowserAuthChanged");
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w4_iso.id, Some(fx.t4_iso.id)).is_empty());
-            // Restart w4 so it can request login again for the ProjectClose test below.
-            fx.rt
-                .handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::MemberStart { name: "w4".to_owned() })
-                .unwrap();
-            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
-
-            // 3. Stale requester cleanup on ProjectClose (preserves sibling project's requester!)
-            //    and ProjectArchive, then ProjectRemove!
-            for (grant, url) in [(&g_w4, "https://shared.example.test/a"), (&g_w2, "https://shared.example.test/b")] {
-                let _ = fx
-                    .rt
-                    .handle(
-                        Some(grant),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: url.to_owned(),
-                                reason: "Wait across projects".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-            }
-            assert_eq!(fx.browser.current_auth_status().pending_login_requests[0].requesters.len(), 2);
-            while auth_rx.try_recv().is_ok() {}
-
-            // Closing proj-a removes ONLY proj-a's requester, leaving proj-b's w2 pending with proj-b's URL!
-            fx.rt.handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::ProjectClose).unwrap();
-            let after_close = fx.browser.current_auth_status().pending_login_requests;
-            assert_eq!(after_close.len(), 1);
-            assert_eq!(after_close[0].requesters.len(), 1);
-            assert_eq!(after_close[0].requesters[0].project_slug, "proj-b");
-            assert_eq!(
-                after_close[0].url, "https://shared.example.test/b",
-                "surviving project's URL must replace removed project's URL"
-            );
-            assert!(auth_rx.try_recv().is_ok(), "ProjectClose cleanup must broadcast BrowserAuthChanged");
-            assert!(fx.board_notes_for(fx.proj_a.id, fx.w4_iso.id, Some(fx.t4_iso.id)).is_empty());
-
-            // Archiving proj-a succeeds cleanly (and is safe/idempotent when empty).
-            fx.rt.handle(None, Some(&fx.proj_a.slug), None, None, BoardCall::ProjectArchive).unwrap();
-            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
-
-            // Removing proj-b clears proj-b's requester and drops the now-empty request!
-            while auth_rx.try_recv().is_ok() {}
-            fx.rt.handle(None, Some(&fx.proj_b.slug), None, None, BoardCall::ProjectRemove).unwrap();
-            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
-            assert!(auth_rx.try_recv().is_ok(), "ProjectRemove cleanup must broadcast BrowserAuthChanged");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13578,114 +9092,226 @@ mod login_handover_tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn login_request_resume_resolves_only_active_manual_handover_never_second_or_saved_profile_resume() {
-            let clock = Arc::new(ManualClock::at(70_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "macos",
-                Vec::new(),
-            );
+        async fn requests_for_one_site_merge_across_projects_and_done_wakes_only_its_requesters() {
+            let clock = Arc::new(ManualClock::at(100_000));
+            let fx = HandoverBoardFixture::new(clock.clone(), Duration::from_secs(900));
             let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
             let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
+            let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
+            let isolated = fx.browse(&g_w4, BrowserTarget::Isolated, BrowserAction::Inspect).title;
+            let tab = fx.browse(&g_w1, BrowserTarget::Authenticated, BrowserAction::Inspect).tab_ref;
 
-            // 1. Register pending requests for origin A and origin B.
-            for (grant, url, reason) in [
-                (&g_w1, "https://app-a.example.test/login", "Need A"),
-                (&g_w2, "https://app-b.example.test/login", "Need B"),
-            ] {
-                fx.rt
-                    .handle(
-                        Some(grant),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() },
-                        },
-                    )
-                    .unwrap();
+            // 1. An agent asks. It gets an answer at once, and the owner sees the page and who asks.
+            let asked =
+                fx.request_login(&g_w1, "HTTPS://APP.Example.COM:443/login?next=/dashboard", "Expired\nsign in");
+            assert_eq!(asked.url.as_deref(), Some("https://app.example.com"));
+            assert!(asked.observation.contains("Sign-in requested for https://app.example.com"), "{asked:?}");
+            let shown = fx.mock_state.take_owner_log();
+            assert_eq!(shown, ["show login-1 HTTPS://APP.Example.COM:443/login?next=/dashboard"]);
+            let pending = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!((pending.len(), pending[0].requesters.len()), (1, 1));
+            assert_eq!(
+                (pending[0].host_label.as_str(), pending[0].origin.as_str()),
+                ("TestHost", "https://app.example.com")
+            );
+            assert_eq!(pending[0].requesters[0].reason, "Expired sign in");
+            assert_eq!(pending[0].requesters[0].task_id, Some(cf_proto::board::task_label(fx.t1_a.id)));
+
+            // 2. The same agent again renews its request; one of another project joins it. The page in
+            //    front stays as it is: the owner may be typing in it.
+            clock.advance(5_000);
+            fx.request_login(&g_w1, "https://app.example.com/login-v2", "Updated reason");
+            fx.request_login(&g_w2, "https://app.example.com/settings", "Settings of proj-b");
+            let pending = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!((pending.len(), pending[0].expires_at_ms), (1, 105_000 + 900_000));
+            let who: Vec<_> =
+                pending[0].requesters.iter().map(|r| (r.project_slug.as_str(), r.reason.as_str())).collect();
+            assert_eq!(who, [("proj-a", "Updated reason"), ("proj-b", "Settings of proj-b")]);
+
+            // 3. Another site is a card of its own, and opens nothing over the page in front.
+            fx.request_login(&g_w3, "https://billing.example.org/signin", "Billing portal");
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 2);
+            assert!(fx.mock_state.take_owner_log().is_empty());
+
+            // 4. Done wakes everybody who asked for that site, and nobody else.
+            let after = fx.owner(HostRequest::BrowserLoginDone { request_id: "login-1".to_owned() });
+            assert_eq!(after.state, BrowserAuthState::Ready);
+            assert_eq!(after.pending_login_requests.len(), 1);
+            assert_eq!(fx.mock_state.take_owner_log(), ["release login-1"]);
+            for notes in [fx.notes_of(&fx.w1_a, &fx.t1_a), fx.notes_of(&fx.w2_b, &fx.t2_b)] {
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].contains("https://app.example.com") && notes[0].contains("Recheck access"));
+                assert!(notes[0].contains("verify the intended page is actually accessible via open and inspect"));
             }
+            assert!(fx.notes_of(&fx.w3_a, &fx.t3_a).is_empty());
+            fx.owner(HostRequest::BrowserLoginDone { request_id: "login-2".to_owned() });
+            assert!(fx.notes_of(&fx.w3_a, &fx.t3_a)[0].contains("https://billing.example.org"));
 
-            // 2. Open A + Resume -> resolves A, keeps B pending.
-            assert!(matches!(
-                fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen { url: Some("https://app-a.example.test/login".to_owned()), focus_if_open: false },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                ),
-                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
-            ));
-            let resume1 = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            let HostResponse::BrowserAuth { session: s1 } = resume1 else {
-                panic!("expected BrowserAuth on first resume, got {resume1:?}");
-            };
-            assert_eq!(s1.state, BrowserAuthState::Authenticated);
-            assert_eq!(s1.pending_login_requests.len(), 1);
-            assert_eq!(s1.pending_login_requests[0].origin, "https://app-b.example.test");
-            assert_eq!(fx.board_notes_for(fx.proj_a.id, fx.w1_a.id, Some(fx.t1_a.id)).len(), 1);
-            assert!(fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty());
+            // 5. Nobody lost a browser or a tab on the way.
+            assert_eq!(fx.browse(&g_w4, BrowserTarget::Isolated, BrowserAction::Inspect).title, isolated);
+            assert_eq!(fx.browse(&g_w1, BrowserTarget::Authenticated, BrowserAction::Inspect).tab_ref, tab);
+            assert_eq!((fx.mock_state.browser_starts(), fx.mock_state.closes.load(Ordering::SeqCst)), (1, 0));
+        }
 
-            // 3. Second Resume WITHOUT opening manual sign-in -> MUST resolve ZERO pending requests!
-            let resume2 = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            let HostResponse::BrowserAuth { session: s2 } = resume2 else {
-                panic!("expected BrowserAuth on second resume, got {resume2:?}");
-            };
-            assert_eq!(s2.state, BrowserAuthState::Authenticated);
-            assert_eq!(
-                s2.pending_login_requests.len(),
-                1,
-                "second Resume must NOT resolve unrelated pending request B"
-            );
-            assert_eq!(s2.pending_login_requests[0].origin, "https://app-b.example.test");
-            assert!(
-                fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty(),
-                "w2 must NOT be woken by second Resume"
-            );
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_request_that_runs_out_tells_everybody_who_waits() {
+            let clock = Arc::new(ManualClock::at(50_000));
+            let fx = HandoverBoardFixture::new(clock.clone(), Duration::from_secs(60));
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+            fx.request_login(&g_w1, "https://exp.example.test/a", "Before expiry");
+            fx.request_login(&g_w2, "https://exp.example.test/b", "Before expiry");
+            fx.browser.reaper.stop();
 
-            // 4. Ordinary saved-profile Stop -> Resume (no manual Open) transitions Stopped -> Authenticated
-            //    while STILL keeping pending request B unresolved!
-            assert!(matches!(
-                fx.browser.handle_host_request(HostRequest::BrowserAuthStop, &fx.identity, &fx.env, None),
-                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::Stopped
-            ));
-            let saved_resume =
-                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            let HostResponse::BrowserAuth { session: s_saved } = saved_resume else {
-                panic!("expected BrowserAuth on saved-profile resume, got {saved_resume:?}");
-            };
-            assert_eq!(s_saved.state, BrowserAuthState::Authenticated);
-            assert_eq!(
-                s_saved.pending_login_requests.len(),
-                1,
-                "ordinary saved-profile Resume without manual Open must keep pending request B"
-            );
-            assert!(fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id)).is_empty());
+            clock.advance(59_999);
+            assert_eq!(fx.browser.reap_expired_login_requests(), 0);
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
+            assert!(fx.notes_of(&fx.w1_a, &fx.t1_a).is_empty());
 
-            // 5. Explicit URL-less BrowserAuthOpen { url: None } + Resume DOES resolve B and wake w2!
-            assert!(matches!(
-                fx.browser.handle_host_request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }, &fx.identity, &fx.env, None),
-                HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin
-            ));
-            let manual_urlless_resume =
-                fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            let HostResponse::BrowserAuth { session: s_final } = manual_urlless_resume else {
-                panic!("expected BrowserAuth on URL-less resume, got {manual_urlless_resume:?}");
-            };
-            assert_eq!(s_final.state, BrowserAuthState::Authenticated);
-            assert!(
-                s_final.pending_login_requests.is_empty(),
-                "explicit URL-less BrowserAuthOpen + Resume must resolve remaining pending requests"
+            clock.advance(1);
+            assert_eq!(fx.browser.reap_expired_login_requests(), 1);
+            published(&mut auth_rx, |view| view.pending_login_requests.is_empty()).await;
+            for notes in [fx.notes_of(&fx.w1_a, &fx.t1_a), fx.notes_of(&fx.w2_b, &fx.t2_b)] {
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].contains("expired before sign-in completed"));
+                assert!(notes[0].contains("do not assume access succeeded"));
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_expired_request_is_reaped_without_anybody_calling() {
+            let fx = HandoverBoardFixture::new(Arc::new(cf_base::time::SystemClock), Duration::from_millis(60));
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let grant = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            fx.request_login(&grant, "https://bg-reap.example.test/login", "Left alone");
+            published(&mut auth_rx, |view| view.pending_login_requests.is_empty()).await;
+            wait_until("the expiry note", || !fx.notes_of(&fx.w1_a, &fx.t1_a).is_empty());
+            assert!(fx.notes_of(&fx.w1_a, &fx.t1_a)[0].contains("expired before sign-in completed"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn dismissing_or_clearing_a_request_tells_its_requesters_once() {
+            let fx = HandoverBoardFixture::new(Arc::new(ManualClock::at(20_000)), Duration::from_secs(900));
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
+            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
+            fx.request_login(&g_w1, "https://alpha.example.test/login", "Portal");
+            fx.request_login(&g_w2, "https://alpha.example.test/sso", "Portal");
+            fx.request_login(&g_w3, "https://beta.example.test/login", "Portal");
+
+            let dismiss = HostRequest::BrowserLoginDismiss { request_id: "login-1".to_owned() };
+            let left = fx.owner(dismiss.clone()).pending_login_requests;
+            assert_eq!((left.len(), left[0].origin.as_str()), (1, "https://beta.example.test"));
+            published(&mut auth_rx, |view| view.pending_login_requests == left).await;
+            fx.owner(dismiss);
+            for notes in [fx.notes_of(&fx.w1_a, &fx.t1_a), fx.notes_of(&fx.w2_b, &fx.t2_b)] {
+                assert_eq!(notes.len(), 1, "a second Dismiss changes nothing: {notes:?}");
+                assert!(notes[0].contains("https://alpha.example.test") && notes[0].contains("was dismissed"));
+                assert!(notes[0].contains("do not assume access succeeded"));
+            }
+            assert!(fx.notes_of(&fx.w3_a, &fx.t3_a).is_empty());
+
+            let cleared = fx.owner(HostRequest::BrowserAuthClear);
+            assert_eq!(cleared.state, BrowserAuthState::Idle);
+            assert!(cleared.pending_login_requests.is_empty());
+            let notes = fx.notes_of(&fx.w3_a, &fx.t3_a);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].contains("https://beta.example.test") && notes[0].contains("was cleared"));
+            assert!(notes[0].contains("do not assume access succeeded"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_headless_linux_host_asks_on_its_own_private_display() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let bin = tempfile::tempdir().unwrap();
+            let fake_xvnc = bin.path().join("fake-xvnc.sh");
+            std::fs::write(
+                &fake_xvnc,
+                "#!/bin/sh\nsock=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-rfbunixpath\" ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$sock\" ]; then\n  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4); time.sleep(30)' \"$sock\" &\nfi\nexec sleep 30\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fx = HandoverBoardFixture::new_with(
+                Arc::new(ManualClock::at(30_000)),
+                Duration::from_secs(900),
+                "linux",
+                vec![("CF4_XVNC_BIN", fake_xvnc.to_string_lossy().into_owned())],
             );
-            let notes_w2 = fx.board_notes_for(fx.proj_b.id, fx.w2_b.id, Some(fx.t2_b.id));
-            assert_eq!(notes_w2.len(), 1);
-            assert!(notes_w2[0].contains("https://app-b.example.test"));
+            let grant = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
+
+            fx.request_login(&grant, "https://remote-sso.example.test/login", "Remote sign-in");
+            wait_until("the page", || {
+                fx.mock_state.take_owner_log() == ["show login-1 https://remote-sso.example.test/login"]
+            });
+            assert!(fx.browser.current_auth_status().interactive_viewer_available);
+            let after = fx.owner(HostRequest::BrowserLoginDone { request_id: "login-1".to_owned() });
+            assert!(after.pending_login_requests.is_empty());
+            let notes = fx.notes_of(&fx.w1_a, &fx.t1_a);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains("https://remote-sso.example.test") && notes[0].contains("Recheck access"));
+        }
+
+        /// A request ends silently with the last run that waits for it. The browser stays.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn requests_end_with_the_task_member_or_project_that_waits_for_them() {
+            let fx = HandoverBoardFixture::new(Arc::new(ManualClock::at(40_000)), Duration::from_secs(900));
+            let mut auth_rx = fx.browser.subscribe_auth();
+            let proj_a = Some(fx.proj_a.slug.as_str());
+            let board = |project: Option<&str>, call: BoardCall| fx.rt.handle(None, project, None, None, call).unwrap();
+            let grant_of = |member: &Member, task: &cf_ledger::Task| fx.active_grant(member.id, Some(task.id));
+            let g_w3 = grant_of(&fx.w3_a, &fx.t3_a);
+
+            fx.request_login(&grant_of(&fx.w1_a, &fx.t1_a), "https://cancel.example.test/login", "Task is cancelled");
+            wait_until("the page", || !fx.mock_state.take_owner_log().is_empty());
+            let t1 = cf_proto::board::task_label(fx.t1_a.id);
+            board(proj_a, BoardCall::TaskCancel { task_id: t1, reason: None });
+            published(&mut auth_rx, |view| view.pending_login_requests.is_empty()).await;
+            assert!(fx.notes_of(&fx.w1_a, &fx.t1_a).is_empty());
+            assert_eq!(fx.mock_state.take_owner_log(), ["release login-1"], "desktop agents may go on");
+
+            fx.request_login(&g_w3, "https://accept.example.test/login", "Task is accepted");
+            let t3 = cf_proto::board::task_label(fx.t3_a.id);
+            let finish = BoardCall::TaskFinish {
+                task_id: Some(t3.clone()),
+                result: "Done".to_owned(),
+                outcome: None,
+                memory: None,
+            };
+            fx.rt.handle(Some(&g_w3), None, None, None, finish).unwrap();
+            board(proj_a, BoardCall::TaskAccept { task_id: t3, outcome: None });
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(fx.notes_of(&fx.w3_a, &fx.t3_a).is_empty());
+
+            fx.request_login(&grant_of(&fx.w4_iso, &fx.t4_iso), "https://stop.example.test/login", "Member stops");
+            board(proj_a, BoardCall::MemberStop { name: "w4".to_owned() });
+            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
+            assert!(fx.notes_of(&fx.w4_iso, &fx.t4_iso).is_empty());
+            board(proj_a, BoardCall::MemberStart { name: "w4".to_owned() });
+
+            // A project that closes leaves the request of another one alone, and takes its page with it.
+            fx.request_login(&grant_of(&fx.w4_iso, &fx.t4_iso), "https://shared.example.test/a", "Both projects");
+            fx.request_login(&grant_of(&fx.w2_b, &fx.t2_b), "https://shared.example.test/b", "Both projects");
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests[0].requesters.len(), 2);
+            board(proj_a, BoardCall::ProjectClose);
+            let left = fx.browser.current_auth_status().pending_login_requests;
+            assert_eq!((left.len(), left[0].url.as_str()), (1, "https://shared.example.test/b"));
+            assert_eq!(left[0].requesters.iter().map(|r| r.project_slug.as_str()).collect::<Vec<_>>(), ["proj-b"]);
+            assert!(fx.notes_of(&fx.w4_iso, &fx.t4_iso).is_empty());
+            board(proj_a, BoardCall::ProjectArchive);
+            assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
+            board(Some(&fx.proj_b.slug), BoardCall::ProjectRemove);
+            published(&mut auth_rx, |view| view.pending_login_requests.is_empty()).await;
+
+            assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::Ready);
+            assert_eq!((fx.mock_state.browser_starts(), fx.mock_state.closes.load(Ordering::SeqCst)), (1, 0));
         }
 
         #[tokio::test]
-        async fn login_request_and_show_browser_share_the_desktop_fence_until_dismissal_or_expiry() {
+        async fn a_sign_in_page_keeps_desktop_agents_of_every_home_away_until_it_is_over() {
             let tmp = tempfile::tempdir().unwrap();
             let lock = tmp.path().join("session.lock");
             let (peer, _request) =
@@ -13698,1142 +9324,33 @@ mod login_handover_tests {
                 vec![(crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV, lock.to_string_lossy().into_owned())],
             );
             let grant = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let url = "https://login.example.test/account";
-            let request = || {
-                let action = BrowserAction::RequestLogin { url: url.to_owned(), reason: "Sign in".to_owned() };
-                let call = BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action };
-                fx.rt.handle(Some(&grant), None, None, None, call).unwrap();
-            };
-            let show = || {
-                fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen { url: Some(url.to_owned()), focus_if_open: true },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                )
-            };
+            let request = || fx.request_login(&grant, "https://login.example.test/account", "Sign in");
+            let page_shown = || wait_until("the page", || !fx.mock_state.take_owner_log().is_empty());
+            let show = HostRequest::BrowserAuthOpen { request_id: Some("login-1".to_owned()) };
 
-            // An occupied peer must prevent both launches without stranding the automatic claim.
+            // Desktop work in another home keeps the browser closed, for the agent and for the owner.
             let worker = peer.try_desktop_worker().unwrap();
-            let prior = fx.browser.current_auth_status().state;
             request();
-            let pending = fx.browser.current_auth_status();
-            assert_eq!(pending.state, prior);
-            assert!(pending.pending_login_requests[0].open_error.is_some());
-            assert!(matches!(show(), HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
+            assert!(fx.browser.current_auth_status().pending_login_requests[0].open_error.is_some());
+            let refused = fx.browser.handle_host_request(show.clone(), &fx.identity, &fx.env, None);
+            assert!(matches!(refused, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
             assert!(fx.mock_state.starts.lock().unwrap().is_empty());
             drop(worker);
 
-            assert!(
-                matches!(show(), HostResponse::BrowserAuth { session } if session.state == BrowserAuthState::AwaitingLogin)
-            );
+            fx.owner(show);
+            page_shown();
             assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
-            let dismiss = HostRequest::BrowserLoginDismiss { request_id: pending.pending_login_requests[0].id.clone() };
-            assert!(matches!(
-                fx.browser.handle_host_request(dismiss, &fx.identity, &fx.env, None),
-                HostResponse::BrowserAuth { .. }
-            ));
+            fx.owner(HostRequest::BrowserLoginDismiss { request_id: "login-1".to_owned() });
             assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
 
-            // A fresh automatic open also fences other homes, and expiry releases them.
+            // The page that an agent's request opens does the same, until the request runs out.
+            fx.mock_state.take_owner_log();
             request();
-            assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::AwaitingLogin);
+            page_shown();
             assert!(!peer.desktop_allowed() && peer.try_desktop_worker().is_none());
             clock.advance(60_000);
             fx.browser.reap_expired_login_requests();
-            assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
             assert!(peer.desktop_allowed() && peer.try_desktop_worker().is_some());
-        }
-
-        /// `m-6131` end-to-end host contract tests:
-        /// 1. `requestLogin` auto-opens `ManualOnly` directly to requested URL (`active_login_origin`).
-        /// 2. `Show browser` (`focus_if_open: true`) focuses the live manual browser without relaunching
-        ///    or interrupting, and refuses interrupting a different origin's active sign-in (`browser-auth-busy`).
-        /// 3. `Dismiss` cleanly ends an auto-opened manual session (preserving saved profile) without
-        ///    closing a manually-opened Settings browser or another origin's active sign-in.
-        /// 4. Transient auto-open failure surfaces actionable `open_error` on the pending request, and
-        ///    retrying via `Show browser` succeeds and clears `open_error`.
-        /// 5. Another agent's active `ControlledPersistent` session is NEVER closed when a second agent
-        ///    calls `requestLogin`.
-        #[tokio::test]
-        async fn request_login_auto_open_show_browser_focus_dismiss_cleanup_open_error_and_active_agent_protection() {
-            let clock = Arc::new(cf_base::time::ManualClock::at(500_000));
-            let fx = HandoverBoardFixture::new_with(
-                Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                Duration::from_secs(900),
-                "macos",
-                Vec::new(),
-            );
-            let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-            let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-            let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-
-            // 1. Auto-open failure (e.g. transient browser launch failure) registers pending request
-            //    with actionable `open_error`, then `Show browser` retries and clears `open_error`!
-            fx.mock_state.fail_next_start.store(true, Ordering::SeqCst);
-            let res_fail = fx
-                .rt
-                .handle(
-                    Some(&g_w1),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://portal.example.com/signin?next=/home".to_owned(),
-                            reason: "Sign in to portal".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            assert!(matches!(res_fail, BoardReply::BrowserAction { ref result } if result.ok));
-            let after_fail = fx.browser.current_auth_status();
-            assert_eq!(after_fail.pending_login_requests.len(), 1);
-            assert!(
-                after_fail.pending_login_requests[0].open_error.is_some(),
-                "transient auto-open failure must surface open_error on For You item: {after_fail:?}"
-            );
-            assert_ne!(after_fail.state, BrowserAuthState::AwaitingLogin);
-
-            // `Show browser` (`focus_if_open: true`) retries launch, opens browser, and clears `open_error`!
-            let starts_before_retry = fx.mock_state.starts.lock().unwrap().len();
-            let shown_retry = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://portal.example.com/signin?next=/home".to_owned()),
-                    focus_if_open: true,
-                },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            let HostResponse::BrowserAuth { session: s_retry } = shown_retry else {
-                panic!("expected BrowserAuth on Show browser retry: {shown_retry:?}");
-            };
-            assert_eq!(s_retry.state, BrowserAuthState::AwaitingLogin);
-            assert_eq!(s_retry.active_login_origin.as_deref(), Some("https://portal.example.com"));
-            assert_eq!(s_retry.pending_login_requests[0].open_error, None);
-            assert_eq!(fx.mock_state.starts.lock().unwrap().len(), starts_before_retry + 1);
-
-            // 2. Clicking `Show browser` again while already open focuses WITHOUT relaunching!
-            let focus_before = fx.mock_state.focus_calls.load(Ordering::SeqCst);
-            let starts_before_focus = fx.mock_state.starts.lock().unwrap().len();
-            let focused = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://portal.example.com/signin?next=/home".to_owned()),
-                    focus_if_open: true,
-                },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(
-                matches!(focused, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-            );
-            assert_eq!(fx.mock_state.focus_calls.load(Ordering::SeqCst), focus_before + 1);
-            assert_eq!(
-                fx.mock_state.starts.lock().unwrap().len(),
-                starts_before_focus,
-                "Show browser must focus without restarting/interrupting active sign-in"
-            );
-
-            // 3. Second origin queues cleanly; `Show browser` on origin B while origin A is active
-            //    refuses with `browser-auth-busy` instead of hijacking origin A!
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w2),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://other.example.org/login".to_owned(),
-                            reason: "Sign in to other portal".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            let hijack = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://other.example.org/login".to_owned()),
-                    focus_if_open: true,
-                },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(
-                matches!(hijack, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-                "Show browser for another origin must not interrupt active sign-in: {hijack:?}"
-            );
-
-            // 4. Dismissing origin A cleanly ends its auto-opened manual session (keeping saved profile!)
-            //    without touching origin B's pending request!
-            let portal_id = fx
-                .browser
-                .current_auth_status()
-                .pending_login_requests
-                .iter()
-                .find(|r| r.origin == "https://portal.example.com")
-                .unwrap()
-                .id
-                .clone();
-            let closes_before_dismiss = fx.mock_state.closes.load(Ordering::SeqCst);
-            let dismissed = fx.browser.handle_host_request(
-                HostRequest::BrowserLoginDismiss { request_id: portal_id },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            let HostResponse::BrowserAuth { session: s_dismissed } = dismissed else {
-                panic!("expected BrowserAuth on dismiss: {dismissed:?}");
-            };
-            assert_eq!(s_dismissed.state, BrowserAuthState::Stopped);
-            assert_eq!(s_dismissed.active_login_origin, None);
-            assert_eq!(s_dismissed.pending_login_requests.len(), 1);
-            assert_eq!(s_dismissed.pending_login_requests[0].origin, "https://other.example.org");
-            assert_eq!(
-                fx.mock_state.closes.load(Ordering::SeqCst),
-                closes_before_dismiss + 1,
-                "Dismiss must cleanly end manual session opened for that request"
-            );
-            assert!(
-                super::auth::AuthRegistry::host_profile_exists_on_disk(&fx.browser.browser_root_in(&fx.env)).unwrap(),
-                "Dismiss must keep the host-shared profile on disk"
-            );
-
-            // Complete origin B via Show browser + Done -> Authenticated!
-            let open_b = fx.browser.handle_host_request(
-                HostRequest::BrowserAuthOpen {
-                    url: Some("https://other.example.org/login".to_owned()),
-                    focus_if_open: true,
-                },
-                &fx.identity,
-                &fx.env,
-                None,
-            );
-            assert!(
-                matches!(open_b, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-            );
-            let done_b = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-            assert!(
-                matches!(done_b, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty())
-            );
-
-            // 5. While w3 holds an active ControlledPersistent session, w2 calling RequestLogin
-            //    MUST NOT close w3's active ControlledPersistent session!
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w3),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                )
-                .unwrap();
-            let closes_while_w3 = fx.mock_state.closes.load(Ordering::SeqCst);
-            let _ = fx
-                .rt
-                .handle(
-                    Some(&g_w2),
-                    None,
-                    None,
-                    None,
-                    BoardCall::BrowserRun {
-                        target: BrowserTarget::Authenticated,
-                        action: BrowserAction::RequestLogin {
-                            url: "https://third.example.net/login".to_owned(),
-                            reason: "Need third site".to_owned(),
-                        },
-                    },
-                )
-                .unwrap();
-            assert_eq!(
-                fx.mock_state.closes.load(Ordering::SeqCst),
-                closes_while_w3,
-                "RequestLogin from w2 must never close w3's active ControlledPersistent session"
-            );
-            let s_deferred = fx.browser.current_auth_status();
-            assert_eq!(s_deferred.state, BrowserAuthState::Authenticated);
-            assert_eq!(s_deferred.pending_login_requests.len(), 1);
-            assert_eq!(s_deferred.pending_login_requests[0].origin, "https://third.example.net");
-        }
-
-        /// `T-1961` regression covering Blockers #1, #3, #4, #5, and #6:
-        /// - #1: Real two-Person `HostServer` IPC connections: foreign Person B calling
-        ///   `BrowserLoginDismiss` on Person A's bound active sign-in is refused with
-        ///   `browser-auth-busy` and zero mutation; unidentified (`None`) caller also refused.
-        /// - #3: Blocked readiness probe inside `requestLogin` auto-open: atomic claim prevents a
-        ///   concurrent agent from reserving/launching `ControlledPersistent` during the probe.
-        /// - #4: Removing one of two merged requesters keeps auto-opened browser alive; removing
-        ///   the last requester tears down the auto-opened browser and frees the next queued origin;
-        ///   manual Settings browser is preserved across requester cancellation.
-        /// - #5: Blank Settings `BrowserAuthOpen { url: None }` (`UnspecifiedUrl`) + two queued
-        ///   origins refuses ambiguous `Show browser` (`focus_if_open: true`) with `browser-auth-busy`,
-        ///   while explicit Settings `Resume` resolves cleanly.
-        /// - #6: Failed yield of requester's own controlled browser STILL registers the `For You`
-        ///   pending request with `open_error` (retryable via `Show browser`), and `Dismiss`
-        ///   drain failure returns `browser-cleanup-pending` instead of discarding it.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn t1961_blocker_regressions_two_person_dismiss_atomic_claim_cleanup_blank_settings_and_yield_failure() {
-            // --- Blocker #1: Two real Person IPC connections over HostServer ---
-            {
-                let tmp = tempfile::tempdir().unwrap();
-                let sock = tmp.path().join("dismiss-owner.sock");
-                let browser_root = tmp.path().join("browser");
-                let env = Env::from_pairs([
-                    ("HOME", tmp.path().to_string_lossy().as_ref()),
-                    ("CF4_BROWSER_ROOT", browser_root.to_string_lossy().as_ref()),
-                    ("TERM_PROGRAM", "iTerm.app"),
-                    ("DISPLAY", ":99"),
-                ]);
-                let (mock, _) = MockEngine::new();
-                let browser = Arc::new(
-                    BrowserService::with_engine(Arc::new(mock))
-                        .with_env(env.clone())
-                        .with_browser_root(browser_root.clone()),
-                );
-                let proj = test_project(1, "alpha");
-                let worker = test_worker(10, proj.id, "w1", Some(1));
-
-                // Both the agent and the two IPC clients use the same mock interactive
-                // desktop. Headless Linux has its own Xvnc test.
-                let config = BoardConfig {
-                    ledger_path: tmp.path().join("board.sqlite3"),
-                    launches_root: tmp.path().join("launches"),
-                    cf4: "/usr/bin/true".into(),
-                    env: env.clone(),
-                    harnesses: Vec::new(),
-                    leftovers: Leftovers::default(),
-                    #[cfg(feature = "fault-inject")]
-                    crash_at: None,
-                };
-                let server =
-                    Arc::new(crate::HostServer::new(&sock).with_browser(Arc::clone(&browser)).with_board(config));
-                let shutdown = server.shutdown_handle();
-                let run_srv = Arc::clone(&server);
-                let srv_task = tokio::spawn(async move { run_srv.run().await });
-                for _ in 0..100 {
-                    if sock.exists() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-
-                // Register + auto-open a login request.
-                browser
-                    .handle_board_call(
-                        &worker,
-                        &proj,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://secure.example.test/login".to_owned(),
-                                reason: "Owner login needed".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-                let req_id = browser.current_auth_status().pending_login_requests[0].id.clone();
-
-                let (person_a, _) = crate::HostClient::connect(&sock, "ui-window-a").await.unwrap();
-                let (person_b, _) = crate::HostClient::connect(&sock, "ui-window-b").await.unwrap();
-
-                // Person A binds ownership of the active sign-in via `Show browser` (`focus_if_open: true`).
-                let bound = person_a
-                    .request(HostRequest::BrowserAuthOpen {
-                        url: Some("https://secure.example.test/login".to_owned()),
-                        focus_if_open: true,
-                    })
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(bound, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-                );
-
-                // Person B calling `BrowserLoginDismiss` MUST be refused with `browser-auth-busy`
-                // and MUST NOT remove the pending request or tear down Person A's sign-in!
-                let b_dismiss =
-                    person_b.request(HostRequest::BrowserLoginDismiss { request_id: req_id.clone() }).await.unwrap();
-                assert!(
-                    matches!(b_dismiss, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-                    "foreign Person connection must not dismiss Person A's bound sign-in: {b_dismiss:?}"
-                );
-                let after_b = browser.current_auth_status();
-                assert_eq!(after_b.state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(after_b.pending_login_requests.len(), 1);
-                assert_eq!(after_b.pending_login_requests[0].id, req_id);
-
-                // Direct unidentified (`None`) caller is ALSO refused while bound to Person A!
-                let anon_dismiss = browser.handle_host_request(
-                    HostRequest::BrowserLoginDismiss { request_id: req_id.clone() },
-                    &test_identity("macos"),
-                    &env,
-                    None,
-                );
-                assert!(
-                    matches!(anon_dismiss, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-                    "missing owner identity must be refused for bound session: {anon_dismiss:?}"
-                );
-
-                // Person A (the owning window) CAN dismiss cleanly and tears down the browser.
-                let a_dismiss =
-                    person_a.request(HostRequest::BrowserLoginDismiss { request_id: req_id }).await.unwrap();
-                assert!(
-                    matches!(a_dismiss, HostResponse::BrowserAuth { ref session } if session.pending_login_requests.is_empty() && session.state != BrowserAuthState::AwaitingLogin),
-                    "{a_dismiss:?}"
-                );
-
-                drop(person_a);
-                drop(person_b);
-                let _ = shutdown.send(true);
-                let _ = srv_task.await;
-            }
-
-            // --- Blocker #3: Atomic claim during blocked readiness probe ---
-            {
-                let clock = Arc::new(cf_base::time::ManualClock::at(600_000));
-                let fx = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-                let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-                // Reach Authenticated state first so w2 could otherwise start ControlledPersistent.
-                let _ = fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                let _ = fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-                assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::Authenticated);
-
-                let (entered_probe_tx, entered_probe_rx) = std::sync::mpsc::channel::<()>();
-                let (release_probe_tx, release_probe_rx) = std::sync::mpsc::channel::<()>();
-                let entered_probe_tx = Arc::new(Mutex::new(Some(entered_probe_tx)));
-                let release_probe_rx = Arc::new(Mutex::new(release_probe_rx));
-                *fx.mock_state.probe_hook.lock().unwrap() = Some(Arc::new(move || {
-                    if let Some(tx) = entered_probe_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                        let _ = release_probe_rx.lock().unwrap().recv();
-                    }
-                }));
-
-                let rt_w1 = Arc::clone(&fx.rt);
-                let g1 = g_w1.clone();
-                let t_w1 = std::thread::spawn(move || {
-                    rt_w1.handle(
-                        Some(&g1),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://atomic.example.test/login".to_owned(),
-                                reason: "Probe race".to_owned(),
-                            },
-                        },
-                    )
-                });
-
-                entered_probe_rx.recv_timeout(Duration::from_secs(5)).expect("w1 must reach blocked probe");
-
-                // While w1 is paused inside `persistent_runtime_ready`, w2 attempts Authenticated
-                // Inspect: MUST be refused as suspended (never launching ControlledPersistent!).
-                let starts_before_w2 = fx.mock_state.starts.lock().unwrap().len();
-                let w2_err = fx
-                    .rt
-                    .handle(
-                        Some(&g_w2),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                    )
-                    .unwrap_err();
-                assert!(
-                    w2_err.to_string().contains("suspended"),
-                    "concurrent agent must be refused while auto-open claim is probing: {w2_err}"
-                );
-                assert_eq!(fx.mock_state.starts.lock().unwrap().len(), starts_before_w2);
-
-                *fx.mock_state.probe_hook.lock().unwrap() = None;
-                release_probe_tx.send(()).unwrap();
-                t_w1.join().unwrap().unwrap();
-                assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::AwaitingLogin);
-            }
-
-            // --- Blocker #4, #5, #6: Merged cancel preservation + last-requester teardown + next origin,
-            //     blank Settings refusal of ambiguous Show, failed yield preservation, and Dismiss drain error ---
-            {
-                let clock = Arc::new(cf_base::time::ManualClock::at(700_000));
-                let fx = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-                let g_w2 = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-                let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-
-                // #4: Merged origin A (w1 + w2) + queued origin B (w3).
-                for (grant, url, reason) in [
-                    (&g_w1, "https://merged.example.test/a", "Need merged A"),
-                    (&g_w2, "https://merged.example.test/b", "Also need merged A"),
-                    (&g_w3, "https://next.example.org/login", "Need next B"),
-                ] {
-                    fx.rt
-                        .handle(
-                            Some(grant),
-                            None,
-                            None,
-                            None,
-                            BoardCall::BrowserRun {
-                                target: BrowserTarget::Authenticated,
-                                action: BrowserAction::RequestLogin { url: url.to_owned(), reason: reason.to_owned() },
-                            },
-                        )
-                        .unwrap();
-                }
-                assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(
-                    fx.browser.current_auth_status().active_login_origin.as_deref(),
-                    Some("https://merged.example.test")
-                );
-
-                // Cancelling ONLY w1 (w2 still survives on merged.example.test) MUST keep browser open!
-                fx.rt
-                    .handle(
-                        None,
-                        Some(&fx.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx.t1_a.id), reason: None },
-                    )
-                    .unwrap();
-                assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 2);
-
-                // Closing proj_b removes LAST requester (w2) for merged.example.test -> tears down
-                // auto-opened browser cleanly, ends AwaitingLogin, and lets origin B open immediately!
-                fx.rt.handle(None, Some(&fx.proj_b.slug), None, None, BoardCall::ProjectClose).unwrap();
-                let after_last = fx.browser.current_auth_status();
-                assert_ne!(after_last.state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(after_last.pending_login_requests.len(), 1);
-                assert_eq!(after_last.pending_login_requests[0].origin, "https://next.example.org");
-
-                // Origin B can now open cleanly via Show browser!
-                let open_b = fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen {
-                        url: Some("https://next.example.org/login".to_owned()),
-                        focus_if_open: true,
-                    },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                assert!(
-                    matches!(open_b, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin)
-                );
-
-                // #6b: Dismiss while drain fails (`close_pending_count = 1`) surfaces `browser-cleanup-pending`!
-                let next_id = fx.browser.current_auth_status().pending_login_requests[0].id.clone();
-                fx.mock_state.close_pending_count.store(1, Ordering::SeqCst);
-                let dismiss_pending = fx.browser.handle_host_request(
-                    HostRequest::BrowserLoginDismiss { request_id: next_id },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                assert!(
-                    matches!(dismiss_pending, HostResponse::Error { ref code, .. } if code == "browser-cleanup-pending"),
-                    "Dismiss must surface drain cleanup-pending failure to owner: {dismiss_pending:?}"
-                );
-                assert!(fx.browser.current_auth_status().pending_login_requests.is_empty());
-                // Retry Stop cleans up pending handle cleanly.
-                let _ = fx.browser.handle_host_request(HostRequest::BrowserAuthStop, &fx.identity, &fx.env, None);
-
-                // #5: Blank Settings `BrowserAuthOpen { url: None }` + two queued origins:
-                //     `Show browser` (`focus_if_open: true`) for a specific origin MUST refuse with
-                //     `browser-auth-busy`, while explicit Settings `BrowserAuthResume` resolves all!
-                let open_blank = fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                assert!(
-                    matches!(open_blank, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin && session.active_login_origin.is_none())
-                );
-                let g_w4 = fx.active_grant(fx.w4_iso.id, Some(fx.t4_iso.id));
-                for (grant, url) in [(&g_w3, "https://q1.example.test/login"), (&g_w4, "https://q2.example.org/login")]
-                {
-                    fx.rt
-                        .handle(
-                            Some(grant),
-                            None,
-                            None,
-                            None,
-                            BoardCall::BrowserRun {
-                                target: BrowserTarget::Authenticated,
-                                action: BrowserAction::RequestLogin {
-                                    url: url.to_owned(),
-                                    reason: "Queued behind blank Settings".to_owned(),
-                                },
-                            },
-                        )
-                        .unwrap();
-                }
-                let ambiguous_show = fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen {
-                        url: Some("https://q1.example.test/login".to_owned()),
-                        focus_if_open: true,
-                    },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                assert!(
-                    matches!(ambiguous_show, HostResponse::Error { ref code, .. } if code == "browser-auth-busy"),
-                    "Show browser for specific origin must refuse while blank Settings browser is open: {ambiguous_show:?}"
-                );
-                // Explicit Settings Resume resolves both and grants Authenticated!
-                let settings_resume =
-                    fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-                assert!(
-                    matches!(settings_resume, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty())
-                );
-
-                // #6a: Failed yield of requester's own controlled browser STILL registers For You
-                //      item with `open_error` and recovers cleanly on `Show browser` retry!
-                let _ = fx
-                    .rt
-                    .handle(
-                        Some(&g_w3),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun { target: BrowserTarget::Authenticated, action: BrowserAction::Inspect },
-                    )
-                    .unwrap();
-                fx.mock_state.close_pending_count.store(1, Ordering::SeqCst);
-                let yield_fail_res = fx
-                    .rt
-                    .handle(
-                        Some(&g_w3),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://retry-yield.example.test/login".to_owned(),
-                                reason: "Yield cleanup pending".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-                assert!(matches!(yield_fail_res, BoardReply::BrowserAction { ref result } if result.ok));
-                let after_yield_fail = fx.browser.current_auth_status();
-                assert_eq!(after_yield_fail.pending_login_requests.len(), 1);
-                assert_eq!(after_yield_fail.pending_login_requests[0].origin, "https://retry-yield.example.test");
-                assert!(
-                    after_yield_fail.pending_login_requests[0]
-                        .open_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("cleanup is still pending")),
-                    "failed yield must surface open_error on For You item: {after_yield_fail:?}"
-                );
-                // Retrying `Show browser` drains pending cleanup, opens cleanly, and clears `open_error`!
-                let retried = fx.browser.handle_host_request(
-                    HostRequest::BrowserAuthOpen {
-                        url: Some("https://retry-yield.example.test/login".to_owned()),
-                        focus_if_open: true,
-                    },
-                    &fx.identity,
-                    &fx.env,
-                    None,
-                );
-                assert!(
-                    matches!(retried, HostResponse::BrowserAuth { ref session } if session.state == BrowserAuthState::AwaitingLogin && session.pending_login_requests[0].open_error.is_none())
-                );
-            }
-
-            // --- `T-1963` High #4: Cancelling the ONLY requester during blocked readiness probe
-            //     AND during `ManualOnly` `start_in_env` spawn MUST unwind cleanly (zero orphaned
-            //     `AwaitingLogin` pause and zero leaked browser)! ---
-            {
-                let clock = Arc::new(cf_base::time::ManualClock::at(800_000));
-                let fx = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_w1 = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-                let g_w3 = fx.active_grant(fx.w3_a.id, Some(fx.t3_a.id));
-
-                // 4a: Cancel last requester while paused inside `persistent_runtime_ready` probe!
-                let (in_probe_tx, in_probe_rx) = std::sync::mpsc::channel::<()>();
-                let (go_probe_tx, go_probe_rx) = std::sync::mpsc::channel::<()>();
-                let in_probe_tx = Arc::new(Mutex::new(Some(in_probe_tx)));
-                let go_probe_rx = Arc::new(Mutex::new(go_probe_rx));
-                *fx.mock_state.probe_hook.lock().unwrap() = Some(Arc::new(move || {
-                    if let Some(tx) = in_probe_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                        let _ = go_probe_rx.lock().unwrap().recv();
-                    }
-                }));
-
-                let starts_before_probe_cancel = fx.mock_state.starts.lock().unwrap().len();
-                let rt_p = Arc::clone(&fx.rt);
-                let g1 = g_w1.clone();
-                let t_probe = std::thread::spawn(move || {
-                    rt_p.handle(
-                        Some(&g1),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://cancel-probe.example.test/login".to_owned(),
-                                reason: "Cancel during probe".to_owned(),
-                            },
-                        },
-                    )
-                });
-                in_probe_rx.recv_timeout(Duration::from_secs(5)).expect("must enter blocked probe");
-
-                // Cancel w1's task while probe is blocked!
-                fx.rt
-                    .handle(
-                        None,
-                        Some(&fx.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx.t1_a.id), reason: None },
-                    )
-                    .unwrap();
-                *fx.mock_state.probe_hook.lock().unwrap() = None;
-                go_probe_tx.send(()).unwrap();
-                t_probe.join().unwrap().unwrap();
-
-                let after_probe_cancel = fx.browser.current_auth_status();
-                assert!(after_probe_cancel.pending_login_requests.is_empty());
-                assert_ne!(
-                    after_probe_cancel.state,
-                    BrowserAuthState::AwaitingLogin,
-                    "cancelling during probe MUST unwind claim and never leave host paused: {after_probe_cancel:?}"
-                );
-                assert_eq!(
-                    fx.mock_state.starts.lock().unwrap().len(),
-                    starts_before_probe_cancel,
-                    "cancelling during probe must launch ZERO ManualOnly browsers"
-                );
-
-                // 4b: Cancel last requester while paused inside `ManualOnly` `start_in_env` spawn
-                //     WITH an initialized saved profile on disk -> MUST close stale browser,
-                //     unwind `AwaitingLogin`, AND preserve `.cf4-handover-interrupted` (`T-1965`)
-                //     so `Resume` refuses `browser-handover-interrupted` BOTH immediately AND
-                //     after a host restart!
-                let browser_root = fx.browser.browser_root_in(&fx.env);
-                let profile_default = browser_root.join("host-profile").join("Default");
-                std::fs::create_dir_all(&profile_default).unwrap();
-                std::fs::write(profile_default.join("Cookies"), b"sqlite-cookies-data").unwrap();
-                std::fs::write(browser_root.join("host-profile").join("Local State"), b"{}").unwrap();
-
-                let (in_spawn_tx, in_spawn_rx) = std::sync::mpsc::channel::<()>();
-                let (go_spawn_tx, go_spawn_rx) = std::sync::mpsc::channel::<()>();
-                let in_spawn_tx = Arc::new(Mutex::new(Some(in_spawn_tx)));
-                let go_spawn_rx = Arc::new(Mutex::new(go_spawn_rx));
-                *fx.mock_state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
-                    if launch.mode == BrowserLaunchMode::ManualOnly {
-                        if let Some(tx) = in_spawn_tx.lock().unwrap().take() {
-                            let _ = tx.send(());
-                            let _ = go_spawn_rx.lock().unwrap().recv();
-                        }
-                    }
-                }));
-
-                let closes_before_spawn_cancel = fx.mock_state.closes.load(Ordering::SeqCst);
-                let rt_s = Arc::clone(&fx.rt);
-                let g3 = g_w3.clone();
-                let t_spawn = std::thread::spawn(move || {
-                    rt_s.handle(
-                        Some(&g3),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://cancel-spawn.example.test/login".to_owned(),
-                                reason: "Cancel during spawn".to_owned(),
-                            },
-                        },
-                    )
-                });
-                in_spawn_rx.recv_timeout(Duration::from_secs(5)).expect("must enter ManualOnly start_in_env");
-
-                // Cancel w3's task while ManualOnly browser is mid-spawn!
-                fx.rt
-                    .handle(
-                        None,
-                        Some(&fx.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx.t3_a.id), reason: None },
-                    )
-                    .unwrap();
-                *fx.mock_state.start_hook.lock().unwrap() = None;
-                go_spawn_tx.send(()).unwrap();
-                t_spawn.join().unwrap().unwrap();
-
-                let after_spawn_cancel = fx.browser.current_auth_status();
-                assert!(after_spawn_cancel.pending_login_requests.is_empty());
-                assert_ne!(
-                    after_spawn_cancel.state,
-                    BrowserAuthState::AwaitingLogin,
-                    "cancelling during spawn MUST close stale browser and unwind AwaitingLogin: {after_spawn_cancel:?}"
-                );
-                assert_eq!(
-                    fx.mock_state.closes.load(Ordering::SeqCst),
-                    closes_before_spawn_cancel + 1,
-                    "stale ManualOnly session rejected at install_manual_session MUST be closed immediately"
-                );
-                let resume_after_spawn_cancel =
-                    fx.browser.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-                assert!(
-                    matches!(resume_after_spawn_cancel, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-                    "Resume after cancelling an already-spawned browser MUST refuse browser-handover-interrupted: {resume_after_spawn_cancel:?}"
-                );
-                // Simulate host restart with a fresh BrowserService on the same `browser_root`!
-                let (fresh_mock, _) = MockEngine::new();
-                let restarted = BrowserService::with_engine(Arc::new(fresh_mock))
-                    .with_env(fx.env.clone())
-                    .with_browser_root(browser_root);
-                let resume_after_restart =
-                    restarted.handle_host_request(HostRequest::BrowserAuthResume, &fx.identity, &fx.env, None);
-                assert!(
-                    matches!(resume_after_restart, HostResponse::Error { ref code, .. } if code == "browser-handover-interrupted"),
-                    "Resume after host restart MUST still refuse browser-handover-interrupted until fresh CleanZero exit: {resume_after_restart:?}"
-                );
-            }
-
-            // --- `T-1965` High #2: Same-origin replacement during probe AND spawn + `Show browser`
-            //     cancellation during probe MUST bind strictly to request ID + URL! ---
-            {
-                // 4c-probe: Block A's probe, cancel A, register B for a DIFFERENT tenant path on
-                // the SAME origin before releasing A -> A MUST NOT launch `/tenant-a`, and B MUST
-                // launch `/tenant-b` matching `For You`!
-                let clock = Arc::new(cf_base::time::ManualClock::at(850_000));
-                let fx = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_a = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
-                let g_b = fx.active_grant(fx.w2_b.id, Some(fx.t2_b.id));
-
-                let (in_probe_tx, in_probe_rx) = std::sync::mpsc::channel::<()>();
-                let (go_probe_tx, go_probe_rx) = std::sync::mpsc::channel::<()>();
-                let in_probe_tx = Arc::new(Mutex::new(Some(in_probe_tx)));
-                let go_probe_rx = Arc::new(Mutex::new(go_probe_rx));
-                *fx.mock_state.probe_hook.lock().unwrap() = Some(Arc::new(move || {
-                    if let Some(tx) = in_probe_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                        let _ = go_probe_rx.lock().unwrap().recv();
-                    }
-                }));
-
-                let rt_a = Arc::clone(&fx.rt);
-                let ga = g_a.clone();
-                let t_a = std::thread::spawn(move || {
-                    rt_a.handle(
-                        Some(&ga),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://tenant.example.test/tenant-a".to_owned(),
-                                reason: "Tenant A".to_owned(),
-                            },
-                        },
-                    )
-                });
-                in_probe_rx.recv_timeout(Duration::from_secs(5)).expect("A must enter blocked probe");
-
-                // Cancel A, then start B for `/tenant-b` on the SAME origin BEFORE releasing A!
-                fx.rt
-                    .handle(
-                        None,
-                        Some(&fx.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx.t1_a.id), reason: None },
-                    )
-                    .unwrap();
-                *fx.mock_state.probe_hook.lock().unwrap() = None;
-
-                let rt_b = Arc::clone(&fx.rt);
-                let gb = g_b.clone();
-                let t_b = std::thread::spawn(move || {
-                    rt_b.handle(
-                        Some(&gb),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://tenant.example.test/tenant-b".to_owned(),
-                                reason: "Tenant B".to_owned(),
-                            },
-                        },
-                    )
-                });
-                // Wait until B has registered in `pending_login_requests` (before B acquires `auth_op_lock`)!
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                loop {
-                    let st = fx.browser.current_auth_status();
-                    if st.pending_login_requests.iter().any(|r| r.url == "https://tenant.example.test/tenant-b") {
-                        break;
-                    }
-                    assert!(std::time::Instant::now() < deadline, "B did not register before releasing A");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-
-                go_probe_tx.send(()).unwrap();
-                t_a.join().unwrap().unwrap();
-                t_b.join().unwrap().unwrap();
-
-                let manual_urls: Vec<Option<String>> = fx
-                    .mock_state
-                    .starts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|req| req.mode == BrowserLaunchMode::ManualOnly)
-                    .map(|req| req.url.clone())
-                    .collect();
-                assert_eq!(
-                    manual_urls,
-                    vec![Some("https://tenant.example.test/tenant-b".to_owned())],
-                    "cancelled A must NEVER launch /tenant-a when same-origin B replaced it during probe: {manual_urls:?}"
-                );
-                let after_replace = fx.browser.current_auth_status();
-                assert_eq!(after_replace.state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(after_replace.pending_login_requests.len(), 1);
-                assert_eq!(after_replace.pending_login_requests[0].url, "https://tenant.example.test/tenant-b");
-
-                // 4c-spawn: Same-origin replacement while A is paused inside `ManualOnly` spawn!
-                let clock_sp = Arc::new(cf_base::time::ManualClock::at(860_000));
-                let fx_sp = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock_sp) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_sa = fx_sp.active_grant(fx_sp.w1_a.id, Some(fx_sp.t1_a.id));
-                let g_sb = fx_sp.active_grant(fx_sp.w2_b.id, Some(fx_sp.t2_b.id));
-
-                let (in_sp_tx, in_sp_rx) = std::sync::mpsc::channel::<()>();
-                let (go_sp_tx, go_sp_rx) = std::sync::mpsc::channel::<()>();
-                let in_sp_tx = Arc::new(Mutex::new(Some(in_sp_tx)));
-                let go_sp_rx = Arc::new(Mutex::new(go_sp_rx));
-                *fx_sp.mock_state.start_hook.lock().unwrap() = Some(Arc::new(move |launch| {
-                    if launch.mode == BrowserLaunchMode::ManualOnly {
-                        if let Some(tx) = in_sp_tx.lock().unwrap().take() {
-                            let _ = tx.send(());
-                            let _ = go_sp_rx.lock().unwrap().recv();
-                        }
-                    }
-                }));
-
-                let rt_sa = Arc::clone(&fx_sp.rt);
-                let gsa = g_sa.clone();
-                let t_sa = std::thread::spawn(move || {
-                    rt_sa.handle(
-                        Some(&gsa),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://tenant2.example.test/tenant-a".to_owned(),
-                                reason: "Tenant A spawn".to_owned(),
-                            },
-                        },
-                    )
-                });
-                in_sp_rx.recv_timeout(Duration::from_secs(5)).expect("A must enter ManualOnly spawn");
-
-                fx_sp
-                    .rt
-                    .handle(
-                        None,
-                        Some(&fx_sp.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx_sp.t1_a.id), reason: None },
-                    )
-                    .unwrap();
-                *fx_sp.mock_state.start_hook.lock().unwrap() = None;
-
-                let rt_sb = Arc::clone(&fx_sp.rt);
-                let gsb = g_sb.clone();
-                let t_sb = std::thread::spawn(move || {
-                    rt_sb.handle(
-                        Some(&gsb),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://tenant2.example.test/tenant-b".to_owned(),
-                                reason: "Tenant B spawn".to_owned(),
-                            },
-                        },
-                    )
-                });
-                let deadline_sp = std::time::Instant::now() + Duration::from_secs(5);
-                loop {
-                    let st = fx_sp.browser.current_auth_status();
-                    if st.pending_login_requests.iter().any(|r| r.url == "https://tenant2.example.test/tenant-b") {
-                        break;
-                    }
-                    assert!(std::time::Instant::now() < deadline_sp, "B did not register during A spawn");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-
-                go_sp_tx.send(()).unwrap();
-                t_sa.join().unwrap().unwrap();
-                t_sb.join().unwrap().unwrap();
-
-                assert!(
-                    fx_sp.mock_state.closes.load(Ordering::SeqCst) >= 1,
-                    "stale /tenant-a browser rejected at install_manual_session MUST be closed"
-                );
-                let sp_urls: Vec<Option<String>> = fx_sp
-                    .mock_state
-                    .starts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|req| req.mode == BrowserLaunchMode::ManualOnly)
-                    .map(|req| req.url.clone())
-                    .collect();
-                assert_eq!(
-                    sp_urls.last().cloned().flatten().as_deref(),
-                    Some("https://tenant2.example.test/tenant-b"),
-                    "replacement B must open /tenant-b after stale A closes: {sp_urls:?}"
-                );
-                let after_sp = fx_sp.browser.current_auth_status();
-                assert_eq!(after_sp.state, BrowserAuthState::AwaitingLogin);
-                assert_eq!(after_sp.pending_login_requests.len(), 1);
-                assert_eq!(after_sp.pending_login_requests[0].url, "https://tenant2.example.test/tenant-b");
-
-                // 4d: `Show browser` (`focus_if_open: true`) cancelled during its probe MUST refuse
-                // with `login-request-cancelled` and NEVER turn into an untracked Settings launch!
-                let clock_show = Arc::new(cf_base::time::ManualClock::at(870_000));
-                let fx_show = HandoverBoardFixture::new_with(
-                    Arc::clone(&clock_show) as Arc<dyn cf_base::time::Clock>,
-                    Duration::from_secs(900),
-                    "macos",
-                    Vec::new(),
-                );
-                let g_show = fx_show.active_grant(fx_show.w1_a.id, Some(fx_show.t1_a.id));
-                // Fail initial auto-open so the request sits pending with `open_error` (not yet open).
-                fx_show.mock_state.fail_next_start.store(true, Ordering::SeqCst);
-                fx_show
-                    .rt
-                    .handle(
-                        Some(&g_show),
-                        None,
-                        None,
-                        None,
-                        BoardCall::BrowserRun {
-                            target: BrowserTarget::Authenticated,
-                            action: BrowserAction::RequestLogin {
-                                url: "https://show-cancel.example.test/login".to_owned(),
-                                reason: "Retry via Show browser".to_owned(),
-                            },
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(fx_show.browser.current_auth_status().pending_login_requests.len(), 1);
-
-                let (in_sh_tx, in_sh_rx) = std::sync::mpsc::channel::<()>();
-                let (go_sh_tx, go_sh_rx) = std::sync::mpsc::channel::<()>();
-                let in_sh_tx = Arc::new(Mutex::new(Some(in_sh_tx)));
-                let go_sh_rx = Arc::new(Mutex::new(go_sh_rx));
-                *fx_show.mock_state.probe_hook.lock().unwrap() = Some(Arc::new(move || {
-                    if let Some(tx) = in_sh_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                        let _ = go_sh_rx.lock().unwrap().recv();
-                    }
-                }));
-
-                let starts_before_show = fx_show.mock_state.starts.lock().unwrap().len();
-                let browser_sh = Arc::clone(&fx_show.browser);
-                let id_sh = fx_show.identity.clone();
-                let env_sh = fx_show.env.clone();
-                let t_show = std::thread::spawn(move || {
-                    browser_sh.handle_host_request(
-                        HostRequest::BrowserAuthOpen {
-                            url: Some("https://show-cancel.example.test/login".to_owned()),
-                            focus_if_open: true,
-                        },
-                        &id_sh,
-                        &env_sh,
-                        None,
-                    )
-                });
-                in_sh_rx.recv_timeout(Duration::from_secs(5)).expect("Show browser must enter blocked probe");
-
-                // Cancel the login request while Show browser is paused inside its probe!
-                fx_show
-                    .rt
-                    .handle(
-                        None,
-                        Some(&fx_show.proj_a.slug),
-                        None,
-                        None,
-                        BoardCall::TaskCancel { task_id: cf_proto::board::task_label(fx_show.t1_a.id), reason: None },
-                    )
-                    .unwrap();
-                *fx_show.mock_state.probe_hook.lock().unwrap() = None;
-                go_sh_tx.send(()).unwrap();
-                let show_resp = t_show.join().unwrap();
-                assert!(
-                    matches!(show_resp, HostResponse::Error { ref code, .. } if code == "login-request-cancelled"),
-                    "stale Show browser cancelled during probe MUST refuse login-request-cancelled: {show_resp:?}"
-                );
-                assert_eq!(
-                    fx_show.mock_state.starts.lock().unwrap().len(),
-                    starts_before_show,
-                    "cancelled Show browser MUST launch ZERO browsers (never an untracked Settings browser!)"
-                );
-                assert_ne!(
-                    fx_show.browser.current_auth_status().state,
-                    BrowserAuthState::AwaitingLogin,
-                    "cancelled Show browser MUST NOT leave host paused in AwaitingLogin"
-                );
-            }
         }
     }
 

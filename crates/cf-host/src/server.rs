@@ -608,9 +608,9 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::HostBrowserProvision
         | HostRequest::BrowserAuthStatus
         | HostRequest::BrowserAuthOpen { .. }
-        | HostRequest::BrowserAuthResume
         | HostRequest::BrowserAuthStop
         | HostRequest::BrowserAuthClear
+        | HostRequest::BrowserLoginDone { .. }
         | HostRequest::BrowserLoginDismiss { .. }
         | HostRequest::BrowserViewerStart { .. }
         | HostRequest::BrowserViewerInput { .. }
@@ -1658,21 +1658,16 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             }
             req @ (HostRequest::BrowserAuthStatus
             | HostRequest::BrowserAuthOpen { .. }
-            | HostRequest::BrowserAuthResume
             | HostRequest::BrowserAuthStop
             | HostRequest::BrowserAuthClear
+            | HostRequest::BrowserLoginDone { .. }
             | HostRequest::BrowserLoginDismiss { .. }
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
             | HostRequest::BrowserViewerStop { .. }) => {
                 let needs_owner = matches!(
                     req,
-                    HostRequest::BrowserAuthOpen { .. }
-                        | HostRequest::BrowserAuthResume
-                        | HostRequest::BrowserAuthStop
-                        | HostRequest::BrowserAuthClear
-                        | HostRequest::BrowserLoginDismiss { .. }
-                        | HostRequest::BrowserViewerStart { .. }
+                    HostRequest::BrowserViewerStart { .. }
                         | HostRequest::BrowserViewerInput { .. }
                         | HostRequest::BrowserViewerStop { .. }
                 );

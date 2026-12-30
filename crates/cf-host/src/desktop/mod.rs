@@ -54,10 +54,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// and run during host open (`reconcile_on_open`).
 pub(crate) type DesktopReconciler = Arc<dyn Fn(&Env) -> Result<(), String> + Send + Sync>;
 
-const SIGN_IN_PAUSE: &str = "Desktop access is paused during browser sign-in.";
+const SIGN_IN_PAUSE: &str =
+    "Desktop access is paused for a moment while the owner is asked to sign in or to allow the CF4 browser.";
 
 // Any notification, lag or channel closure invalidates this operation,
-// even if the manual window has already closed by the time we observe it.
+// even if the browser has already closed by the time we observe it.
 async fn wait_for_sign_in(events: &mut Option<broadcast::Receiver<()>>) {
     let Some(events) = events else { return std::future::pending().await };
     let _ = events.recv().await;
@@ -93,6 +94,8 @@ pub struct ActionContext {
     pub state_root: PathBuf,
     pub state_dir: PathBuf,
     pub browser_auth_active: bool,
+    /// The CF4 browser's process, whose windows desktop agents never see.
+    pub browser_pid: Option<u32>,
 }
 
 /// Normalized error returned by a host-private [`Desktop`] adapter.
@@ -1414,6 +1417,7 @@ impl DesktopService {
             state_root,
             state_dir,
             browser_auth_active: self.is_browser_auth_active(),
+            browser_pid: self.browser().and_then(|browser| browser.browser_pid()),
         };
 
         // 7. Run adapter in an isolated task so a per-op timeout or caller disconnect never drops
@@ -2260,6 +2264,7 @@ mod tests {
                     state_root: PathBuf::from("/tmp/cf4-desktop-test"),
                     state_dir: PathBuf::from("/tmp/cf4-desktop-test/lease-1"),
                     browser_auth_active: false,
+                    browser_pid: None,
                 },
                 DesktopOp::ListApps,
             )
@@ -2355,7 +2360,7 @@ mod tests {
         rx.await.unwrap();
         let request = tokio::task::spawn_blocking(move || {
             assert!(matches!(
-                request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
+                request(HostRequest::BrowserAuthOpen { request_id: None }),
                 HostResponse::BrowserAuth { .. }
             ));
             request
@@ -2388,7 +2393,7 @@ mod tests {
 
         async fn assert_open_blocked<F: Fn(HostRequest) -> HostResponse + Send + 'static>(request: F) -> F {
             tokio::task::spawn_blocking(move || {
-                let reply = request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false });
+                let reply = request(HostRequest::BrowserAuthOpen { request_id: None });
                 assert!(matches!(reply, HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
                 request
             })
@@ -2438,14 +2443,11 @@ mod tests {
         service.set_reconciler(Arc::new(|_| Ok(())));
         assert!(service.reconcile_on_open(&Env::default()));
         assert!(matches!(
-            peer_open(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
+            peer_open(HostRequest::BrowserAuthOpen { request_id: None }),
             HostResponse::BrowserAuth { .. }
         ));
         assert!(matches!(peer_open(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
-        assert!(matches!(
-            request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-            HostResponse::BrowserAuth { .. }
-        ));
+        assert!(matches!(request(HostRequest::BrowserAuthOpen { request_id: None }), HostResponse::BrowserAuth { .. }));
         assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
         assert!(browser.desktop_allowed());
@@ -2469,7 +2471,7 @@ mod tests {
             if fake.total_calls.load(Ordering::SeqCst) != 0 {
                 let request = request.lock().unwrap();
                 assert!(matches!(
-                    request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
+                    request(HostRequest::BrowserAuthOpen { request_id: None }),
                     HostResponse::BrowserAuth { .. }
                 ));
                 assert!(matches!(request(HostRequest::BrowserAuthStop), HostResponse::BrowserAuth { .. }));
@@ -2756,13 +2758,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_status_and_admission_follow_manual_login_through_pending_close() {
+    async fn peer_status_and_admission_follow_a_sign_in_through_its_pending_close() {
         use crate::browser::BrowserService;
         use cf_proto::{HostRequest, HostResponse};
 
         let tmp = tempfile::tempdir().unwrap();
         let lock = tmp.path().join("desktop.lock");
-        let (_a, request) = BrowserService::desktop_test_browser_with_cleanup(&tmp.path().join("a"), &lock, 2, || {});
+        let (_a, request) = BrowserService::desktop_test_browser_with_cleanup(&tmp.path().join("a"), &lock, 1, || {});
         let (b, _peer) = BrowserService::desktop_test_browser_in_session(&tmp.path().join("b"), &lock, || {});
         let fake = Arc::new(FakeAdapter::new(FakeBehavior::ImmediateOk));
         let svc = make_service(&tmp, fake.clone(), Duration::from_secs(1));
@@ -2782,10 +2784,7 @@ mod tests {
         let initial = available().await;
         assert!(initial.supports_op(cf_proto::DesktopOpKind::ListWindows));
         // Merely enabling desktop does not exclude sign-in.
-        assert!(matches!(
-            request(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
-            HostResponse::BrowserAuth { .. }
-        ));
+        assert!(matches!(request(HostRequest::BrowserAuthOpen { request_id: None }), HostResponse::BrowserAuth { .. }));
         for pending in [false, true] {
             if pending {
                 assert!(
@@ -2845,7 +2844,7 @@ mod tests {
         rx.await.unwrap();
 
         // The second home has no local workers and cannot interrupt A.
-        let open_b = || request_b(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false });
+        let open_b = || request_b(HostRequest::BrowserAuthOpen { request_id: None });
         assert!(matches!(open_b(), HostResponse::Error { code, .. } if code == "browser-cleanup-pending"));
         assert_eq!(launches.load(Ordering::SeqCst), 0);
 
@@ -2874,7 +2873,7 @@ mod tests {
         // An idle lease is fine. A new worker under B's existing lease
         // cannot inspect A's manual sign-in until confirmed closure.
         assert!(matches!(
-            request_a(HostRequest::BrowserAuthOpen { url: None, focus_if_open: false }),
+            request_a(HostRequest::BrowserAuthOpen { request_id: None }),
             HostResponse::BrowserAuth { .. }
         ));
         let list = || svc_b.execute_desktop_run(call_ctx(2, "beta", 20, "wb", 1), DesktopOp::ListWindows { app: None });

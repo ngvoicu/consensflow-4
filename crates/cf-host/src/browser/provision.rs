@@ -35,6 +35,9 @@ const PROVISION_NPM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bounded timeout for Choice B step 2 (`playwright-core install chromium --no-shell`).
 const PROVISION_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 const PROVISION_LIGHTHOUSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Name starts of the folders beside `lighthouse` that an install uses while it runs.
+const LIGHTHOUSE_STAGING: &str = ".lighthouse-staging-";
+const LIGHTHOUSE_PREVIOUS: &str = ".lighthouse-previous-";
 /// Maximum stderr bytes buffered privately from a provisioning child for failure diagnostics.
 const MAX_PROVISION_STDERR_BYTES: usize = 2048;
 const MAX_PROGRESS_LINE_BYTES: usize = 512;
@@ -178,9 +181,11 @@ pub(crate) fn provision_lighthouse(
         ensure_private_dir(&rt.browser_root).map_err(|err| format!("failed to prepare browser directory: {err}"))?;
     }
 
+    remove_lighthouse_leftovers(&rt.browser_root);
+
     // npm may leave the correct entry point and version behind on interruption.
     // Never install into a prefix that can be used by diagnostics.
-    let staging = rt.browser_root.join(format!(".lighthouse-staging-{}", uuid::Uuid::new_v4().simple()));
+    let staging = rt.browser_root.join(format!("{LIGHTHOUSE_STAGING}{}", uuid::Uuid::new_v4().simple()));
     create_new_private_dir(&staging).map_err(|err| format!("failed to stage Lighthouse: {err}"))?;
     let result = (|| {
         install_npm_package(
@@ -203,6 +208,22 @@ pub(crate) fn provision_lighthouse(
         }
     }
     result
+}
+
+/// Removes what an install left behind when its host ended in the middle. The caller holds the
+/// install lock, so nobody else uses these folders.
+fn remove_lighthouse_leftovers(browser_root: &Path) {
+    for entry in std::fs::read_dir(browser_root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_leftover = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(LIGHTHOUSE_STAGING) || name.starts_with(LIGHTHOUSE_PREVIOUS));
+        if is_leftover && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(error = %err, "failed to clean up after an interrupted Lighthouse install");
+            }
+        }
+    }
 }
 
 fn verify_staged_lighthouse(staging: &Path) -> Result<(), String> {
@@ -236,7 +257,7 @@ fn verify_staged_lighthouse(staging: &Path) -> Result<(), String> {
 /// Windows cannot rename over a populated directory. Keep the old tree until
 /// the fully verified sibling is in place, restoring it if publication fails.
 fn replace_lighthouse(staging: &Path, prefix: &Path) -> Result<(), String> {
-    let backup = prefix.with_file_name(format!(".lighthouse-previous-{}", uuid::Uuid::new_v4().simple()));
+    let backup = prefix.with_file_name(format!("{LIGHTHOUSE_PREVIOUS}{}", uuid::Uuid::new_v4().simple()));
     let had_previous = prefix.is_dir();
     if had_previous {
         std::fs::rename(prefix, &backup).map_err(|err| format!("failed to move previous Lighthouse aside: {err}"))?;
@@ -474,6 +495,20 @@ mod tests {
         assert!(prefix.join("new").is_file());
         assert!(!prefix.join("old").exists());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_new_lighthouse_install_removes_what_interrupted_ones_left() {
+        let root = tempfile::tempdir().unwrap();
+        for folder in [".lighthouse-staging-1", ".lighthouse-previous-2", "lighthouse", "runtime"] {
+            std::fs::create_dir(root.path().join(folder)).unwrap();
+            std::fs::write(root.path().join(folder).join("file"), "").unwrap();
+        }
+        remove_lighthouse_leftovers(root.path());
+        let mut left: Vec<_> =
+            std::fs::read_dir(root.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["lighthouse", "runtime"]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 - **Product:** ConsensFlow 4
 - **Publisher:** Gabriel Voicu (`@ngvoicu`)
-- **Effective date:** 2026-12-07
+- **Effective date:** 2026-12-30
 - **Contact:** [GitHub Issues](https://github.com/ngvoicu/consensflow-4/issues)
 
 This privacy policy covers official ConsensFlow 4 desktop, host daemon (`cf-host`), and command-line (`cf4`) builds distributed through the project's GitHub Releases page or the Microsoft Store.
@@ -26,6 +26,7 @@ Depending on how the application is used, the local ConsensFlow home folder can 
 - **Session and launch data:** coding-agent launch directories, command lines, working directories, conversation/session identifiers, logs, and terminal output needed to operate or resume sessions.
 - **Machine configuration:** user-provided machine labels, SSH target strings, remote home paths, run modes, remote host metadata, and local host runtime files.
 - **Update and release metadata:** update preferences, downloaded or staged release files, signatures, hashes, and runtime copies.
+- **Browser data:** if you turn on ConsensFlow's own browser use, the CF4 browser (your installed Google Chrome, with a profile of its own) keeps its cookies, saved logins, and history under `~/.consensflow4/browser/host-profile`. It never uses your personal Chrome profile. Downloads and the browser runtime are stored next to it.
 - **Diagnostic logs:** local host/window error logs needed for troubleshooting.
 
 Separately, the embedded webview stores local window-layout choices using `cf4.layout.*` keys in browser `localStorage`, non-Store builds keep a per-session dismissed-update banner marker (`cf4.updates.dismissedVersion`) in `sessionStorage`, and the operating system webview runtime manages ordinary webview cache/profile data.
@@ -33,6 +34,14 @@ Separately, the embedded webview stores local window-layout choices using `cf4.l
 These records can include personal or sensitive information because users control what they type, paste, open, or ask coding agents to process. Examples can include account names, hostnames, project paths, source code, prompts, model responses, or secrets accidentally typed into a terminal. ConsensFlow 4 does not upload this information to the maintainer.
 
 The same kind of board, session, machine, release, and diagnostic data can be created under `.consensflow4` on a remote machine when the user explicitly installs or connects to a remote ConsensFlow host there.
+
+### The CF4 browser
+
+The CF4 browser of a computer is shared by all projects of its ConsensFlow host. Agents get only the tabs they opened, with the logins you made in that browser, and never your own tabs. To let them in, you switch on remote debugging in that browser yourself, and answer Chrome's question each time it starts, and again when you choose Connect. Only then does Chrome open a debugging port, and it accepts connections from this computer alone. Other programs that run as your user could still read the browser's profile or see its window.
+
+ConsensFlow's own computer use leaves the windows of the CF4 browser out of what desktop agents can see. Two cases are not covered: the CF4 browser of another ConsensFlow home folder on the same computer, and a Chrome that restarted itself, for example after an update.
+
+**Stop** closes the CF4 browser and keeps its logins. **Clear** also deletes its profile with everything in it.
 
 Embedded-webview storage is separate from the board folder because the platform webview controls it. On Windows it is normally `%LOCALAPPDATA%\dev.ngvoicu.consensflow4\EBWebView` for direct GitHub installs (`setup.exe` / portable), or `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Local\dev.ngvoicu.consensflow4\EBWebView` for Microsoft Store MSIX installs (preserved across Store updates and removed automatically on uninstall); on macOS it is the app-specific WKWebView website-data store managed by the operating system. It stores layout preferences and webview cache/profile data locally; it is not a telemetry channel.
 

@@ -67,13 +67,14 @@ function keyKind(event: KeyboardEvent): "text" | "key" | null {
 }
 
 /**
- * The owner's own view of the CF4 browser on a host with no screen, to sign in by hand: the
- * host's frames drawn as they come, and the pointer and keys over them sent back. Both travel
- * on ConsensFlow's one authenticated connection to the host, to this window and no further.
+ * The owner's own view of the CF4 browser on a host with no screen, to set it up, answer Chrome
+ * and sign in by hand: the host's frames drawn as they come, and the pointer and keys over them
+ * sent back. Both travel on ConsensFlow's one authenticated connection to the host, to this window
+ * and no further. Whoever draws it keeps it for as long as the browser runs, whatever its state.
  *
  * It starts a viewer when it is shown and stops it when it goes, however it goes: by Escape,
- * by its one button, by a click outside, or with the page that drew it. Escape is so never
- * sent to the remote browser: it is the way out by keyboard.
+ * by its one button, by a click outside, or with the page that drew it. That ends the view only:
+ * the browser stays open. Escape is so never sent to it: it is the way out by keyboard.
  */
 export function BrowserViewerModal({
   bridge,

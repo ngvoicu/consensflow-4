@@ -198,14 +198,13 @@ pub enum BrowserRuntimeState {
     Failed,
 }
 
-/// Distribution backing persistent signed-in CF4 browser sessions (`ManualOnly` &
-/// `ControlledPersistent`) on this host (`m-5361` G1).
+/// Whether this host has a browser for signed-in pages: the vendor's own Google Chrome, 144 or
+/// newer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum PersistentBrowserKind {
     VendorSigned,
-    CftTrustedOnly,
     Unavailable,
 }
 
@@ -270,16 +269,25 @@ pub struct HostCapabilitiesView {
     pub computer_runtime: Option<crate::desktop::DesktopReadinessView>,
 }
 
-/// Lifecycle state of the host's CF4-managed persistent authenticated browser session.
+/// What the CF4 browser of this host is doing: one Chrome per host, which belongs to its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum BrowserAuthState {
+    /// Not open. It opens by itself when an agent needs it.
     #[default]
     Idle,
-    AwaitingLogin,
-    Authenticated,
-    Expired,
+    /// Opening.
+    Starting,
+    /// Open. The owner has not switched on Chrome's remote debugging yet.
+    AwaitingSetup,
+    /// Open. Chrome asks the owner to allow the connection.
+    AwaitingAllow,
+    /// Connected: agents can use signed-in pages.
+    Ready,
+    /// Open, but the owner refused the connection or it was lost. Only the owner connects again.
+    Disconnected,
+    /// Closed by the owner. Agents cannot use it until the owner opens it.
     Stopped,
 }
 
@@ -318,17 +326,18 @@ pub struct BrowserLoginRequestView {
     pub open_error: Option<String>,
 }
 
-/// Owner-facing status snapshot of the host-shared authenticated CF4 browser handover session.
+/// Owner-facing status snapshot of this host's CF4 browser.
 ///
 /// `same_user_notice` carries a plain-language boundary notice stating logins are shared across
 /// projects on this host and that other same-user processes could observe the profile or display
-/// (`m-4556`, `m-5229`). `active_login_origin` names the canonical origin currently open for
-/// manual sign-in while `state == AwaitingLogin` (`m-6131`).
+/// (`m-4556`, `m-5229`). `browser_running` says whether the CF4 browser's Chrome runs, connected or
+/// not: Stop and the viewer follow it and not `state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BrowserAuthSessionView {
     pub state: BrowserAuthState,
+    pub browser_running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub same_user_notice: Option<String>,
@@ -348,9 +357,6 @@ pub struct BrowserAuthSessionView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<BrowserLoginRequestView>>", optional)]
     pub pending_login_requests: Vec<BrowserLoginRequestView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub active_login_origin: Option<String>,
 }
 
 /// Active interactive remote browser viewer session (e.g. headless Linux Xvnc-over-SSH stream).
@@ -941,7 +947,8 @@ mod tests {
             open_error: Some("Host browser not provisioned yet.".to_owned()),
         };
         let auth_with = BrowserAuthSessionView {
-            state: BrowserAuthState::AwaitingLogin,
+            state: BrowserAuthState::AwaitingSetup,
+            browser_running: true,
             same_user_notice: None,
             persistent_browser_kind: None,
             persistent_browser_label: None,
@@ -950,23 +957,22 @@ mod tests {
             viewer_token_active: false,
             updated_at_ms: 100,
             pending_login_requests: vec![pending_req],
-            active_login_origin: Some("https://example.com".to_owned()),
         };
         let auth_with_val = serde_json::to_value(&auth_with).unwrap();
         assert!(auth_with_val.get("pendingLoginRequests").is_some());
-        assert_eq!(auth_with_val["activeLoginOrigin"], "https://example.com");
+        assert_eq!(auth_with_val["state"], "awaitingSetup");
+        assert_eq!(auth_with_val["browserRunning"], true);
         assert_eq!(auth_with_val["pendingLoginRequests"][0]["openError"], "Host browser not provisioned yet.");
         assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_with_val).unwrap(), auth_with);
 
         let auth_empty = BrowserAuthSessionView {
             state: BrowserAuthState::Idle,
+            browser_running: false,
             pending_login_requests: Vec::new(),
-            active_login_origin: None,
             ..auth_with
         };
         let auth_empty_val = serde_json::to_value(&auth_empty).unwrap();
         assert!(auth_empty_val.get("pendingLoginRequests").is_none());
-        assert!(auth_empty_val.get("activeLoginOrigin").is_none());
         assert_eq!(serde_json::from_value::<BrowserAuthSessionView>(auth_empty_val).unwrap(), auth_empty);
     }
 

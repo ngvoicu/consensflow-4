@@ -1,9 +1,12 @@
 // ConsensFlow 4 host-private Playwright library adapter (`BCU-08`, `T-1807`, `T-1869`, `T-1886`).
 //
 // Strictly line-delimited JSON-RPC over private stdin/stdout pipes:
-// - Zero TCP debug ports or exposed CDP endpoints for automation sessions.
+// - Two modes. `disposable` starts its own Chromium over a pipe, with no debugging port. `standing`
+//   connects to the CF4 browser's Google Chrome, which its owner uses too, once they allow it there.
+// - In the standing browser agents have only the tabs they opened. Every other tab is the owner's:
+//   it is never listed, read, pictured, clicked, adopted or closed.
 // - Zero dependency on personal Chrome profiles or Playwright browser extensions.
-// - Chromium sandbox enforced ON by default (`chromiumSandbox: true`) unless explicit opt-in.
+// - The sandbox of a Chromium started here is ON (`chromiumSandbox: true`) unless explicit opt-in.
 // - Uses public, documented `playwright-core` 1.66.0 APIs for element discovery, targeting, and
 //   actions (`page.ariaSnapshotJSON({ mode: "ai" })`, `page.getByRef(ref)`, native `.click()`,
 //   `.focus()`, `.fill()`, and `page.keyboard.*`) — zero hand-rolled DOM selector engine,
@@ -22,13 +25,14 @@
 //     4. Read-only `elementFromPoint` occlusion checks (including scaled/transformed ancestor
 //        iframes, checked parent by parent across origins), post-hover stability verification, temporary non-mutating capture-phase fill
 //        focus guard, and in-page edit-outcome verification (`fill_not_applied`).
-// - Authenticated (`controlledPersistent`) mode emits ONLY strict structured metadata
+// - Authenticated (`standing`) mode emits ONLY strict structured metadata
 //   (`origin+pathname`, redacted safe title, structural element catalog with short strictly
 //   sanitized non-sensitive control labels — NEVER body text, container text, form input values,
 //   password/OTP fields, tokens/secrets, query strings, fragments, console errors, or raw vendor
 //   errors).
 // - Screenshots cover sensitive fields before the capture. Pixels are otherwise unredacted.
-// - A site that refuses or challenges this browser is reported, never worked around.
+// - A site that refuses or challenges this browser is reported, never worked around. No action
+//   reaches a bot check.
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
 // - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT/SIGHUP.
@@ -118,16 +122,27 @@ const KNOWN_ACTION_KINDS = new Set([
   "open", "inspect", "screenshot", "click", "hover", "scroll", "fill", "fillFields", "upload",
   "download", "press", "wait", "selectTab", "closeTab",
 ]);
+/** Actions that a site could take for a person's answer to its bot check. */
+const ACTS_ON_PAGE = new Set(["click", "fill", "fillFields", "press", "upload", "download"]);
+const BOT_CHECK_TEXT =
+  "This page is a bot check. ConsensFlow does not answer it. Use request-login (MCP requestLogin) with this address so that the owner can, or use another source.";
+const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 800 });
+const DEFAULT_COLOR_SCHEME = "light";
 const FILE_CHOOSER_WAIT_MS = 5000;
 const DOWNLOAD_START_WAIT_MS = 6000;
 const DOWNLOAD_FINISH_WAIT_MS = 15000;
+/** How long a page may take to name its frames before a download from it is refused. */
+const DOWNLOAD_PAGE_WAIT_MS = 2000;
+/** With the three waits above this stays below the host's limit for one action (`PERFORM_TIMEOUT`). */
+const DOWNLOAD_TURN_WAIT_MS = 8000;
 /** Linux allows 255 bytes, and Windows 260 characters for the whole path. */
 const MAX_DOWNLOAD_NAME_BYTES = 160;
 const MAX_DOWNLOAD_EXTENSION_BYTES = 16;
 /** How long a frame may take to say what it holds before a picture covers it whole. */
 const FRAME_ANSWER_WAIT_MS = 5000;
-/** How long a tab may still arrive after the key press that opened it, or after its opener closed. */
-const NEW_TAB_ARRIVAL_MS = 30000;
+/** How long Chrome may take to open a tab it was asked for. */
+const NEW_TAB_WAIT_MS = 10000;
+const STRAY_CLOSE_WAIT_MS = 1000;
 /** A full-page picture stops at this many widths; anything taller shrinks past reading. */
 const FULL_PAGE_MAX_ASPECT = 4;
 
@@ -166,6 +181,7 @@ const STALE_REASON_MESSAGES = Object.freeze({
   focus_drifted: "Focused control drifted since last observation; run inspect or pass element_ref.",
   no_focused_control: "No verified focused control for activating key; run inspect or pass element_ref.",
   pre_dispatch_failed: "Target element could not be interacted with before dispatch; run inspect to refresh.",
+  another_download: "Another download is running, so nothing was clicked. Try again in a moment.",
   verify_failed: "Target element could not be verified on the current page; run inspect to refresh.",
 });
 
@@ -205,6 +221,7 @@ let executablePath = null;
 let allowNoSandbox = false;
 let browser = null;
 let context = null;
+let root = null; // debugger session of the whole standing browser
 let tabCounter = 0;
 let generation = 0;
 const liveObjIdSymbolKey = `cf4_obj_id_${crypto.randomBytes(16).toString("hex")}`;
@@ -215,10 +232,12 @@ const tabState = new Map(); // tabRef -> per-tab owner scope, observation, telem
 // never reuses it.
 const activeTabByScope = new Map(); // scope -> tabRef
 const closedScopes = new Set();
-let sparePage = null; // blank page a persistent context starts with, until a scope takes it
-const ownPages = new WeakSet(); // pages this adapter opened itself
-const openingPages = new Set(); // its `newPage` calls still under way
-let tabSources = []; // { scope, urls, isPress, at } of what may yet have opened a tab that names no opener
+// In the standing browser only:
+const agentTargets = new Map(); // Chrome's ID of a page that an agent opened, or that such a page opened -> scope
+const ownerTabs = new Map(); // key -> { page, targetId } of a tab the host opened for the owner
+let frontTarget = null; // Chrome's ID of the owner's tab that stays in front
+
+const isStanding = () => mode === "standing";
 
 // Prevent EPIPE on stdout from leaving orphaned browser children on sudden host kill.
 process.stdout.on("error", () => {
@@ -230,7 +249,8 @@ process.stderr.on("error", () => {});
 // 2. Wire, Redaction & No-Echo Helpers
 // =============================================================================
 
-function writeResponse(payload) {
+/** Writes one line to the host: an answer with the `id` of its request, or an event without one. */
+function tellHost(payload) {
   if (shuttingDown) return;
   try {
     // Half of a surrogate pair, from a cut or from the page itself, is JSON the host cannot read.
@@ -258,6 +278,21 @@ async function orNullWithin(ms, work) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Looks until `look` finds something, for at most `ms`. */
+async function until(look, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    const found = look();
+    if (found) return found;
+  }
+  return look();
+}
+
+/** Makes a function that runs what it is given one after the other. */
+function oneAtATime() {
+  let last = Promise.resolve();
+  return (work) => (last = last.catch(() => {}).then(work));
 }
 
 function sha256(text) {
@@ -403,7 +438,7 @@ function currentPageSafeUrl(page, isAuth) {
 }
 
 function safeAuthenticatedErrorMessage(method, code) {
-  if (method === "init") return "authenticated browser session failed to initialize";
+  if (method === "init") return "the CF4 browser could not be connected";
   if (code === "tab-not-found") return "authenticated browser tab not found";
   if (code === "refused") return "authenticated browser action refused";
   if (code === "timeout") return "authenticated browser action timed out";
@@ -445,7 +480,7 @@ function looksLikeOpaqueSecretWord(word) {
 }
 
 /**
- * Strictly sanitizes a candidate interactive control label for `controlledPersistent` mode BEFORE
+ * Strictly sanitizes a candidate interactive control label for `standing` mode BEFORE
  * clipping to `MAX_AUTH_LABEL_CHARS` (64), so emails/OTPs/tokens straddling char 64 can never be
  * truncated into bypassing redaction.
  */
@@ -605,7 +640,7 @@ function scrubInputValuesForNoEcho(rawText, values) {
 }
 
 function makeFailure(step, st, extraDom = [], redactValues = []) {
-  if (mode === "controlledPersistent") {
+  if (isStanding()) {
     const count = (st?.structuralChangeCount ?? 0) + extraDom.length;
     return {
       failingStep: sanitizeText(step, 120),
@@ -651,7 +686,7 @@ function makeDispatchUncertainResult(kind, tabRef, page, st, isAuth) {
 }
 
 function makeStaleTargetResult(kind, reason, tabRef, page, st) {
-  const isAuth = mode === "controlledPersistent";
+  const isAuth = isStanding();
   if (reason === "document_changed") st.observation = null;
   const safeReason = Object.prototype.hasOwnProperty.call(STALE_REASON_MESSAGES, reason) ? reason : "verify_failed";
   const safeStep = KNOWN_ACTION_KINDS.has(kind) ? kind : "action";
@@ -664,7 +699,7 @@ function makeStaleTargetResult(kind, reason, tabRef, page, st) {
 }
 
 function makePressFocusRefusal(reason, tabRef, page, st) {
-  const isAuth = mode === "controlledPersistent";
+  const isAuth = isStanding();
   if (reason === "document_changed") st.observation = null;
   const safeReason = Object.prototype.hasOwnProperty.call(PRESS_FOCUS_REASON_MESSAGES, reason)
     ? reason
@@ -916,33 +951,22 @@ function isValidHtmlConstrainedInputValue(inputType, raw) {
 // 4. Browser Lifecycle, Page Tracking & Sign-In Detection
 // =============================================================================
 
-function launchChromiumOptions(extra = {}, launchMode = mode) {
-  const isDisposable = launchMode === "disposable";
-  const ignoreDefaultArgs = isDisposable
-    ? ["--password-store=basic"]
-    : ["--use-mock-keychain", "--password-store=basic"];
-  if (!allowNoSandbox) {
-    ignoreDefaultArgs.push("--no-sandbox");
-  }
-  const extraArgs = Array.isArray(extra.args) ? extra.args : [];
-  const rest = { ...extra };
-  delete rest.args;
-  const baseArgs = [
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-sync",
-    "--disable-background-networking",
-  ];
-  if (isDisposable) baseArgs.push("--use-mock-keychain");
+function launchChromiumOptions(extraArgs = []) {
   const opts = {
     headless: true,
     chromiumSandbox: !allowNoSandbox,
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
-    ignoreDefaultArgs,
-    args: [...baseArgs, ...extraArgs],
-    ...rest,
+    ignoreDefaultArgs: ["--password-store=basic", ...(allowNoSandbox ? [] : ["--no-sandbox"])],
+    args: [
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-background-networking",
+      "--use-mock-keychain",
+      ...extraArgs,
+    ],
   };
   if (executablePath) opts.executablePath = executablePath;
   return opts;
@@ -960,12 +984,16 @@ async function loadPlaywright(modulePath) {
   return playwrightMod;
 }
 
-async function resolveLocalLighthouse(explicitPath) {
+/**
+ * The Lighthouse that CF4 installed and checked. Only beside a Playwright that CF4 does not manage
+ * (`isExternal`) may it be any other one found there.
+ */
+async function resolveLocalLighthouse(explicitPath, isExternal) {
   const candidates = [];
   if (explicitPath && fs.existsSync(explicitPath)) {
     candidates.push(path.resolve(explicitPath));
   }
-  if (playwrightModulePath) {
+  if (isExternal && playwrightModulePath) {
     const nmDir = path.resolve(path.dirname(playwrightModulePath), "..");
     for (const rel of ["lighthouse/core/index.js", "lighthouse/core/index.cjs", "lighthouse/index.js"]) {
       const p = path.join(nmDir, rel);
@@ -981,6 +1009,7 @@ async function resolveLocalLighthouse(explicitPath) {
       // Try next candidate.
     }
   }
+  if (!isExternal) return null;
   try {
     const mod = await import("lighthouse");
     const fn = mod.default ?? mod;
@@ -1011,8 +1040,14 @@ function openTabsInScope(scope) {
   return [...tabs.keys()].filter((ref) => tabState.get(ref)?.scope === scope);
 }
 
-/** Files `page` under `scope` and returns its new tab reference. */
+function tabRefOf(page) {
+  return [...tabs].find(([, filed]) => filed === page)?.[0];
+}
+
+/** Files `page` under `scope`, unless it is filed already, and returns its tab reference. */
 function registerTab(page, scope) {
+  const known = tabRefOf(page);
+  if (known) return known;
   tabCounter += 1;
   const tabRef = `tab-${tabCounter}`;
   tabs.set(tabRef, page);
@@ -1034,6 +1069,7 @@ function attachPageListeners(tabRef, page, scope) {
     docLoadSeq: 0,
     lastClearedByReload: false,
     cdpSession: null,
+    prepared: null,
   };
   tabState.set(tabRef, st);
 
@@ -1044,21 +1080,19 @@ function attachPageListeners(tabRef, page, scope) {
       st.observation = null;
     }
   });
-  const visited = new Set([page.url()]);
-  page.on("framenavigated", (frame) => visited.add(frame.url()));
-  // A tab the page opens belongs to whoever holds the page.
-  page.on("popup", (popup) => adoptTab(popup, scope));
+  // A tab the page opens belongs to whoever holds the page. An isolated browser has one holder, who gets every tab.
+  if (isStanding()) page.on("popup", (popup) => adoptTab(popup, scope));
   page.on("console", (msg) => {
-    if (mode === "controlledPersistent") return;
+    if (isStanding()) return;
     if (msg.type() === "error") pushBounded(st.consoleErrors, sanitizeText(msg.text()));
   });
   page.on("pageerror", (err) => {
-    if (mode === "controlledPersistent") return;
+    if (isStanding()) return;
     pushBounded(st.consoleErrors, sanitizeText(err?.message || String(err)));
   });
   page.on("requestfailed", (req) => {
     const method = String(req.method() || "GET").toUpperCase();
-    const isAuth = mode === "controlledPersistent";
+    const isAuth = isStanding();
     const url = strictOriginPath(req.url(), isAuth);
     if (isAuth) {
       pushBounded(st.failedRequests, `FAILED ${method} ${url || "[redacted]"}`);
@@ -1070,13 +1104,10 @@ function attachPageListeners(tabRef, page, scope) {
   page.on("response", (res) => {
     const status = res.status();
     const req = res.request();
-    if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
-      st.lastMainStatus = status;
-      st.siteBlock = classifySiteBlock(status, typeof res.headers === "function" ? res.headers() : {});
-    }
+    if (isForDocumentOf(page, req)) noteSiteAnswer(st, res);
     if (status >= 400) {
       const method = String(req.method() || "GET").toUpperCase();
-      const url = strictOriginPath(res.url(), mode === "controlledPersistent");
+      const url = strictOriginPath(res.url(), isStanding());
       pushBounded(st.failedRequests, `${status} ${method} ${url || "[redacted]"}`);
     }
   });
@@ -1086,7 +1117,6 @@ function attachPageListeners(tabRef, page, scope) {
       st.cdpSession = null;
       cdp.detach?.().catch(() => {});
     }
-    rememberTabSource({ scope, urls: [...visited], isPress: false });
     tabs.delete(tabRef);
     tabState.delete(tabRef);
     if (activeTabByScope.get(scope) === tabRef) {
@@ -1097,97 +1127,118 @@ function attachPageListeners(tabRef, page, scope) {
   });
 }
 
-/** Files a tab that a page opened under `scope`, or closes it when no holder is there to have it. */
+function isForDocumentOf(page, request) {
+  return request.isNavigationRequest() && request.frame() === page.mainFrame();
+}
+
+function noteSiteAnswer(st, response) {
+  st.lastMainStatus = response.status();
+  st.siteBlock = classifySiteBlock(st.lastMainStatus, typeof response.headers === "function" ? response.headers() : {});
+}
+
+/** Files a tab that opened by itself. */
 function adoptTab(page, scope) {
-  if (page.isClosed()) return;
-  if (scope === null || closedScopes.has(scope)) {
-    void page.close().catch(() => {});
-    return;
-  }
-  const st = tabState.get(registerTab(page, scope));
-  // The tab is announced only after its first response, which the listener above has then missed.
-  page
-    .evaluate(() => performance.getEntriesByType("navigation")[0]?.responseStatus)
-    .then((status) => {
-      if (!status || st.lastMainStatus !== null) return;
-      st.lastMainStatus = status;
-      st.siteBlock = classifySiteBlock(status, {});
-    })
-    .catch(() => {});
+  if (page.isClosed() || closedScopes.has(scope) || tabRefOf(page)) return;
+  const tabRef = registerTab(page, scope);
+  if (!activeTabByScope.has(scope)) activeTabByScope.set(scope, tabRef);
+  const st = tabState.get(tabRef);
+  st.prepared = Promise.allSettled([noteFirstAnswer(page, st), isStanding() && prepareAgentPage(page)]);
+}
+
+/** Playwright announces a tab only after the site's first answer, which the listeners of the tab have then missed. */
+async function noteFirstAnswer(page, st) {
+  const requests = await page.requests();
+  const answer = requests.filter((request) => isForDocumentOf(page, request)).findLast((request) => request.existingResponse());
+  if (answer && st.lastMainStatus === null) noteSiteAnswer(st, answer.existingResponse());
+}
+
+/** Gives an agent's page in the owner's browser what a page of an isolated one has from its start. */
+async function prepareAgentPage(page) {
+  await page.setViewportSize(DEFAULT_VIEWPORT);
+  await page.emulateMedia({ colorScheme: DEFAULT_COLOR_SCHEME });
+  await page.addInitScript(installPageFillGuard, fillGuardSymbolKey);
+  // The first document of a page that another one opened has loaded without that script.
+  const guard = (frame) => orNullWithin(FRAME_ANSWER_WAIT_MS, frame.evaluate(installPageFillGuard, fillGuardSymbolKey));
+  await Promise.all(page.frames().map(guard));
+}
+
+/** Opens a tab in the standing browser. Its address tells it from one the owner opens meanwhile. */
+async function openStandingTab({ inFront }) {
+  const url = `about:blank#cf4-${crypto.randomUUID()}`;
+  const [page, { targetId }] = await Promise.all([
+    context.waitForEvent("page", { predicate: (opened) => opened.url() === url, timeout: NEW_TAB_WAIT_MS }),
+    root.send("Target.createTarget", { url, background: !inFront }),
+  ]);
+  return { page, targetId };
+}
+
+/** Opens a tab for an agent, behind the owner's. */
+async function openAgentTab(scope) {
+  if (!isStanding()) return context.newPage();
+  const { page, targetId } = await openStandingTab({ inFront: false });
+  agentTargets.set(targetId, scope);
+  await prepareAgentPage(page);
+  return page;
 }
 
 /**
- * Remembers what may have opened a tab that names no opener: Enter with a modifier on a link, or a
- * page that has closed since. Such a tab is announced only once it has loaded.
+ * Shows the owner the page at `url` in a tab that stays theirs, or brings that tab back to the front.
+ * An open one keeps its address: the owner may be typing in it.
  */
-function rememberTabSource(source) {
-  tabSources = [...recentTabSources(), { ...source, at: Date.now() }];
-}
-
-function recentTabSources() {
-  return tabSources.filter((source) => Date.now() - source.at < NEW_TAB_ARRIVAL_MS);
-}
-
-/** Whether a page at `url` names itself as `referrer`: in full to its own site, by its origin to others. */
-function isReferrerOf(url, referrer) {
-  return Boolean(referrer) && URL.canParse(url) && [url.split("#")[0], `${new URL(url).origin}/`].includes(referrer);
-}
-
-/** The scope that opened `page`, which names no opener, or null when that is not certain. */
-async function scopeThatOpened(page) {
-  if (mode !== "controlledPersistent") return 0;
-  const referrer = await orNullWithin(FRAME_ANSWER_WAIT_MS, page.evaluate(() => document.referrer));
-  const recent = recentTabSources();
-  // With several holders among them, the page the tab came from may tell them apart.
-  const named = recent.filter(({ urls }) => urls.some((url) => isReferrerOf(url, referrer)));
-  const sources = [recent, named].find((some) => new Set(some.map(({ scope }) => scope)).size === 1);
-  if (!sources) return null;
-  // A key opens one tab. A page may have opened several before it closed.
-  const press = sources.find(({ isPress }) => isPress);
-  tabSources = recent.filter((source) => source !== press);
-  return sources[0].scope;
-}
-
-/** Finds the holder of a tab that has just opened, unless it is ours or its opener's "popup" event did. */
-async function claimTab(page) {
-  await Promise.allSettled([...openingPages]);
-  const opener = await page.opener();
-  if (opener || ownPages.has(page) || [...tabs.values()].includes(page)) return;
-  adoptTab(page, await scopeThatOpened(page));
-}
-
-/** Follows what the browser does by itself. */
-function watchContext() {
-  const watched = context;
-  watched.on("page", (page) => void claimTab(page).catch(() => {}));
-  // A browser that ended takes this process along, so that the host starts a new one.
-  watched.on("close", () => {
-    if (context === watched) void shutdownAndExit(0);
-  });
-}
-
-async function openOwnPage() {
-  const opening = context.newPage().then((page) => {
-    ownPages.add(page);
-    return page;
-  });
-  openingPages.add(opening);
-  try {
-    return await opening;
-  } finally {
-    openingPages.delete(opening);
+async function showOwnerTab({ key, url }) {
+  let shown = ownerTabs.get(key);
+  if (!shown) {
+    shown = await openStandingTab({ inFront: true });
+    ownerTabs.set(key, shown);
+    const { page, targetId } = shown;
+    page.on("close", () => {
+      ownerTabs.delete(key);
+      if (frontTarget === targetId) frontTarget = null;
+      tellHost({ event: "ownerTab", key, what: "closed" });
+    });
+    const address = () => page.url().split(/[?#]/)[0];
+    let last = address();
+    page.on("framenavigated", (frame) => {
+      if (frame !== page.mainFrame() || address() === last) return;
+      last = address();
+      tellHost({ event: "ownerTab", key, what: "moved" });
+    });
+    if (url) void page.goto(url).catch(() => {});
   }
+  frontTarget = shown.targetId;
+  await shown.page.bringToFront();
+}
+
+/** Leaves the owner's tab open and stops keeping it in front. */
+function releaseOwnerTab({ key }) {
+  const released = ownerTabs.get(key);
+  if (released && released.targetId === frontTarget) frontTarget = null;
+}
+
+/** Chrome shows every page that an agent's page opens. The owner may be typing a password: their tab goes back in front at once. */
+async function keepOwnerInFront() {
+  root.on("Target.targetCreated", ({ targetInfo: { targetId, openerId } }) => {
+    if (!agentTargets.has(openerId)) return;
+    agentTargets.set(targetId, agentTargets.get(openerId));
+    if (frontTarget) root.send("Target.activateTarget", { targetId: frontTarget }).catch(() => {});
+  });
+  root.on("Target.targetDestroyed", ({ targetId }) => agentTargets.delete(targetId));
+  await root.send("Target.setDiscoverTargets", { discover: true });
+}
+
+/** Answers what an agent's page asks, as Playwright does by itself. Any other page asks its owner. */
+function answerDialog(dialog) {
+  if (![...tabs.values()].includes(dialog.page())) return;
+  void (dialog.type() === "beforeunload" ? dialog.accept() : dialog.dismiss()).catch(() => {});
 }
 
 /** Returns the scope's active tab, opening its first one when it has none. */
 async function ensureActivePage(scope) {
   const active = activeTabByScope.get(scope);
   if (active) return { tabRef: active, page: tabs.get(active) };
-  let page = sparePage;
-  sparePage = null;
-  if (!page || page.isClosed?.()) page = await openOwnPage();
+  const page = await openAgentTab(scope);
   if (closedScopes.has(scope)) {
-    await page.close().catch(() => {});
+    await closeTabs([page]);
     throw makeTypedError("refused", "browser tabs were closed");
   }
   const tabRef = registerTab(page, scope);
@@ -1195,10 +1246,51 @@ async function ensureActivePage(scope) {
   return { tabRef, page };
 }
 
+const inClosingOrder = oneAtATime();
+
+/**
+ * Closes agents' tabs. Chrome on Windows and Linux ends with its last tab, so one blank tab stays.
+ * Two agents that leave together would each count on the other's tabs, hence one after the other.
+ */
+function closeTabs(pages, { keepSpare = true } = {}) {
+  return inClosingOrder(async () => {
+    if (isStanding() && keepSpare) {
+      const open = context?.pages() ?? [];
+      const isLast = pages.length > 0 && open.length > 0 && open.every((page) => pages.includes(page));
+      if (isLast) await openSpareTab();
+    }
+    await Promise.all(pages.map((page) => page.close().catch(() => {})));
+  });
+}
+
+/**
+ * Closes what is still open of agents that have left the standing browser. Playwright says nothing of a
+ * page whose opener has closed itself, so such a page is no tab of anybody, but Chrome shows it.
+ */
+function closeStrays({ keepSpare = true } = {}) {
+  return inClosingOrder(async () => {
+    const strays = [...agentTargets].filter(([, scope]) => closedScopes.has(scope)).map(([targetId]) => targetId);
+    if (strays.length === 0) return;
+    if (keepSpare) {
+      const { targetInfos } = await root.send("Target.getTargets");
+      const open = targetInfos.filter(({ type }) => type === "page");
+      if (open.length > 0 && open.every(({ targetId }) => strays.includes(targetId))) await openSpareTab();
+    }
+    const close = (targetId) => root.send("Target.closeTarget", { targetId }).then(() => targetId, () => null);
+    const closing = await Promise.all(strays.map(close));
+    await until(() => !closing.some((targetId) => agentTargets.has(targetId)), STRAY_CLOSE_WAIT_MS);
+  });
+}
+
+function openSpareTab() {
+  return context?.newPage({ background: true }).catch(() => {});
+}
+
 /** Closes every tab of one scope for good, leaving the rest of the session running. */
 async function closeScope(scope) {
   closedScopes.add(scope);
-  await Promise.all(openTabsInScope(scope).map((ref) => tabs.get(ref).close().catch(() => {})));
+  await closeTabs(openTabsInScope(scope).map((ref) => tabs.get(ref)));
+  await closeStrays();
 }
 
 /** Classifies the main document's answer from its status and the headers bot-check vendors document. */
@@ -1236,7 +1328,7 @@ function isLoginLikeUrl(rawUrl) {
 
 /** Whether the page in this tab wants the owner to sign in. Says nothing about any other site. */
 async function needsSignIn(page, st, requestedUrl) {
-  if (mode !== "controlledPersistent") return false;
+  if (!isStanding()) return false;
   if (st.lastMainStatus === 401) return true;
   if (requestedUrl && !isLoginLikeUrl(requestedUrl) && isLoginLikeUrl(page.url())) {
     return true;
@@ -1254,6 +1346,36 @@ async function needsSignIn(page, st, requestedUrl) {
   return false;
 }
 
+/**
+ * Connects to the owner's running Chrome, which asks them first. Its tabs stay as they are.
+ * `timeout: 0` waits for their click: the host ends this process when it gives up.
+ * `maxPageAttachTime` is not in Playwright's types. Without it one frozen tab blocks the connection.
+ */
+async function connectStanding(pw, { endpoint, browserPid }) {
+  try {
+    browser = await pw.chromium.connectOverCDP(endpoint, {
+      noDefaults: true,
+      isLocal: true,
+      timeout: 0,
+      maxPageAttachTime: 10_000,
+    });
+    root = await browser.newBrowserCDPSession();
+    const { processInfo } = await root.send("SystemInfo.getProcessInfo");
+    if (processInfo.find(({ type }) => type === "browser")?.id !== browserPid) {
+      throw makeTypedError("connect-stranger", "another program answered");
+    }
+    context = browser.contexts()[0];
+    context.on("dialog", answerDialog);
+    await keepOwnerInFront();
+  } catch (err) {
+    context = null;
+    await browser?.close().catch(() => {});
+    if (err?.cf4Code) throw err;
+    const isRefusal = !browser && /\b403\b/.test(err?.message);
+    throw makeTypedError(isRefusal ? "connect-refused" : "connect-stale", "Chrome did not let this program in");
+  }
+}
+
 async function handleInit(params) {
   mode = params.mode || "disposable";
   executablePath = params.executablePath || null;
@@ -1263,36 +1385,23 @@ async function handleInit(params) {
   // Both diagnostics launch and close their own disposable browser.
   if (params.sessionKey?.startsWith("diag-")) return { ready: true, mode };
 
-  const viewport = parseViewport(params.viewport) || { width: 1280, height: 800 };
-  const colorScheme = parseColorScheme(params.colorScheme) || "light";
-
-  if (mode === "controlledPersistent") {
-    if (!params.profileDir) throw new Error("controlledPersistent mode requires profileDir");
-    context = await pw.chromium.launchPersistentContext(
-      params.profileDir,
-      launchChromiumOptions({ viewport, colorScheme }, "controlledPersistent"),
-    );
-    await installFillGuardDispatcher(context);
-    // Clean session boundary (`T-1660`): open one fresh blank page and close every restored page.
-    const preexisting = [...context.pages()];
-    watchContext();
-    sparePage = await openOwnPage();
-    for (const oldPage of preexisting) {
-      try {
-        if (!oldPage.isClosed?.()) await oldPage.close();
-      } catch {
-        // Ignore already-closed restored pages.
-      }
-    }
+  if (isStanding()) {
+    await connectStanding(pw, params);
   } else {
-    browser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
-    context = await browser.newContext({ viewport, colorScheme });
-    await installFillGuardDispatcher(context);
-    watchContext();
+    browser = await pw.chromium.launch(launchChromiumOptions());
+    context = await browser.newContext({ viewport: DEFAULT_VIEWPORT, colorScheme: DEFAULT_COLOR_SCHEME });
+    await context.addInitScript(installPageFillGuard, fillGuardSymbolKey);
   }
+  const watched = context;
+  // A browser that ended takes this process along, so that the host learns of it.
+  watched.on("close", () => {
+    if (context === watched) void shutdownAndExit(0);
+  });
+  if (!isStanding()) watched.on("page", (page) => adoptTab(page, 0));
   return { ready: true, mode };
 }
 
+/** Ends an isolated browser. In the standing one it closes agents' tabs and lets go of the rest. */
 async function closeBrowserResources() {
   for (const st of tabState.values()) {
     if (st?.cdpSession) {
@@ -1300,20 +1409,21 @@ async function closeBrowserResources() {
       st.cdpSession = null;
     }
   }
+  const agentPages = [...tabs.values()];
   tabs.clear();
   tabState.clear();
   activeTabByScope.clear();
-  sparePage = null;
-  if (context) {
-    const c = context;
-    context = null;
-    await c.close().catch(() => {});
+  const [c, b] = [context, browser];
+  context = null;
+  browser = null;
+  if (isStanding()) {
+    for (const scope of agentTargets.values()) closedScopes.add(scope);
+    await closeTabs(agentPages, { keepSpare: false });
+    await closeStrays({ keepSpare: false });
+  } else {
+    await c?.close().catch(() => {});
   }
-  if (browser) {
-    const b = browser;
-    browser = null;
-    await b.close().catch(() => {});
-  }
+  await b?.close().catch(() => {});
 }
 
 async function shutdownAndExit(code) {
@@ -2465,7 +2575,7 @@ async function buildObservation(tabRef, page, options = {}) {
   generation += 1;
   const currentGen = generation;
 
-  const isAuth = mode === "controlledPersistent";
+  const isAuth = isStanding();
   const redactInputValues = Array.isArray(options.redactInputValues) ? options.redactInputValues : [];
   const suppressValueRefs = options.suppressValueSnippetsForRefs instanceof Set ? options.suppressValueSnippetsForRefs : null;
   const sanitizeNoEcho = (raw, limit) => {
@@ -2671,7 +2781,7 @@ async function verifyTargetFresh(page, obs, expected, opts = {}) {
     }
   }
   const actualMeta = await fetchControlMeta(page, expected.pwRef, {
-    authMode: mode === "controlledPersistent",
+    authMode: isStanding(),
     checkOcclusion: Boolean(opts.checkOcclusion),
     expectedHitPoint: opts.expectedHitPoint || null,
     expectedTopPoint: opts.expectedTopPoint || null,
@@ -2843,7 +2953,7 @@ async function verifyPointHoverStability(page, obs, entry, prePoint, opts) {
 }
 
 /**
- * Self-contained Playwright init-script callback (`context.addInitScript(installPageFillGuard, key)`).
+ * Self-contained Playwright init-script callback (`addInitScript(installPageFillGuard, key)`).
  * Registers inert capture-phase listeners BEFORE any page script runs (ZERO prototype patching!)
  * so during native `loc.fill()` focus-stealing `beforeinput`/`blur`/`focus` handlers are canceled
  * before text can reach a foreign input (`m-5820`, `m-5824`).
@@ -2955,11 +3065,6 @@ function installPageFillGuard(symKey) {
   } catch {
     window[sym] = ctrl;
   }
-}
-
-async function installFillGuardDispatcher(ctx) {
-  if (!ctx || typeof ctx.addInitScript !== "function") return;
-  await ctx.addInitScript(installPageFillGuard, fillGuardSymbolKey);
 }
 
 async function armFillGuardOnElement(loc, token) {
@@ -3266,7 +3371,9 @@ async function handleSelectTab(action, scope, isAuth) {
   activeTabByScope.set(scope, ref);
   try {
     st.observation = null;
-    await page.bringToFront();
+    await st.prepared;
+    // In the standing browser the front is the owner's.
+    if (!isStanding()) await page.bringToFront();
     const obs = await buildObservation(ref, page);
     return { ok: true, ...obs, failure: null };
   } catch (err) {
@@ -3284,7 +3391,7 @@ async function handleCloseTab(action, scope, isAuth) {
   const { page, st } = found;
   try {
     st.observation = null;
-    await page.close();
+    await closeTabs([page]);
     return {
       ok: true,
       tabRef: activeTabByScope.get(scope) ?? null,
@@ -3522,26 +3629,128 @@ function safeDownloadName(suggested) {
   return (shortName + shortExt).replace(/[.\s]+$/, "") || "download";
 }
 
-async function saveDownload(download, target) {
-  const saved = await orNullWithin(DOWNLOAD_FINISH_WAIT_MS, download.saveAs(target).then(() => true));
+/** Waits for the file that `click` starts in an isolated browser, and saves it in `dir`. */
+async function downloadFromPage(dir, page, click) {
+  let download = null;
+  const keep = (started) => (download ??= started);
+  page.on("download", keep);
+  try {
+    const clicked = await click();
+    if (!clicked.ok) return { refusal: clicked.result };
+    if (!(await until(() => download, DOWNLOAD_START_WAIT_MS))) return { failure: "no_download" };
+  } finally {
+    page.off("download", keep);
+  }
+  const fileName = safeDownloadName(download.suggestedFilename());
+  const saving = download.saveAs(path.join(dir, fileName)).then(() => true);
+  const saved = await orNullWithin(DOWNLOAD_FINISH_WAIT_MS, saving);
   await (saved ? download.delete() : download.cancel()).catch(() => {});
-  return Boolean(saved);
+  return saved ? { fileName } : { failure: "download_failed" };
+}
+
+/** Ends a debugger session. While the page waits for a slow site Chrome does not answer that, so nobody waits for it. */
+function letGoOf(session) {
+  session.detach().catch(() => {});
+}
+
+/**
+ * Chrome's IDs of all frames of `page`, or null if the page does not answer: its script hangs, or it waits
+ * for a slow site. Frames of other sites run on their own and are asked one by one.
+ */
+async function frameIdsOf(page) {
+  const idsIn = ({ frame, childFrames = [] }) => [frame.id, ...childFrames.flatMap(idsIn)];
+  const idsFrom = async (target) => {
+    const session = await context.newCDPSession(target);
+    const answer = await orNullWithin(DOWNLOAD_PAGE_WAIT_MS, session.send("Page.getFrameTree"));
+    letGoOf(session);
+    return answer && idsIn(answer.frameTree);
+  };
+  const embedded = page.frames().filter((frame) => frame !== page.mainFrame());
+  // A frame that shares its parent's process has no session of its own, and is in the parent's tree.
+  const [own, ...others] = await Promise.all([idsFrom(page), ...embedded.map((frame) => idsFrom(frame).catch(() => null))]);
+  return own && [own, ...others].flatMap((ids) => ids ?? []);
+}
+
+const downloadMutex = oneAtATime();
+
+/**
+ * Waits for the file that `click` starts from `page` in the standing browser. Chrome has one download
+ * folder for everybody, so agents borrow it one at a time, and only for as long as it takes. Whoever
+ * would wait too long for their turn clicks nothing: the host would have given up on them by then.
+ */
+async function downloadInto(dir, page, click) {
+  let isTheirTurn = false;
+  let hasLeft = false;
+  const turn = downloadMutex(async () => {
+    if (hasLeft) return null;
+    isTheirTurn = true;
+    return borrowDownloadFolder(dir, page, click);
+  });
+  await orNullWithin(DOWNLOAD_TURN_WAIT_MS, turn);
+  if (isTheirTurn) return turn;
+  hasLeft = true;
+  return { notClicked: "another_download" };
+}
+
+/** Saves the file in `dir`. It counts only with proof that this page, or one it opened, started it and that Chrome finished it. */
+async function borrowDownloadFolder(dir, page, click) {
+  const session = await browser.newBrowserCDPSession();
+  let frames = null;
+  let file = null;
+  try {
+    frames = await context.newCDPSession(page);
+    const watching = frames.send("Page.enable").then(() => true);
+    const [ids, isWatched] = await Promise.all([frameIdsOf(page), orNullWithin(DOWNLOAD_PAGE_WAIT_MS, watching)]);
+    // Everybody else waits for the folder, so nobody holds it for a page that does not answer.
+    if (!ids || !isWatched) return { notClicked: "pre_dispatch_failed" };
+    const ours = new Set(ids);
+    // The page may start the download in a frame it adds for that, or in a page it opens.
+    frames.on("Page.frameAttached", ({ frameId, parentFrameId }) => {
+      if (ours.has(parentFrameId)) ours.add(frameId);
+    });
+    session.on("Target.targetCreated", ({ targetInfo }) => {
+      if (ours.has(targetInfo.openerId)) ours.add(targetInfo.targetId);
+    });
+    session.on("Browser.downloadWillBegin", ({ frameId, guid }) => {
+      if (!file && ours.has(frameId)) file = { guid, state: "inProgress" };
+    });
+    session.on("Browser.downloadProgress", ({ guid, state, filePath }) => {
+      if (guid === file?.guid) Object.assign(file, { state, path: filePath });
+    });
+    await session.send("Target.setDiscoverTargets", { discover: true });
+    await session.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dir, eventsEnabled: true });
+    const clicked = await click();
+    if (!clicked.ok) return { refusal: clicked.result };
+    if (!(await until(() => file, DOWNLOAD_START_WAIT_MS))) return { failure: "no_download" };
+    // This file keeps its folder. The owner's next one goes to theirs again.
+    await session.send("Browser.setDownloadBehavior", { behavior: "default", eventsEnabled: true });
+    if (!(await until(() => file.state !== "inProgress", DOWNLOAD_FINISH_WAIT_MS))) {
+      await session.send("Browser.cancelDownload", { guid: file.guid }).catch(() => {});
+    }
+    if (file.state !== "completed" || !file.path) return { failure: "download_failed" };
+    const saved = path.basename(file.path);
+    const fileName = safeDownloadName(saved);
+    if (fileName !== saved) fs.renameSync(path.join(dir, saved), path.join(dir, fileName));
+    return { fileName };
+  } finally {
+    await session.send("Browser.setDownloadBehavior", { behavior: "default" }).catch(() => {});
+    letGoOf(session);
+    if (frames) letGoOf(frames);
+  }
 }
 
 async function handleDownload(action, tabRef, page, st, isAuth, setDispatched, downloadDir) {
   const elRef = action.element_ref ?? action.elementRef;
-  const target = await preparePointerTarget("download", elRef, tabRef, page, st);
-  if (!target.ok) return { done: true, result: target.result };
-  const started = page.waitForEvent("download", { timeout: DOWNLOAD_START_WAIT_MS }).catch(() => null);
-  const clicked = await clickPrepared("download", target, tabRef, page, st, setDispatched);
-  if (!clicked.ok) return { done: true, result: clicked.result };
+  const click = async () => {
+    const target = await preparePointerTarget("download", elRef, tabRef, page, st);
+    return target.ok ? clickPrepared("download", target, tabRef, page, st, setDispatched) : target;
+  };
+  const save = isStanding() ? downloadInto : downloadFromPage;
+  const { notClicked, refusal, failure, fileName } = await save(downloadDir, page, click);
+  if (notClicked) return { done: true, result: makeStaleTargetResult("download", notClicked, tabRef, page, st) };
+  if (refusal) return { done: true, result: refusal };
   recordChange(st, isAuth, `downloaded from ${elRef}`);
-  const download = await started;
-  if (!download) return failAfterClick("download", "no_download", tabRef, page, st);
-  const fileName = safeDownloadName(download.suggestedFilename());
-  if (!(await saveDownload(download, path.join(downloadDir, fileName)))) {
-    return failAfterClick("download", "download_failed", tabRef, page, st);
-  }
+  if (failure) return failAfterClick("download", failure, tabRef, page, st);
   return { done: false, observeOptions: {}, extra: { downloadName: fileName } };
 }
 
@@ -3911,9 +4120,6 @@ async function handlePress(action, tabRef, page, st, isAuth, setDispatched) {
     };
   }
 
-  if (parsedKey.activating && parsedKey.modifiers.length > 0) {
-    rememberTabSource({ scope: st.scope, urls: [page.url()], isPress: true });
-  }
   let observeOptions = {};
   if (elRef !== null) {
     const resolved = resolveEntry(elRef, st);
@@ -4018,7 +4224,7 @@ async function handlePerform(params) {
   if (!action || typeof action !== "object") throw new Error("missing action payload");
   const kind = action.action;
   const scope = scopeOf(params);
-  const isAuth = mode === "controlledPersistent";
+  const isAuth = isStanding();
 
   if (kind === "closeSession") return handleCloseSession();
   if (kind === "selectTab") return handleSelectTab(action, scope, isAuth);
@@ -4026,6 +4232,10 @@ async function handlePerform(params) {
 
   const { tabRef, page } = await ensureActivePage(scope);
   const st = tabState.get(tabRef);
+  await st.prepared;
+  if (st.siteBlock?.challenge && ACTS_ON_PAGE.has(kind)) {
+    return makeActionFailure(tabRef, currentPageSafeUrl(page, isAuth), BOT_CHECK_TEXT, makeFailure("bot_check", st));
+  }
   let dispatched = false;
   const setDispatched = (v) => {
     dispatched = v;
@@ -4098,8 +4308,8 @@ async function handlePerform(params) {
 // 8. Layer 3 Diagnostics & JSON-RPC Main Loop
 // =============================================================================
 
-async function runLighthouseDiagnostic(pw, targetUrl, lighthouseModule) {
-  const lighthouseFn = await resolveLocalLighthouse(lighthouseModule);
+async function runLighthouseDiagnostic(pw, targetUrl, params) {
+  const lighthouseFn = await resolveLocalLighthouse(params.lighthouseModule, Boolean(params.isPlaywrightExternal));
   if (!lighthouseFn) {
     throw makeTypedError("unavailable", "Lighthouse diagnostic runner is not installed on this host.");
   }
@@ -4107,7 +4317,7 @@ async function runLighthouseDiagnostic(pw, targetUrl, lighthouseModule) {
   let diagBrowser = null;
   try {
     diagBrowser = await pw.chromium.launch(
-      launchChromiumOptions({ args: ["--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`] }, "disposable"),
+      launchChromiumOptions(["--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`]),
     );
     const runnerResult = await lighthouseFn(targetUrl, {
       port,
@@ -4158,7 +4368,7 @@ async function runInternalTraceDiagnostic(pw, targetUrl) {
   let diagBrowser = null;
   let diagContext = null;
   try {
-    diagBrowser = await pw.chromium.launch(launchChromiumOptions({}, "disposable"));
+    diagBrowser = await pw.chromium.launch(launchChromiumOptions());
     diagContext = await diagBrowser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await diagContext.newPage();
     const failed = [];
@@ -4231,7 +4441,7 @@ async function handleDiagnose(params) {
   }
   const pw = await loadPlaywright(params.playwrightModule);
   return kind === "lighthousePerformanceSeo"
-    ? runLighthouseDiagnostic(pw, targetUrl, params.lighthouseModule)
+    ? runLighthouseDiagnostic(pw, targetUrl, params)
     : runInternalTraceDiagnostic(pw, targetUrl);
 }
 
@@ -4273,21 +4483,27 @@ rl.on("line", (rawLine) => {
         await closeScope(scope);
         chainByScope.delete(scope);
         result = { closed: true };
+      } else if (req.method === "showOwnerTab") {
+        await showOwnerTab(req.params);
+        result = { shown: true };
+      } else if (req.method === "releaseOwnerTab") {
+        releaseOwnerTab(req.params);
+        result = { released: true };
       } else if (req.method === "diagnose") {
         result = await handleDiagnose(req.params || {});
       } else if (req.method === "close") {
         await closeBrowserResources();
-        writeResponse({ id, ok: true, result: { closed: true } });
+        tellHost({ id, ok: true, result: { closed: true } });
         void shutdownAndExit(0);
         return;
       } else {
         throw makeTypedError("unsupported", `unknown RPC method ${req.method}`);
       }
-      writeResponse({ id, ok: true, result });
+      tellHost({ id, ok: true, result });
     } catch (err) {
       const code = typeof err?.cf4Code === "string" ? err.cf4Code : "adapter-error";
-      const isAuthMode = mode === "controlledPersistent" || req?.params?.mode === "controlledPersistent";
-      writeResponse({
+      const isAuthMode = isStanding() || req?.params?.mode === "standing";
+      tellHost({
         id,
         ok: false,
         error: {

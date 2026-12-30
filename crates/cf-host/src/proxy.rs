@@ -36,9 +36,9 @@ fn refused_on_multiplexed_proxy(req: &HostRequest) -> bool {
         req,
         HostRequest::HostBrowserProvision
             | HostRequest::BrowserAuthOpen { .. }
-            | HostRequest::BrowserAuthResume
             | HostRequest::BrowserAuthStop
             | HostRequest::BrowserAuthClear
+            | HostRequest::BrowserLoginDone { .. }
             | HostRequest::BrowserLoginDismiss { .. }
             | HostRequest::BrowserViewerStart { .. }
             | HostRequest::BrowserViewerInput { .. }
@@ -695,6 +695,7 @@ mod tests {
         );
         // Desktop control, browser login dismiss, and agent desktop board calls are also refused on the multiplexed proxy.
         for req in [
+            HostRequest::BrowserLoginDone { request_id: "login-1".into() },
             HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::DesktopLeaseStatus,
             HostRequest::DesktopLeaseForceStop { expected_host_id: None, expected_boot_id: None },
@@ -820,6 +821,7 @@ mod tests {
             let _ = push_tx.send(HostEvent::BrowserAuthChanged {
                 session: cf_proto::BrowserAuthSessionView {
                     state: cf_proto::BrowserAuthState::Idle,
+                    browser_running: false,
                     same_user_notice: None,
                     persistent_browser_kind: None,
                     persistent_browser_label: None,
@@ -828,7 +830,6 @@ mod tests {
                     viewer_token_active: false,
                     updated_at_ms: 42,
                     pending_login_requests: Vec::new(),
-                    active_login_origin: None,
                 },
             });
         };

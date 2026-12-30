@@ -727,8 +727,8 @@ mod unix_impl {
             res.map_err(|e| ("viewer-input-failed".to_owned(), format!("failed to forward viewer input: {e}")))
         }
 
-        /// Stops one viewer by ID after validating that `owner_conn_id` matches the viewer's owner,
-        /// tearing down its RFB reader, `Xvnc` process tree, and private socket directory.
+        /// Stops one viewer by ID after validating that `owner_conn_id` matches the viewer's owner.
+        /// The display stays: the CF4 browser runs on it.
         pub fn stop_viewer_for_owner(&self, viewer_id: &str, owner_conn_id: u64) -> Result<(), (String, String)> {
             let active = {
                 let mut guard = self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -746,7 +746,6 @@ mod unix_impl {
 
             if let Some(v) = active {
                 v.shutdown();
-                let _ = self.stop_display();
             }
             Ok(())
         }
@@ -763,26 +762,20 @@ mod unix_impl {
             (removed, pending)
         }
 
-        /// Tears down all viewers (and the host display) owned by `conn_id` on client disconnect.
-        /// Returns `(stopped_viewer_ids, stopped_any)` so the caller can also tear down the host's
-        /// headless manual browser session.
-        pub fn stop_for_conn(&self, conn_id: u64) -> (Vec<String>, bool) {
+        /// Stops all viewers of `conn_id` on client disconnect. Returns their IDs. The display stays:
+        /// the CF4 browser runs on it.
+        pub fn stop_for_conn(&self, conn_id: u64) -> Vec<String> {
             let matched: Vec<Arc<ActiveViewer>> = {
                 let mut guard = self.viewers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ids: Vec<String> =
-                    guard.iter().filter(|(_, v)| v.owner_conn_id == conn_id).map(|(id, _)| id.clone()).collect();
-                ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
+                guard.extract_if(|_, viewer| viewer.owner_conn_id == conn_id).map(|(_, viewer)| viewer).collect()
             };
-            let stopped_any = !matched.is_empty();
-            let mut stopped_ids = Vec::with_capacity(matched.len());
-            for v in matched {
-                stopped_ids.push(v.viewer_id.clone());
-                v.shutdown();
-            }
-            if stopped_any {
-                let _ = self.stop_display();
-            }
-            (stopped_ids, stopped_any)
+            matched
+                .into_iter()
+                .map(|viewer| {
+                    viewer.shutdown();
+                    viewer.viewer_id.clone()
+                })
+                .collect()
         }
 
         /// Tears down every active viewer and the host `Xvnc` display (called on host shutdown),
@@ -1235,8 +1228,8 @@ mod non_unix_impl {
             (Vec::new(), None)
         }
 
-        pub fn stop_for_conn(&self, _conn_id: u64) -> (Vec<String>, bool) {
-            (Vec::new(), false)
+        pub fn stop_for_conn(&self, _conn_id: u64) -> Vec<String> {
+            Vec::new()
         }
 
         pub fn stop_all(&self) -> usize {

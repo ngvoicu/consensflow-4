@@ -45,6 +45,9 @@ const RECORDINGS: Record<string, string> = {
 /** How the made-up host starts where a test or a preview wants it otherwise than at rest. */
 export interface FixtureSeed extends BrowserSeed, CapabilitiesSeed, DesktopSeed {}
 
+/** Browser Use set to ConsensFlow, its runtime installed: the way to the CF4 browser is in Settings. */
+const BROWSER_USE = { capabilities: { browserUse: "consensflow" }, ready: true } as const;
+
 /** Computer Use set to ConsensFlow: its control is in the command bar. */
 const COMPUTER_USE = { capabilities: { computerUse: "consensflow" } } as const;
 
@@ -55,8 +58,20 @@ const COMPUTER_USE = { capabilities: { computerUse: "consensflow" } } as const;
 const PREVIEWS: Record<string, FixtureSeed> = {
   "capabilities-ready": { capabilities: { browserUse: "consensflow", computerUse: "consensflow" }, ready: true },
   "capabilities-codex-missing": { capabilities: { browserUse: "consensflow", computerUse: "consensflow" }, ready: true, noDesktopEngine: true },
-  "capabilities-codex-mixed": { capabilities: { browserUse: "consensflow" }, ready: true },
-  "login-request": { loginRequests: [LOGIN_REQUEST] },
+  "capabilities-codex-mixed": BROWSER_USE,
+  // What the CF4 browser waits for its owner to do, with and without an agent that waits for a sign-in.
+  "login-request": { browserState: "ready", loginRequests: [LOGIN_REQUEST] },
+  "browser-setup": { ...BROWSER_USE, browserState: "awaitingSetup" },
+  "browser-allow": { ...BROWSER_USE, browserState: "awaitingAllow", loginRequests: [LOGIN_REQUEST] },
+  "browser-disconnected": { ...BROWSER_USE, browserState: "disconnected", loginRequests: [LOGIN_REQUEST] },
+  "browser-other-profile": {
+    ...BROWSER_USE,
+    signedInBrowser: {
+      persistentBrowserKind: "unavailable",
+      persistentBrowserLabel: "Microsoft Edge",
+      persistentBrowserNotice: "The saved profile belongs to Microsoft Edge. Clear it to use Google Chrome.",
+    },
+  },
   // The one Computer Use control in each thing it does, and the two states only a warning under the bar tells.
   "computer-use": COMPUTER_USE,
   "computer-use-on": { ...COMPUTER_USE, desktopLease: { enabled: true, armed: true } },
@@ -200,9 +215,9 @@ class FixtureLink implements Link {
         return this.capabilities.provisioned();
       case "browserAuthStatus":
       case "browserAuthOpen":
-      case "browserAuthResume":
       case "browserAuthStop":
       case "browserAuthClear":
+      case "browserLoginDone":
       case "browserLoginDismiss":
         return this.browser.answer(request);
       case "browserViewerStart":

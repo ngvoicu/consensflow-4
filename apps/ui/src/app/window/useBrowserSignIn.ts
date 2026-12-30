@@ -5,7 +5,7 @@ import type { HostRequest } from "../../bindings/HostRequest";
 import type { Link } from "../../host/link";
 import { errorText } from "../../host/updates";
 import type { LoginRequests } from "../Board";
-import { newerBrowserAuth } from "../browser";
+import { newerBrowserAuth, openedWords } from "../browser";
 import { useLatest } from "../hooks";
 import { type Host, useHostReach } from "./useHost";
 
@@ -18,9 +18,9 @@ interface Told {
 export type BrowserSignIn = ReturnType<typeof useBrowserSignIn>;
 
 /**
- * The host's CF4 browser, for who waits for a sign-in in it: every project on the host shares it.
- * Known only on the reach it was told on. A host that is gone, not answering or being left
- * has nothing waiting that could be opened or dismissed.
+ * The host's CF4 browser, for what it waits for its owner to do and for who waits for a sign-in
+ * in it: every project on the host shares it. Known only on the reach it was told on. A host that
+ * is gone, not answering or being left has nothing waiting that could be opened or dismissed.
  */
 export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Host; onSaid: (words: string) => void }) {
   const { machineId, label } = host;
@@ -34,9 +34,9 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
   }
   const asks = useRef(0);
   const [viewerOpen, setViewerOpen] = useState(false);
-  /** Persistent host-level browser cleanup warning (e.g. Dismiss removed the strip while browser teardown stayed pending). */
+  /** A browser that did not end when it was stopped: its card is gone by then, so the window says it. */
   const [warning, setWarning] = useState<string | null>(null);
-  /** Active login requests for which the headless remote viewer was already auto-opened in this window. */
+  /** Login requests the remote viewer has opened for by itself, or was open for already, in this window. */
   const autoViewed = useRef(new Set<string>());
   const viewKey = (request: BrowserLoginRequestView) => `${machineId}:${request.id}:${request.createdAtMs}`;
   /**
@@ -92,43 +92,42 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
     return off;
   }, [link, reach, tell]);
 
-  /** Whether a sign-in is under way that the remote viewer shows: on a host with no screen of its own. */
-  const viewable = reach !== null && session?.state === "awaitingLogin" && session.interactiveViewerAvailable;
-  const activeHeadlessRequest =
-    viewable && session.activeLoginOrigin !== undefined
-      ? (session.pendingLoginRequests ?? []).find((one) => one.origin === session.activeLoginOrigin) ?? null
-      : null;
-  // On headless hosts, open the remote viewer once per new active login request ID without
-  // interrupting an already-open viewer or re-auto-opening after the owner closes it.
+  /** Whether there is a browser window that only the remote viewer shows: on a host with no screen of its own. */
+  const viewable = reach !== null && session?.browserRunning === true && session.interactiveViewerAvailable;
+  const pending = session?.pendingLoginRequests;
+  const viewerShows = viewerOpen || session?.viewerTokenActive === true;
+  // On headless hosts, open the remote viewer once per new login request ID, without interrupting
+  // an already-open viewer or opening it again after the owner closes it.
   useEffect(() => {
-    if (!activeHeadlessRequest || viewerOpen || session?.viewerTokenActive) {
+    if (!viewable) {
       return;
     }
-    const key = viewKey(activeHeadlessRequest);
-    if (autoViewed.current.has(key)) {
-      return;
+    const fresh = (pending ?? []).map(viewKey).filter((key) => !autoViewed.current.has(key));
+    for (const key of fresh) {
+      autoViewed.current.add(key);
     }
-    autoViewed.current.add(key);
-    setViewerOpen(true);
+    if (fresh.length > 0 && !viewerShows) {
+      setViewerOpen(true);
+    }
     // `viewKey` is of the machine named here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [machineId, activeHeadlessRequest, viewerOpen, session?.viewerTokenActive]);
-  // Unmount the remote viewer immediately when disconnected or when manual sign-in ends.
+  }, [machineId, viewable, pending, viewerShows]);
+  // Unmount the remote viewer immediately when disconnected or when the browser ends.
   useEffect(() => {
     if (viewerOpen && !viewable) {
       setViewerOpen(false);
     }
   }, [viewerOpen, viewable]);
 
-  // Clear host-scoped browser warning when switching machines/disconnecting or once browser reaches a clean state.
+  // Clear the warning when switching machines or disconnecting, and once the browser has ended or works again.
   useEffect(() => {
     setWarning(null);
   }, [reach]);
   useEffect(() => {
-    if (session?.state === "authenticated" || session?.state === "idle") {
+    if (session?.browserRunning === false || session?.state === "ready") {
       setWarning(null);
     }
-  }, [session?.state]);
+  }, [session?.browserRunning, session?.state]);
 
   /**
    * Asks something of the host's browser, and takes the browser as it answers. Answers why the
@@ -137,7 +136,7 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
   const askBrowser = async (
     request: HostRequest,
     onDone: (session: BrowserAuthSessionView) => void,
-    onRefused: (why: string, code: string | null, on: number) => string | null = (why) => why,
+    onRefused: (why: string, code: string | null) => string | null = (why) => why,
   ): Promise<string | null> => {
     const on = reachNow.current;
     if (on === null) {
@@ -151,7 +150,7 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
       }
       if (answer.kind !== "browserAuth") {
         refresh(on);
-        return answer.kind === "error" ? onRefused(answer.message, answer.code, on) : onRefused(`the host answered ${answer.kind}`, null, on);
+        return answer.kind === "error" ? onRefused(answer.message, answer.code) : onRefused(`the host answered ${answer.kind}`, null);
       }
       if (tell(on, answer.session)) {
         setWarning(null);
@@ -163,49 +162,37 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
     }
   };
 
-  /** What the Board shows of the sign-ins waited for, and what the person may do about each. */
+  /** What the Board shows of the browser and of the sign-ins waited for, and what the person may do about each. */
   const logins: LoginRequests = {
-    pending: session?.pendingLoginRequests ?? [],
+    pending: pending ?? [],
     hostLabel: label,
     state: session?.state,
-    activeLoginOrigin: session?.activeLoginOrigin,
     sameUserNotice: session?.sameUserNotice,
-    /**
-     * Brings/focuses or reopens the host's CF4 browser for a pending login request (`focus_if_open: true`).
-     * On headless hosts, ensures the remote manual browser is open/focused first (reopening it cleanly
-     * if the user closed Chrome inside Xvnc) and then opens `BrowserViewerModal`.
-     */
     onShowBrowser: (request) =>
-      askBrowser({ op: "browserAuthOpen", url: request.url, focus_if_open: true }, (opened) => {
-        const on = request.hostLabel || label;
-        if (opened.state === "awaitingLogin" && opened.interactiveViewerAvailable) {
-          autoViewed.current.add(viewKey(request));
+      askBrowser({ op: "browserAuthOpen", ...(request ? { request_id: request.id } : {}) }, (opened) => {
+        const inViewer = opened.browserRunning && opened.interactiveViewerAvailable;
+        if (inViewer) {
           setViewerOpen(true);
-          onSaid(`CF4 browser opened on ${on}. Sign in in the remote viewer, then click Done.`);
-        } else {
-          onSaid(`CF4 browser shown on ${on}. Sign in there, then click Done.`);
         }
+        const words = openedWords(opened, request?.hostLabel || label);
+        onSaid(request && opened.state === "ready" ? `${words} Sign in ${inViewer ? "in the remote viewer" : "there"}, then click Done.` : words);
       }),
-    /** Completes manual sign-in in one click and hands the browser back to waiting agents (`browserAuthResume`). */
-    onDone: () =>
-      askBrowser({ op: "browserAuthResume" }, () => onSaid("Sign-in complete: agents resumed with the saved CF4 browser session.")),
-    onDismiss: (request) =>
+    onStop: () =>
       askBrowser(
-        { op: "browserLoginDismiss", request_id: request.id },
-        () => onSaid(`Dismissed sign-in request for ${request.origin}.`),
-        (why, code, on) => {
-          const now = latest.current?.reach === on ? latest.current.session : session;
-          const stillPending = (now?.pendingLoginRequests ?? []).some((one) => one.id === request.id);
-          // When Dismiss already removed the pending request (e.g. `browser-cleanup-pending`, or a
-          // `browserAuthChanged` event unmounted the strip before the error landed), surface the
-          // warning in the persistent App banner so it is never lost or prefixed with "Not dismissed".
-          if (code === "browser-cleanup-pending" || !stillPending) {
-            setWarning(why);
-            return null;
+        { op: "browserAuthStop" },
+        () => onSaid(`CF4 browser stopped on ${label}. The saved profile is kept.`),
+        (why, code) => {
+          if (code !== "browser-cleanup-pending") {
+            return why;
           }
-          return why;
+          setWarning(why);
+          return null;
         },
       ),
+    onDone: (request) =>
+      askBrowser({ op: "browserLoginDone", request_id: request.id }, () => onSaid(`Sign-in done: the agents waiting for ${request.origin} are told.`)),
+    onDismiss: (request) =>
+      askBrowser({ op: "browserLoginDismiss", request_id: request.id }, () => onSaid(`Dismissed sign-in request for ${request.origin}.`)),
   };
 
   return {
@@ -215,7 +202,7 @@ export function useBrowserSignIn({ link, host, onSaid }: { link: Link; host: Hos
     logins,
     warning,
     clearWarning: () => setWarning(null),
-    /** Whether the remote viewer is asked for, and whether there is a sign-in for it to show. */
+    /** Whether the remote viewer is asked for, and whether there is a browser for it to show. */
     viewerOpen,
     viewerShown: viewerOpen && viewable,
     closeViewer: () => setViewerOpen(false),

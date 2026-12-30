@@ -237,10 +237,9 @@ impl BoardRuntime {
         let shown = self.project_shown(project, caller);
         board.project_remove(caller, project)?;
         // Retire the deleted project's monotonic in-memory incarnation token and stop/drain
-        // ONLY active disposable, controlled, or diagnostic sessions owned by that deleted
-        // project incarnation — preserving `<browser_root>/host-profile`, never
-        // interrupting another project's active holder, and never interrupting an owner's
-        // active `AwaitingLogin` manual browser / remote viewer (`m-5229`).
+        // ONLY the disposable and diagnostic sessions and the CF4 browser tabs of that deleted
+        // project incarnation — never another project's, and never the CF4 browser itself or its
+        // remote viewer, which belong to the owner (`m-5229`).
         if let Some(incarnation) = self.retire_project_incarnation(project.id) {
             self.browser.invalidate_project_incarnation(incarnation);
         }

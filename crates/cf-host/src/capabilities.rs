@@ -2413,10 +2413,10 @@ esac
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
-            HostRequest::BrowserAuthOpen { url: None, focus_if_open: false },
-            HostRequest::BrowserAuthResume,
+            HostRequest::BrowserAuthOpen { request_id: None },
             HostRequest::BrowserAuthStop,
             HostRequest::BrowserAuthClear,
+            HostRequest::BrowserLoginDone { request_id: "login-1".into() },
             HostRequest::BrowserLoginDismiss { request_id: "login-1".into() },
             HostRequest::BrowserViewerStart { cols: None, rows: None },
             HostRequest::BrowserViewerInput {
@@ -3327,7 +3327,7 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         assert!(agy.remediation.as_deref().unwrap().contains("Repair runtime"), "{agy:?}");
         assert_no_terminal_npm_install(&mismatch);
 
-        // 7. The pinned revision, with vendor discovery off: Chrome for Testing for trusted content only.
+        // 7. The pinned revision without Google Chrome: isolated pages work, signed-in pages do not.
         write_fake_cft(&host.browser_root().join("browsers"), "1259");
         let ready = get(&env);
         let runtime = runtime_of(&ready);
@@ -3335,9 +3335,12 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         assert!(runtime.can_auto_provision, "Lighthouse is missing");
         assert!(!runtime.disposable_verified, "Get never runs the disposable self-test");
         assert_eq!(runtime.installed_chromium_revision.as_deref(), Some("1259"));
-        assert_eq!(runtime.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
-        assert_eq!(runtime.persistent_browser_label.as_deref(), Some("Chrome for Testing"));
-        assert!(runtime.persistent_browser_notice.as_deref().unwrap().contains("trusted content only"));
+        assert_eq!(runtime.persistent_browser_kind, PersistentBrowserKind::Unavailable);
+        assert_eq!(runtime.persistent_browser_label, None);
+        assert_eq!(
+            runtime.persistent_browser_notice.as_deref(),
+            Some("Install Google Chrome on this host to use signed-in pages.")
+        );
         assert_eq!(agy_browser(&ready).state, HarnessCapabilityState::Enabled);
 
         let verified = view_from(handle_request(
@@ -3364,7 +3367,7 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
             &identity,
             &unsigned_env,
         ));
-        assert_eq!(runtime_of(&unsigned).persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+        assert_eq!(runtime_of(&unsigned).persistent_browser_kind, PersistentBrowserKind::Unavailable);
 
         //    ...while a vendor-signed browser appearing is used for persistent sessions, and the
         //    verification made for the host as it was no longer holds.
@@ -3794,7 +3797,7 @@ exec sleep 30
                 installed_playwright_version: None,
                 expected_chromium_revision: None,
                 installed_chromium_revision: None,
-                persistent_browser_kind: cf_proto::PersistentBrowserKind::CftTrustedOnly,
+                persistent_browser_kind: cf_proto::PersistentBrowserKind::Unavailable,
                 persistent_browser_label: None,
                 persistent_browser_notice: None,
                 disposable_verified: disposable_verified && state == BrowserRuntimeState::Ready,

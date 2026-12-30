@@ -2,6 +2,8 @@
 // For you shows a harness's own permission prompt as its terminal's strip, answered in the
 // member's terminal; the board has no approval of its own (removed, the owner, 2026-12-02).
 // That strip can be hidden, for that wait of that terminal and in this window only (`m-4326`).
+// What the host's CF4 browser asks of its owner is counted with the rest; what can be done about it
+// is told in `browser/browserMount.test.tsx`.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -15,7 +17,7 @@ import type { TerminalView } from "../bindings/TerminalView";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { App } from "./App";
-import { ForYou } from "./Board";
+import { ForYou, type LoginRequests } from "./Board";
 import { groupMarks, lanesOf } from "./lanes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -126,6 +128,36 @@ describe("For you: a harness's permission prompt", () => {
   it("shows nothing when nothing waits", () => {
     const page = drawn(board(false));
     expect(strips(page)).toEqual([]);
+  });
+});
+
+describe("For you: the host's CF4 browser waits for its owner", () => {
+  it("counts its one card with the rest and puts it first, on a board where nothing else waits too", () => {
+    const logins: LoginRequests = {
+      pending: [],
+      hostLabel: "Local",
+      state: "awaitingAllow",
+      onShowBrowser: async () => null,
+      onStop: async () => null,
+      onDone: async () => null,
+      onDismiss: async () => null,
+    };
+    page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    const draw = (view: BoardView, state: LoginRequests["state"]) => act(() => root?.render(<ForYou bridge={bridge} board={view} actions={{ ...actions, logins: { ...logins, state } }} />));
+
+    draw(board(false), "awaitingAllow");
+    expect(strips(page)).toEqual(["browser-step"]);
+    expect(status(page)).toBe("1 waiting");
+    expect(page.querySelector(".foryou")?.hasAttribute("data-empty")).toBe(false);
+    draw({ ...board(true), unreadForYou: 1 }, "disconnected");
+    expect(strips(page)).toEqual(["browser-step", "terminal", "question"]);
+    expect(status(page)).toBe("3 waiting");
+    draw(board(false), "ready");
+    expect(strips(page)).toEqual([]);
+    expect(status(page)).toBe("Nothing waiting");
+    expect(requests).toEqual([]);
   });
 });
 

@@ -17,13 +17,14 @@
 //!    fields, and invalid `fill` / error paths NEVER echo canary secrets and NEVER reach the engine.
 //! 5. `requestLogin` (`m-5611`): answered at once over `cf4 mcp`, in-pane `cf4 mcp member`, and
 //!    CLI, merged into one pending request the owner sees, cleared by the owner's
-//!    `BrowserAuthOpen` + `BrowserAuthResume`, after which the requester gets a board note; a
+//!    `BrowserAuthOpen` + `BrowserLoginDone`, after which the requester gets a board note; a
 //!    blind task is `not-allowed` (and, in 1 and 2, a non-ConsensFlow session `refused`, Counsel
 //!    `not-allowed`), never reaching the engine.
 
 use std::io::{Cursor, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ use cf_harness::{
 };
 use cf_host::browser::{
     BrowserEngine, BrowserEngineError, BrowserEngineProbe, BrowserLaunchRequest, BrowserService, BrowserShutdownState,
-    OwnedBrowserSession,
+    OwnedBrowserSession, StandingEvent,
 };
 use cf_host::desktop::session_lock::DESKTOP_LOCK_PATH_ENV;
 use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
@@ -87,6 +88,17 @@ impl RecordingEngine {
 
 struct RecordingSession {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
+    /// What the CF4 browser reports: that it is connected, and its end once `ends` is dropped.
+    events: Mutex<Receiver<StandingEvent>>,
+    ends: Mutex<Option<Sender<StandingEvent>>>,
+}
+
+impl RecordingSession {
+    fn new(calls: Arc<Mutex<Vec<RecordedCall>>>) -> Self {
+        let (ends, events) = channel();
+        ends.send(StandingEvent::Connected).unwrap();
+        Self { calls, events: Mutex::new(events), ends: Mutex::new(Some(ends)) }
+    }
 }
 
 impl OwnedBrowserSession for RecordingSession {
@@ -355,8 +367,13 @@ impl OwnedBrowserSession for RecordingSession {
         }
     }
 
+    fn next_event(&self) -> StandingEvent {
+        self.events.lock().unwrap().recv().unwrap_or(StandingEvent::Ended)
+    }
+
     fn close(&self, _deadline_ms: u64) -> Result<BrowserShutdownState, BrowserEngineError> {
         self.calls.lock().unwrap().push(RecordedCall::Close);
+        self.ends.lock().unwrap().take();
         Ok(BrowserShutdownState::Closed)
     }
 }
@@ -373,7 +390,7 @@ impl BrowserEngine for RecordingEngine {
 
     fn start(&self, launch: BrowserLaunchRequest) -> Result<Box<dyn OwnedBrowserSession>, BrowserEngineError> {
         self.calls.lock().unwrap().push(RecordedCall::Start { session_key: launch.session_key });
-        Ok(Box::new(RecordingSession { calls: Arc::clone(&self.calls) }))
+        Ok(Box::new(RecordingSession::new(Arc::clone(&self.calls))))
     }
 }
 
@@ -1755,27 +1772,18 @@ async fn request_login_returns_at_once_and_owner_sign_in_wakes_every_requester()
         "a sign-in request action never reaches engine perform()"
     );
 
-    // 6d. `request-login` already auto-opened the host CF4 browser (`AwaitingLogin`); clicking
-    //     `Show browser` (`focus_if_open: true`) keeps the active sign-in intact without calling
-    //     `RequestLogin` on the engine, and single-click `Done` (`BrowserAuthResume`) hands back
-    //     to `Authenticated`, clears the pending request, and wakes every requester with verification guidance!
-    let status_before = auth_view(owner.request(HostRequest::BrowserAuthStatus).await.unwrap());
-    assert_eq!(status_before.state, BrowserAuthState::AwaitingLogin, "{status_before:?}");
-    assert_eq!(status_before.active_login_origin.as_deref(), Some("http://127.0.0.1:3000"));
-    let focused = auth_view(
-        owner
-            .request(HostRequest::BrowserAuthOpen { url: Some(request.url.clone()), focus_if_open: true })
-            .await
-            .unwrap(),
-    );
-    assert_eq!(focused.state, BrowserAuthState::AwaitingLogin, "{focused:?}");
-    let resumed = auth_view(owner.request(HostRequest::BrowserAuthResume).await.unwrap());
-    assert_eq!(resumed.state, BrowserAuthState::Authenticated, "{resumed:?}");
-    assert!(resumed.pending_login_requests.is_empty(), "{resumed:?}");
-    auth_change(&mut owner_events, |session| {
-        session.state == BrowserAuthState::Authenticated && session.pending_login_requests.is_empty()
-    })
-    .await;
+    // 6d. The request already opened the CF4 browser and connected it. `Show browser` shows that
+    //     request's page, and the owner's one `Done` clears the request and wakes every requester.
+    auth_change(&mut owner_events, |session| session.state == BrowserAuthState::Ready).await;
+    let request_id = request.id.clone();
+    let shown =
+        auth_view(owner.request(HostRequest::BrowserAuthOpen { request_id: Some(request_id.clone()) }).await.unwrap());
+    assert_eq!((shown.state, shown.browser_running), (BrowserAuthState::Ready, true), "{shown:?}");
+    assert_eq!(shown.pending_login_requests.len(), 1, "{shown:?}");
+    let done = auth_view(owner.request(HostRequest::BrowserLoginDone { request_id }).await.unwrap());
+    assert_eq!(done.state, BrowserAuthState::Ready, "{done:?}");
+    assert!(done.pending_login_requests.is_empty(), "{done:?}");
+    auth_change(&mut owner_events, |session| session.pending_login_requests.is_empty()).await;
     assert!(
         !host
             .engine

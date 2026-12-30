@@ -1,16 +1,17 @@
 // @vitest-environment jsdom
-// This host's shared CF4 browser in the window itself. The top bar has no button for it: a
-// sign-in an agent waits for stands in For You, on whichever project of the host is looked at,
-// with Show browser, Done, and Dismiss directly on the item (no intermediate dialog or Settings
-// trip), plus direct headless BrowserViewerModal handover. Manual profile maintenance lives in
-// Settings → Capabilities (`capabilities.test.tsx`). What the panel and the remote view do by
-// themselves is told in `browserAuth.test.tsx`.
+// This host's shared CF4 browser in the window itself. The top bar has no button for it: what the
+// browser waits for its owner to do, and a sign-in an agent waits for, stand in For You, on
+// whichever project of the host is looked at, with what to do about each directly on the item (no
+// intermediate dialog or Settings trip), plus the remote view on a host with no screen. Manual
+// profile maintenance lives in Settings → Capabilities (`capabilities.test.tsx`). What the panel
+// and the remote view do by themselves is told in `browserAuth.test.tsx`.
 
 import { StrictMode, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BoardView } from "../../bindings/BoardView";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
+import type { BrowserAuthState } from "../../bindings/BrowserAuthState";
 import type { BrowserLoginRequestView } from "../../bindings/BrowserLoginRequestView";
 import type { HostEvent } from "../../bindings/HostEvent";
 import type { HostRequest } from "../../bindings/HostRequest";
@@ -90,9 +91,9 @@ const BROWSER_OPS = [
   "hostCapabilitiesGet",
   "browserAuthStatus",
   "browserAuthOpen",
-  "browserAuthResume",
   "browserAuthStop",
   "browserAuthClear",
+  "browserLoginDone",
   "browserLoginDismiss",
   "browserViewerStart",
   "browserViewerInput",
@@ -136,7 +137,7 @@ const chiefOf = (project: ProjectView): MemberView => {
 const boardOf = (project: ProjectView): BoardView => ({ project, members: [chiefOf(project)], tasks: [], unreadForYou: 0, defaultTeamDiffering: [], change: 1 });
 
 const HOST_NOTICE =
-  "Saved logins in the CF4 browser are shared across projects on this host. During manual sign-in, ConsensFlow suspends authenticated browser automation, captures, tracing, and diagnostics on this host (isolated disposable browser sessions remain available). Other processes running under the same OS user account on this host could still observe the browser profile or display.";
+  "The CF4 browser and its saved logins are shared by all projects on this host. ConsensFlow gives agents only the tabs they opened themselves, never yours. This is not operating-system isolation: other programs running as your user could still read the browser's profile or see its window. ConsensFlow asks for access once each time this browser starts, and again when you choose Connect. Refuse any other request.";
 
 /** A sign-in two agents wait for, one of them in a project that is not on this window's list. */
 const SIGN_IN: BrowserLoginRequestView = {
@@ -160,44 +161,22 @@ const OTHER_SIGN_IN: BrowserLoginRequestView = {
   createdAtMs: 2,
 };
 
-/** Desktop host with SIGN_IN auto-opened (awaitingLogin for SIGN_IN.origin). */
-const ACTIVE_DESKTOP = {
-  state: "awaitingLogin",
-  activeLoginOrigin: SIGN_IN.origin,
-  interactiveViewerAvailable: false,
-  pendingLoginRequests: [SIGN_IN],
-} satisfies Partial<BrowserAuthSessionView>;
+/** Whether the host's Chrome runs in a state, where a test does not say otherwise. */
+const runs = (state: BrowserAuthState) => state !== "idle" && state !== "stopped";
 
-/** Headless Linux host with SIGN_IN auto-opened (awaitingLogin + interactiveViewerAvailable). */
-const ACTIVE_HEADLESS = {
-  state: "awaitingLogin",
-  activeLoginOrigin: SIGN_IN.origin,
-  interactiveViewerAvailable: true,
-  pendingLoginRequests: [SIGN_IN],
-} satisfies Partial<BrowserAuthSessionView>;
-
-/** Pending request not yet opened (idle). */
-const WAITING_IDLE = { state: "idle", interactiveViewerAvailable: false, pendingLoginRequests: [SIGN_IN] } satisfies Partial<BrowserAuthSessionView>;
+/** A host whose browser is connected, with SIGN_IN's page in front of its owner. */
+const READY = { state: "ready", pendingLoginRequests: [SIGN_IN] } satisfies Partial<BrowserAuthSessionView>;
 
 /** A snapshot of the host's browser as it stamped it, with the sign-ins it then waited for. */
 const stamped = (updatedAtMs: number, pending: BrowserLoginRequestView[] = [], extra: Partial<BrowserAuthSessionView> = {}): BrowserAuthSessionView => ({
   state: "idle",
+  browserRunning: runs(extra.state ?? "idle"),
   interactiveViewerAvailable: false,
   viewerTokenActive: false,
   updatedAtMs,
   ...(pending.length > 0 ? { pendingLoginRequests: pending } : {}),
   ...extra,
 });
-
-function originOf(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    return parsed.origin === "null" ? undefined : parsed.origin;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * A host with two projects, each with a Chief at work, and one host-shared CF4 browser.
@@ -219,7 +198,8 @@ function windowHost(
   const detached: Record<string, number> = {};
   let session: BrowserAuthSessionView = {
     state: "idle",
-    interactiveViewerAvailable: false,
+    browserRunning: runs(browser.state ?? "idle"),
+    interactiveViewerAvailable: isHeadless,
     viewerTokenActive: false,
     updatedAtMs: 1,
     ...browser,
@@ -231,22 +211,22 @@ function windowHost(
   const say = (event: HostEvent) => {
     for (const listener of eventListeners) listener(event);
   };
-  type SessionPatch = Partial<Omit<BrowserAuthSessionView, "activeLoginOrigin">> & { activeLoginOrigin?: string | undefined };
   /** The browser comes to another state, with or without the sign-ins it waited for: said to every listener. */
-  const becomes = (change: SessionPatch, pending: BrowserLoginRequestView[] = session.pendingLoginRequests ?? []) => {
-    const { pendingLoginRequests: _, activeLoginOrigin: prevOrigin, ...rest } = session;
-    const { activeLoginOrigin: changeOrigin, ...restChange } = change;
-    const nextState = change.state ?? rest.state;
-    const nextOrigin = "activeLoginOrigin" in change ? changeOrigin : prevOrigin;
+  const becomes = (change: Partial<BrowserAuthSessionView>, pending: BrowserLoginRequestView[] = session.pendingLoginRequests ?? []) => {
+    const { pendingLoginRequests: _, ...rest } = session;
+    const running = change.state === undefined ? rest.browserRunning : runs(change.state);
     session = {
       ...rest,
-      ...restChange,
+      browserRunning: running,
+      viewerTokenActive: running && rest.viewerTokenActive,
+      ...change,
       updatedAtMs: session.updatedAtMs + 1,
       ...(pending.length > 0 ? { pendingLoginRequests: pending } : {}),
-      ...(nextState === "awaitingLogin" && nextOrigin ? { activeLoginOrigin: nextOrigin } : {}),
     };
     queueMicrotask(() => act(() => say({ event: "browserAuthChanged", session })));
   };
+  /** Without the sign-in of `id`: whoever waited for it is told. */
+  const without = (id: string) => (session.pendingLoginRequests ?? []).filter((one) => one.id !== id);
 
   const request = async (req: HostRequest): Promise<HostResponse> => {
     if (req.op === "paneAttach") {
@@ -312,47 +292,26 @@ function windowHost(
       case "browserViewerStop":
         session = { ...session, viewerTokenActive: false };
         return { kind: "browserViewerStopped" };
-      case "browserAuthOpen": {
-        const requestedOrigin = originOf(req.url);
-        if (req.focus_if_open && session.state === "awaitingLogin" && session.activeLoginOrigin && requestedOrigin && session.activeLoginOrigin !== requestedOrigin) {
-          return {
-            kind: "error",
-            code: "browser-auth-busy",
-            message: `Another manual sign-in is already open for ${session.activeLoginOrigin}. Finish or dismiss it first.`,
-          };
-        }
-        const clearedPending = (session.pendingLoginRequests ?? []).map((one) => {
-          if (!requestedOrigin || one.origin !== requestedOrigin || one.openError === undefined) return one;
-          const { openError: _, ...rest } = one;
-          return rest;
-        });
+      // Nobody has to click Allow in this Chrome: opened or connected, it is the agents' at once.
+      case "browserAuthOpen":
         becomes(
-          {
-            state: "awaitingLogin",
-            interactiveViewerAvailable: isHeadless,
-            activeLoginOrigin: req.focus_if_open && session.state === "awaitingLogin" ? (session.activeLoginOrigin ?? requestedOrigin) : requestedOrigin,
-          },
-          clearedPending,
+          { state: "ready" },
+          (session.pendingLoginRequests ?? []).map((one) => {
+            const { openError: _, ...rest } = one;
+            return one.id === req.request_id ? rest : one;
+          }),
         );
         break;
-      }
-      case "browserAuthResume": {
-        const active = session.activeLoginOrigin;
-        const remaining = active ? (session.pendingLoginRequests ?? []).filter((one) => one.origin !== active) : [];
-        becomes({ state: "authenticated", interactiveViewerAvailable: false, viewerTokenActive: false, activeLoginOrigin: undefined }, remaining);
+      case "browserAuthStop":
+        becomes({ state: "stopped" });
         break;
-      }
       case "browserAuthClear":
-        becomes({ state: "idle", interactiveViewerAvailable: false, viewerTokenActive: false, activeLoginOrigin: undefined }, []);
+        becomes({ state: "idle" }, []);
         break;
-      case "browserLoginDismiss": {
-        const pending = session.pendingLoginRequests ?? [];
-        const dismissed = pending.find((one) => one.id === req.request_id);
-        const remaining = pending.filter((one) => one.id !== req.request_id);
-        const openedForThis = dismissed !== undefined && session.state === "awaitingLogin" && session.activeLoginOrigin === dismissed.origin;
-        becomes(openedForThis ? { state: "stopped", interactiveViewerAvailable: false, viewerTokenActive: false, activeLoginOrigin: undefined } : {}, remaining);
+      case "browserLoginDone":
+      case "browserLoginDismiss":
+        becomes({}, without(req.request_id));
         break;
-      }
       default:
         break;
     }
@@ -400,7 +359,7 @@ function windowHost(
       await settle();
     },
     /** Pushes a new host browserAuth session update (e.g. an agent called requestLogin or a request expired). */
-    push: async (change: SessionPatch, pending?: BrowserLoginRequestView[]) => {
+    push: async (change: Partial<BrowserAuthSessionView>, pending?: BrowserLoginRequestView[]) => {
       becomes(change, pending);
       await settle();
     },
@@ -434,6 +393,9 @@ const barWords = (page: ParentNode) => [...page.querySelectorAll<HTMLButtonEleme
 const button = (within: ParentNode | null | undefined, words: string) => [...(within?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find((one) => one.textContent?.trim() === words);
 const stripsOf = (page: ParentNode) => [...page.querySelectorAll<HTMLElement>('.foryou .strip[data-kind="login-request"]')];
 const stripOf = (page: ParentNode, id?: string) => (id ? stripsOf(page).find((one) => one.dataset.request === id) ?? null : stripsOf(page)[0] ?? null);
+const stepOf = (page: ParentNode) => page.querySelector<HTMLElement>('.foryou .strip[data-kind="browser-step"]');
+const buttonsOf = (within: ParentNode | null | undefined) => [...(within?.querySelectorAll("button") ?? [])].map((one) => one.textContent);
+const saidOf = (page: ParentNode) => page.querySelector(".status-text")?.textContent;
 const waitingSaid = (page: ParentNode) => page.querySelector(".foryou-status")?.textContent;
 const dialogOf = (page: ParentNode) => page.querySelector<HTMLElement>(".browser-dialog")?.closest("dialog") ?? null;
 const settingsOf = (page: ParentNode) => page.querySelector<HTMLElement>(".settings-panel");
@@ -486,7 +448,7 @@ describe("what the window knows of the host's CF4 browser", () => {
   });
 
   it("shows no sign-in while the host is not reached, reads it again on each reach, and starts from nothing on another connection", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} machines={machinesAt(1)} />);
     expect(stripsOf(page)).toHaveLength(1);
     const away: [LinkState, LinkState][] = [
@@ -519,7 +481,7 @@ describe("what the window knows of the host's CF4 browser", () => {
 
   it("takes no answer asked for on an earlier reach of the host, while the host is gone or once it is back", async () => {
     const gone: LinkState = { kind: "noHost", why: "connection lost", reason: "error" };
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     const old = stamped(9_000, [SIGN_IN, OTHER_SIGN_IN]);
     const shown = () => stripsOf(page).map((one) => one.dataset.request);
 
@@ -559,8 +521,8 @@ describe("what the window knows of the host's CF4 browser", () => {
     expect(shown()).toEqual(["login-1"]);
     expect(button(stripOf(page), "Dismiss")?.disabled).toBe(false);
 
-    host.answerOnce("browserAuthResume", stamped(9_001, [], { state: "authenticated" }));
-    const landDone = host.hold("browserAuthResume");
+    host.answerOnce("browserLoginDone", stamped(9_001, [], { state: "ready" }));
+    const landDone = host.hold("browserLoginDone");
     await press(button(stripOf(page), "Done"));
     await host.become(gone);
     await host.become(host.connected(6));
@@ -571,7 +533,7 @@ describe("what the window knows of the host's CF4 browser", () => {
   });
 
   it("takes what the host says on a new reach whatever its stamp: a snapshot is older only than one of the same reach", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} />);
     await host.late(stamped(9_000, [SIGN_IN, OTHER_SIGN_IN]));
     expect(stripsOf(page)).toHaveLength(2);
@@ -581,7 +543,7 @@ describe("what the window knows of the host's CF4 browser", () => {
   });
 
   it("shows no sign-in of a machine the window is leaving, and reads it again where the machine was not left after all", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     let refuse = (_: Error) => undefined as void;
     const state: MachinesState = {
       activeMachineId: "local",
@@ -612,7 +574,7 @@ describe("what the window knows of the host's CF4 browser", () => {
   });
 
   it("never goes back to an older snapshot: a sign-in that is over is not shown again by an answer or an event that lands late", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     host.answerOnce("browserAuthStatus", stamped(10, [SIGN_IN]));
     let land = host.hold("browserAuthStatus");
     const page = await mount(<App link={host.link} />);
@@ -624,8 +586,8 @@ describe("what the window knows of the host's CF4 browser", () => {
     expect(stripsOf(page)).toEqual([]);
     expect(waitingSaid(page)).toBe("Nothing waiting");
 
-    await host.late(stamped(21, [SIGN_IN], { state: "awaitingLogin", activeLoginOrigin: SIGN_IN.origin }));
-    await host.late(stamped(21, [SIGN_IN], { state: "awaitingLogin", activeLoginOrigin: SIGN_IN.origin }));
+    await host.late(stamped(21, [SIGN_IN], { state: "ready" }));
+    await host.late(stamped(21, [SIGN_IN], { state: "ready" }));
     expect(stripsOf(page).map((one) => one.dataset.request)).toEqual(["login-1"]);
 
     host.answerOnce("browserLoginDismiss", stamped(22, [SIGN_IN]));
@@ -640,14 +602,131 @@ describe("what the window knows of the host's CF4 browser", () => {
   });
 });
 
-describe("simplified For You sign-in item (Show browser / Done / Dismiss)", () => {
-  it("displays safe origin+path (never query/fragment), deduplicated agents & reasons, host, plain-language notice, and Show browser / Done / Dismiss", async () => {
-    const host = windowHost("desktop", { ...ACTIVE_DESKTOP, sameUserNotice: HOST_NOTICE });
+/** What For You says while the browser waits for its owner, and what it offers. */
+const STEPS: Array<[state: BrowserAuthState, words: string, buttons: string[]]> = [
+  [
+    "awaitingSetup",
+    "Set up the CF4 browser on Local, once. Follow the four steps in the window with the violet frame. Change this setting only there, never in your own Chrome.",
+    ["Copy address", "Show browser", "Not now"],
+  ],
+  [
+    "awaitingAllow",
+    "Let agents use the CF4 browser on Local. Chrome asks “Allow remote debugging?” in the window with the violet frame. Click Allow. It asks once each time this browser starts, and again when you choose Connect. Refuse it at any other time.",
+    ["Show browser", "Not now"],
+  ],
+  ["disconnected", "The CF4 browser on Local is open, but agents cannot use it. Connect makes Chrome ask once more.", ["Connect", "Stop"]],
+];
+
+describe("the For You card of a browser that waits for its owner", () => {
+  it.each(STEPS)("in %s stands there, and is counted, with nobody waiting for a sign-in", async (state, words, buttons) => {
+    const host = windowHost("desktop", { state });
+    const page = await mount(<App link={host.link} />);
+    expect(stepOf(page)?.dataset.step).toBe(state);
+    expect(stepOf(page)?.querySelector(".strip-title")?.textContent).toBe(words);
+    expect(buttonsOf(stepOf(page))).toEqual(buttons);
+    expect(stripsOf(page)).toEqual([]);
+    expect(waitingSaid(page)).toBe("1 waiting");
+    // The host's, not a project's: it stands on each of them.
+    await press(projectCard(page, "quill"));
+    expect(stepOf(page)?.dataset.step).toBe(state);
+    expect(host.ofBrowser()).toEqual([{ op: "browserAuthStatus" }]);
+  });
+
+  it.each(STEPS)("in %s is one, first, however many sign-ins wait, and each is counted", async (state) => {
+    const page = await mount(<App link={windowHost("desktop", { state, pendingLoginRequests: [SIGN_IN, OTHER_SIGN_IN] }).link} />);
+    expect([...page.querySelectorAll<HTMLElement>(".foryou .strip")].map((one) => one.dataset.kind)).toEqual(["browser-step", "login-request", "login-request"]);
+    expect(waitingSaid(page)).toBe("3 waiting");
+  });
+
+  it.each<BrowserAuthState>(["idle", "starting", "ready", "stopped"])("is not there in %s, where nothing is asked of the owner", async (state) => {
+    const page = await mount(<App link={windowHost("desktop", { state }).link} />);
+    expect(stepOf(page)).toBeNull();
+    expect(waitingSaid(page)).toBe("Nothing waiting");
+  });
+
+  it("comes, changes and goes as the host tells of its browser, with nothing read again", async () => {
+    const host = windowHost("desktop", { state: "starting" });
+    const page = await mount(<App link={host.link} />);
+    for (const [state] of STEPS) {
+      await host.push({ state });
+      expect(stepOf(page)?.dataset.step).toBe(state);
+      expect(waitingSaid(page)).toBe("1 waiting");
+    }
+    await host.push({ state: "ready" });
+    expect(stepOf(page)).toBeNull();
+    expect(waitingSaid(page)).toBe("Nothing waiting");
+    expect(host.ofBrowser()).toEqual([{ op: "browserAuthStatus" }]);
+  });
+
+  it.each(STEPS)("in %s opens or connects the browser for no sign-in in particular", async (state, _words, buttons) => {
+    const host = windowHost("desktop", { state });
+    const page = await mount(<App link={host.link} />);
+    const letGo = host.hold("browserAuthOpen");
+    await press(button(stepOf(page), buttons.at(-2) ?? ""));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen" }]);
+    expect(button(stepOf(page), state === "disconnected" ? "Connecting…" : "Opening…")?.disabled).toBe(true);
+    expect(button(stepOf(page), buttons.at(-1) ?? "")?.disabled).toBe(true);
+    letGo();
+    await settle();
+    expect(stepOf(page)).toBeNull();
+    expect(viewerOf(page)).toBeNull();
+    expect(saidOf(page)).toBe("CF4 browser shown on Local.");
+  });
+
+  it.each(STEPS)("in %s stops the browser at its last button, and keeps the sign-ins that wait", async (state, _words, buttons) => {
+    const host = windowHost("desktop", { state, pendingLoginRequests: [SIGN_IN] });
+    const page = await mount(<App link={host.link} />);
+    await press(button(stepOf(page), buttons.at(-1) ?? ""));
+    expect(host.of("browserAuthStop")).toEqual([{ op: "browserAuthStop" }]);
+    expect(stepOf(page)).toBeNull();
+    expect(stripsOf(page)).toHaveLength(1);
+    expect(button(stripOf(page), "Open browser")).toBeDefined();
+    expect(saidOf(page)).toBe("CF4 browser stopped on Local. The saved profile is kept.");
+  });
+
+  it("says why the host did not do it, and lets it be tried again", async () => {
+    const host = windowHost("desktop", { state: "disconnected" });
+    const page = await mount(<App link={host.link} />);
+    host.refuseNext("browserAuthOpen", "The CF4 browser is open outside ConsensFlow. Quit that window once, then try again.", "profile-locked");
+    await press(button(stepOf(page), "Connect"));
+    expect(stepOf(page)?.querySelector('[role="alert"]')?.textContent).toBe("The CF4 browser is open outside ConsensFlow. Quit that window once, then try again.");
+    await press(button(stepOf(page), "Connect"));
+    expect(stepOf(page)).toBeNull();
+    expect(host.of("browserAuthOpen")).toHaveLength(2);
+  });
+
+  it("copies the address of the setup, and asks the host nothing for it", async () => {
+    const copied: string[] = [];
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText: async (text: string) => void copied.push(text) } }));
+    try {
+      const host = windowHost("desktop", { state: "awaitingSetup" });
+      const page = await mount(<App link={host.link} />);
+      await press(button(stepOf(page), "Copy address"));
+      expect(copied).toEqual(["chrome://inspect/#remote-debugging"]);
+      expect(button(stepOf(page), "Copied")).toBeDefined();
+      expect(host.ofBrowser()).toEqual([{ op: "browserAuthStatus" }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("is gone while the host is not reached", async () => {
+    const host = windowHost("desktop", { state: "awaitingAllow" });
+    const page = await mount(<App link={host.link} />);
+    expect(stepOf(page)).not.toBeNull();
+    await host.become({ kind: "noHost", why: "connection lost", reason: "error" });
+    expect(stepOf(page)).toBeNull();
+    expect(waitingSaid(page)).toBe("Nothing waiting");
+  });
+});
+
+describe("the For You sign-in item", () => {
+  it("displays safe origin+path (never query/fragment), deduplicated agents & reasons, host, plain-language notice, and what to do", async () => {
+    const host = windowHost("desktop", { ...READY, sameUserNotice: HOST_NOTICE });
     const page = await mount(<App link={host.link} />);
     const strip = stripOf(page);
     expect(strip?.className).toBe("strip");
     expect(strip?.dataset.request).toBe("login-1");
-    expect(strip?.dataset.active).toBe("true");
     expect(waitingSaid(page)).toBe("1 waiting");
     expect(strip?.querySelector(".strip-number")?.textContent).toBe("Login");
     // Origin + safe path only — never query or fragment anywhere in the DOM.
@@ -658,12 +737,6 @@ describe("simplified For You sign-in item (Show browser / Done / Dismiss)", () =
     expect(strip?.querySelector(".strip-route")?.textContent).toBe("CF4 browser on box");
     // Host-provided sameUserNotice shown right on the For You item.
     expect(strip?.querySelector(".login-notice")?.textContent).toBe(HOST_NOTICE);
-    // Active origin: Done is primary and enabled; Show browser and Dismiss are quiet.
-    expect([...(strip?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.className, one.disabled])).toEqual([
-      ["Show browser", "quiet-button", false],
-      ["Done", "primary-button", false],
-      ["Dismiss", "quiet-button", false],
-    ]);
   });
 
   it("falls back to window host label, deduplicates duplicate requesters & reasons, and renders a plain-language notice when host sends none", async () => {
@@ -683,19 +756,48 @@ describe("simplified For You sign-in item (Show browser / Done / Dismiss)", () =
     expect(strip?.querySelector(".login-site")?.textContent).toBe("Sign in to https://accounts.example.com");
     expect(strip?.querySelector(".login-who")?.textContent).toBe("Asked by @w1 (pantry), @w3 (T-6 · pantry): Needs the supplier portal.");
     const notice = strip?.querySelector(".login-notice")?.textContent ?? "";
-    expect(notice).toContain("shared across projects on Local");
-    expect(notice).toContain("pause while you sign in");
-    expect(notice).toContain("processes running as your user");
-    // Idle (not open yet): Show browser is primary, Done is disabled.
-    expect([...(strip?.querySelectorAll("button") ?? [])].map((one) => [one.textContent, one.className, one.disabled])).toEqual([
-      ["Show browser", "primary-button", false],
-      ["Done", "quiet-button", true],
-      ["Dismiss", "quiet-button", false],
-    ]);
+    expect(notice).toContain("shared by all projects on Local");
+    expect(notice).toContain("only the tabs they opened themselves, never yours");
+    expect(notice).toContain("This is not operating-system isolation");
+  });
+
+  it.each<[BrowserAuthState, string[]]>([
+    ["idle", ["Open browser", "Dismiss"]],
+    ["starting", ["Show browser", "Dismiss"]],
+    ["awaitingSetup", ["Show browser", "Dismiss"]],
+    ["awaitingAllow", ["Show browser", "Dismiss"]],
+    ["ready", ["Show browser", "Done", "Dismiss"]],
+    ["disconnected", ["Connect", "Dismiss"]],
+    ["stopped", ["Open browser", "Dismiss"]],
+  ])("in %s offers %j, and asks for the page of this request", async (state, buttons) => {
+    const host = windowHost("desktop", { state, pendingLoginRequests: [SIGN_IN, OTHER_SIGN_IN] });
+    const page = await mount(<App link={host.link} />);
+    const strip = stripOf(page, "login-2");
+    expect(buttonsOf(strip)).toEqual(buttons);
+    expect([...(strip?.querySelectorAll("button") ?? [])].map((one) => [one.className, one.disabled])).toEqual(buttons.map((_, nth) => [nth === 0 ? "primary-button" : "quiet-button", false]));
+
+    await press(button(strip, buttons[0] ?? ""));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", request_id: "login-2" }]);
+    // Never opens BrowserAuthDialog, Settings, or remote viewer on desktop.
+    expect(dialogOf(page)).toBeNull();
+    expect(settingsOf(page)).toBeNull();
+    expect(viewerOf(page)).toBeNull();
+    expect(host.of("browserViewerStart")).toEqual([]);
+    expect(saidOf(page)).toBe("CF4 browser shown on box. Sign in there, then click Done.");
+    expect(document.body.innerHTML).not.toMatch(/continue=|s3cret|step-2|secret=/);
+  });
+
+  it("says only that the browser opens where the sign-in page is not there yet", async () => {
+    const host = windowHost("desktop", { state: "disconnected", pendingLoginRequests: [SIGN_IN] });
+    const page = await mount(<App link={host.link} />);
+    host.answerOnce("browserAuthOpen", stamped(50, [SIGN_IN], { state: "starting" }));
+    await press(button(stripOf(page), "Connect"));
+    expect(saidOf(page)).toBe("The CF4 browser is opening on box.");
+    expect(button(stripOf(page), "Done")).toBeUndefined();
   });
 
   it("stands on every project of the host, and goes automatically when cleared elsewhere", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} />);
     expect(page.querySelector(".command-bar h1")?.textContent).toBe("Pantry");
     expect(stripsOf(page)).toHaveLength(1);
@@ -711,61 +813,53 @@ describe("simplified For You sign-in item (Show browser / Done / Dismiss)", () =
     expect(host.of("browserAuthStatus")).toHaveLength(1);
   });
 
-  it("Show browser on desktop sends browserAuthOpen { url, focus_if_open: true } directly without any intermediate dialog or Settings trip", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+  it("single-click Done sends browserLoginDone for its own request, shows Finishing… while in flight, clears only that item, and leaves the browser open", async () => {
+    const host = windowHost("desktop", { state: "ready", pendingLoginRequests: [SIGN_IN, OTHER_SIGN_IN] });
     const page = await mount(<App link={host.link} />);
-    await press(button(stripOf(page), "Show browser"));
+    const letGo = host.hold("browserLoginDone");
 
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN.url, focus_if_open: true }]);
-    // Never opens BrowserAuthDialog, Settings, or remote viewer on desktop.
-    expect(dialogOf(page)).toBeNull();
-    expect(settingsOf(page)).toBeNull();
-    expect(viewerOf(page)).toBeNull();
-    expect(host.of("browserViewerStart")).toEqual([]);
-    expect(page.querySelector(".status-text")?.textContent).toBe("CF4 browser shown on box. Sign in there, then click Done.");
-    expect(document.body.innerHTML).not.toMatch(/continue=|s3cret|step-2/);
-  });
-
-  it("single-click Done sends browserAuthResume, shows Finishing… while in flight, clears the item, and confirms without manual close or dialog", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
-    const page = await mount(<App link={host.link} />);
-    const letGo = host.hold("browserAuthResume");
-
-    await press(button(stripOf(page), "Done"));
-    expect(host.of("browserAuthResume")).toEqual([{ op: "browserAuthResume" }]);
-    const finishing = button(stripOf(page), "Finishing…");
+    await press(button(stripOf(page, "login-1"), "Done"));
+    expect(host.of("browserLoginDone")).toEqual([{ op: "browserLoginDone", request_id: "login-1" }]);
+    const finishing = button(stripOf(page, "login-1"), "Finishing…");
     expect(finishing?.disabled).toBe(true);
-    expect(button(stripOf(page), "Show browser")?.disabled).toBe(true);
-    expect(button(stripOf(page), "Dismiss")?.disabled).toBe(true);
+    expect(button(stripOf(page, "login-1"), "Show browser")?.disabled).toBe(true);
+    expect(button(stripOf(page, "login-1"), "Dismiss")?.disabled).toBe(true);
+    // The other request is not held for it.
+    expect(button(stripOf(page, "login-2"), "Done")?.disabled).toBe(false);
     // Second click while in flight is ignored.
     await act(async () => finishing?.click());
-    expect(host.of("browserAuthResume")).toHaveLength(1);
+    expect(host.of("browserLoginDone")).toHaveLength(1);
 
     letGo();
     await settle();
-    expect(stripsOf(page)).toEqual([]);
-    expect(waitingSaid(page)).toBe("Nothing waiting");
+    expect(stripsOf(page).map((one) => one.dataset.request)).toEqual(["login-2"]);
+    expect(waitingSaid(page)).toBe("1 waiting");
+    expect(button(stripOf(page), "Done")).toBeDefined();
+    expect(host.of("browserAuthStop")).toEqual([]);
     expect(dialogOf(page)).toBeNull();
     expect(settingsOf(page)).toBeNull();
-    expect(page.querySelector(".status-text")?.textContent).toBe("Sign-in complete: agents resumed with the saved CF4 browser session.");
+    expect(saidOf(page)).toBe("Sign-in done: the agents waiting for https://accounts.example.com are told.");
   });
 
-  it("surfaces browserAuthResume errors cleanly on the For You item and keeps Done retryable", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+  it("says why Done was refused on the item, and takes Done away once agents cannot use the browser", async () => {
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} />);
-    host.refuseNext("browserAuthResume", "the manual browser did not exit cleanly");
+    host.refuseNext("browserLoginDone", "Agents cannot use the CF4 browser yet. Connect it first, then choose Done.", "browser-not-connected");
 
     await press(button(stripOf(page), "Done"));
-    expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe("the manual browser did not exit cleanly");
+    expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe("Agents cannot use the CF4 browser yet. Connect it first, then choose Done.");
     expect(button(stripOf(page), "Done")?.disabled).toBe(false);
 
+    await host.push({ state: "disconnected" });
+    expect(button(stripOf(page), "Done")).toBeUndefined();
+    await press(button(stripOf(page), "Connect"));
     await press(button(stripOf(page), "Done"));
     expect(stripsOf(page)).toEqual([]);
-    expect(host.of("browserAuthResume")).toHaveLength(2);
+    expect(host.of("browserLoginDone")).toHaveLength(2);
   });
 
   it("Dismiss sends browserLoginDismiss, disables actions while in flight, removes the item cleanly without opening any dialog, and reports refusals", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} />);
     host.refuseNext("browserLoginDismiss", "the browser is being cleared");
     await press(button(stripOf(page), "Dismiss"));
@@ -780,96 +874,61 @@ describe("simplified For You sign-in item (Show browser / Done / Dismiss)", () =
     expect(button(stripOf(page), "Show browser")?.disabled).toBe(true);
     expect(button(stripOf(page), "Done")?.disabled).toBe(true);
     await act(async () => waiting?.click());
-    expect(host.of("browserLoginDismiss")).toHaveLength(2);
+    expect(host.of("browserLoginDismiss")).toEqual([
+      { op: "browserLoginDismiss", request_id: "login-1" },
+      { op: "browserLoginDismiss", request_id: "login-1" },
+    ]);
 
     letGo();
     await settle();
     expect(stripsOf(page)).toEqual([]);
     expect(waitingSaid(page)).toBe("Nothing waiting");
+    expect(host.of("browserAuthStop")).toEqual([]);
     expect(dialogOf(page)).toBeNull();
     expect(settingsOf(page)).toBeNull();
-    expect(page.querySelector(".status-text")?.textContent).toBe("Dismissed sign-in request for https://accounts.example.com.");
+    expect(saidOf(page)).toBe("Dismissed sign-in request for https://accounts.example.com.");
   });
 
-  it("surfaces request.openError cleanly on the For You item, disables Done until open, and retries via Show browser", async () => {
-    const failedRequest: BrowserLoginRequestView = {
-      ...SIGN_IN,
-      openError: "Host browser not provisioned yet. Run browser setup first.",
-    };
-    const host = windowHost("desktop", { state: "idle", pendingLoginRequests: [failedRequest] });
+  it("surfaces request.openError on the item, and what a retry says instead of it", async () => {
+    const install = "Install Google Chrome on this host to use signed-in pages.";
+    const host = windowHost("desktop", { state: "idle", pendingLoginRequests: [{ ...SIGN_IN, openError: install }] });
     const page = await mount(<App link={host.link} />);
-    const strip = stripOf(page);
-    expect(strip?.querySelector('[role="alert"]')?.textContent).toBe("Host browser not provisioned yet. Run browser setup first.");
-    expect(button(strip, "Show browser")?.className).toBe("primary-button");
-    expect(button(strip, "Done")?.disabled).toBe(true);
-    expect(button(strip, "Done")?.className).toBe("quiet-button");
+    expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe(install);
 
-    // Failed retry surfaces the newer action error instead of the older openError.
-    host.refuseNext("browserAuthOpen", "No browser binary found on box.");
-    await press(button(strip, "Show browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN.url, focus_if_open: true }]);
-    expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe("No browser binary found on box.");
-    expect(button(stripOf(page), "Done")?.disabled).toBe(true);
+    const update = "Update Google Chrome on this host to version 144 or newer.";
+    host.refuseNext("browserAuthOpen", update, "browser-unavailable");
+    await press(button(stripOf(page), "Open browser"));
+    expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe(update);
 
-    // Successful retry clears openError, activates this origin, and promotes Done to primary.
-    await press(button(stripOf(page), "Show browser"));
+    await press(button(stripOf(page), "Open browser"));
     expect(host.of("browserAuthOpen")).toHaveLength(2);
     expect(stripOf(page)?.querySelector('[role="alert"]')).toBeNull();
-    expect(stripOf(page)?.dataset.active).toBe("true");
-    expect(button(stripOf(page), "Done")?.disabled).toBe(false);
-    expect(button(stripOf(page), "Done")?.className).toBe("primary-button");
-    expect(button(stripOf(page), "Show browser")?.className).toBe("quiet-button");
+    expect(button(stripOf(page), "Done")).toBeDefined();
   });
 
-  it("handles duplicate request merges and multi-origin non-interruption (origin B Done disabled until origin A finishes)", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
+  it("shows another agent that joins a request on the same item", async () => {
+    const host = windowHost("desktop", READY);
     const page = await mount(<App link={host.link} />);
-
-    // Second requester merges into origin A (same request ID) AND a second origin B arrives queued.
-    const mergedA: BrowserLoginRequestView = {
-      ...SIGN_IN,
-      requesters: [
-        ...SIGN_IN.requesters,
-        { projectId: 1, projectSlug: "pantry", member: "w1", taskId: "T-4", reason: "Needs the supplier portal." },
-        { projectId: 3, projectSlug: "quill", member: "w4", taskId: "T-12", reason: "Needs order history." },
-      ],
-    };
-    await host.push({ state: "awaitingLogin", activeLoginOrigin: SIGN_IN.origin }, [mergedA, OTHER_SIGN_IN]);
-    expect(stripsOf(page).map((one) => one.dataset.request)).toEqual(["login-1", "login-2"]);
-
-    const stripA = stripOf(page, "login-1");
-    const stripB = stripOf(page, "login-2");
-    expect(stripA?.querySelector(".login-who")?.textContent).toBe(
+    await host.waitsFor([
+      {
+        ...SIGN_IN,
+        requesters: [
+          ...SIGN_IN.requesters,
+          { projectId: 1, projectSlug: "pantry", member: "w1", taskId: "T-4", reason: "Needs the supplier portal." },
+          { projectId: 3, projectSlug: "quill", member: "w4", taskId: "T-12", reason: "Needs order history." },
+        ],
+      },
+    ]);
+    expect(stripsOf(page)).toHaveLength(1);
+    expect(stripOf(page)?.querySelector(".login-who")?.textContent).toBe(
       "Asked by @w1 (T-4 · pantry), @w2 (T-9 · ledger), @w4 (T-12 · quill): Needs the supplier portal. · Needs the billing dashboard. · Needs order history.",
     );
-    expect(button(stripA, "Done")?.disabled).toBe(false);
-    expect(button(stripA, "Done")?.className).toBe("primary-button");
-
-    // Origin B is queued: Done is disabled, Show browser is primary, and clicking Show browser does not interrupt origin A.
-    expect(stripB?.querySelector(".login-queued")?.textContent).toContain("https://accounts.example.com");
-    expect(button(stripB, "Done")?.disabled).toBe(true);
-    expect(button(stripB, "Show browser")?.className).toBe("primary-button");
-    await press(button(stripB, "Show browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: OTHER_SIGN_IN.url, focus_if_open: true }]);
-    expect(stripOf(page, "login-2")?.querySelector('[role="alert"]')?.textContent).toContain("Another manual sign-in is already open for https://accounts.example.com");
-    expect(stripOf(page, "login-1")?.dataset.active).toBe("true");
-
-    // Finish origin A: origin A disappears; once origin B becomes active, origin B's Done becomes enabled and primary.
-    await press(button(stripOf(page, "login-1"), "Done"));
-    expect(stripsOf(page).map((one) => one.dataset.request)).toEqual(["login-2"]);
-    expect(button(stripOf(page, "login-2"), "Done")?.disabled).toBe(true);
-
-    await press(button(stripOf(page, "login-2"), "Show browser"));
-    expect(stripOf(page, "login-2")?.dataset.active).toBe("true");
-    expect(stripOf(page, "login-2")?.querySelector('[role="alert"]')).toBeNull();
-    expect(button(stripOf(page, "login-2"), "Done")?.disabled).toBe(false);
-    expect(button(stripOf(page, "login-2"), "Done")?.className).toBe("primary-button");
   });
 });
 
-describe("headless Linux direct BrowserViewerModal handover from App", () => {
-  it("auto-opens BrowserViewerModal once on headless arrival (StrictMode-safe), never opens BrowserAuthDialog, and returns to For You on close without cancelling sign-in", async () => {
-    const host = windowHost("headless", ACTIVE_HEADLESS);
+describe("the remote view on a host with no screen", () => {
+  it("opens by itself once for a sign-in that waits (StrictMode-safe), never opens BrowserAuthDialog, and returns to For You on close with the browser still open", async () => {
+    const host = windowHost("headless", READY);
     const page = await mount(
       <StrictMode>
         <App link={host.link} />
@@ -880,7 +939,6 @@ describe("headless Linux direct BrowserViewerModal handover from App", () => {
     const attachedBefore = { ...host.attached };
     const detachedBefore = { ...host.detached };
 
-    // Auto-opened directly in BrowserViewerModal without calling browserAuthOpen or opening BrowserAuthDialog!
     expect(dialogOf(page)).toBeNull();
     expect(settingsOf(page)).toBeNull();
     expect(viewerOf(page)?.querySelector("h2")?.textContent).toBe("CF4 browser, remote view");
@@ -889,65 +947,57 @@ describe("headless Linux direct BrowserViewerModal handover from App", () => {
     expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
     expect(host.of("browserViewerStop")).toEqual([]);
 
-    // Closing viewer returns to For You without cancelling the active sign-in and does NOT re-auto-open.
+    // Closing the view closes nothing else, and it does not open by itself again.
     await escapeViewer(page);
     expect(viewerOf(page)).toBeNull();
     expect(host.of("browserViewerStop")).toEqual([{ op: "browserViewerStop", viewer_id: "v-1" }]);
+    expect(host.of("browserAuthStop")).toEqual([]);
     expect(stripsOf(page)).toHaveLength(1);
     expect(button(stripOf(page), "Done")?.disabled).toBe(false);
 
     // Even if another requester merges into the same request ID, viewer stays closed until user asks for it.
-    await host.push({ state: "awaitingLogin", activeLoginOrigin: SIGN_IN.origin, interactiveViewerAvailable: true }, [
-      { ...SIGN_IN, requesters: [...SIGN_IN.requesters, { projectId: 2, projectSlug: "quill", member: "w4", taskId: "T-12", reason: "Also needs portal." }] },
-    ]);
+    await host.waitsFor([{ ...SIGN_IN, requesters: [...SIGN_IN.requesters, { projectId: 2, projectSlug: "quill", member: "w4", taskId: "T-12", reason: "Also needs portal." }] }]);
     expect(viewerOf(page)).toBeNull();
     expect(host.of("browserViewerStart")).toHaveLength(1);
 
-    // Clicking Show browser on headless calls browserAuthOpen { url, focus_if_open: true } (focuses/reopens inside Xvnc without interrupting in-progress sign-in) and opens BrowserViewerModal directly.
     await press(button(stripOf(page), "Show browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN.url, focus_if_open: true }]);
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", request_id: "login-1" }]);
     expect(viewerOf(page)).not.toBeNull();
     expect(host.of("browserViewerStart")).toHaveLength(2);
+    expect(saidOf(page)).toBe("CF4 browser shown on box. Sign in in the remote viewer, then click Done.");
 
-    // Close viewer and click Done in one click.
     await escapeViewer(page);
     await press(button(stripOf(page), "Done"));
-    expect(host.of("browserAuthResume")).toEqual([{ op: "browserAuthResume" }]);
+    expect(host.of("browserLoginDone")).toEqual([{ op: "browserLoginDone", request_id: "login-1" }]);
     expect(stripsOf(page)).toEqual([]);
     expect(viewerOf(page)).toBeNull();
 
-    // Chief's terminal remained mounted and untouched throughout the entire sign-in handover.
+    // Chief's terminal remained mounted and untouched throughout.
     expect(terminalOf(page)).toBe(terminal);
     expect(host.attached).toEqual(attachedBefore);
     expect(host.detached).toEqual(detachedBefore);
   });
 
-  it("never interrupts an already-open headless viewer when a second origin arrives or a project is removed, and auto-opens once for a new request ID after the first finishes", async () => {
-    const host = windowHost("headless", ACTIVE_HEADLESS);
+  it("is not interrupted by a second sign-in or a removed project, does not come back for what waited while it was open, and opens once for a request after that", async () => {
+    const host = windowHost("headless", READY);
     const page = await mount(<App link={host.link} />);
     const terminal = terminalOf(page);
-    expect(terminal).not.toBeNull();
-    expect(host.attached).toEqual({ "pane-chief-pantry": 1 });
     expect(viewerOf(page)).not.toBeNull();
-    expect(host.of("browserViewerStart")).toHaveLength(1);
 
-    // A second origin arrives while viewer is open for origin A: viewer is NOT interrupted or restarted.
-    await host.push({ state: "awaitingLogin", activeLoginOrigin: SIGN_IN.origin, interactiveViewerAvailable: true }, [SIGN_IN, OTHER_SIGN_IN]);
-    expect(viewerOf(page)).not.toBeNull();
-    expect(host.of("browserViewerStart")).toHaveLength(1);
-    expect(host.of("browserViewerStop")).toEqual([]);
-
-    // Removing another project never interrupts the host-scoped viewer.
+    await host.waitsFor([SIGN_IN, OTHER_SIGN_IN]);
     await host.remove("quill");
     expect(viewerOf(page)).not.toBeNull();
+    expect(host.of("browserViewerStart")).toHaveLength(1);
     expect(host.of("browserViewerStop")).toEqual([]);
 
-    // Close viewer, finish origin A, then host activates origin B (a new request ID) -> auto-opens once for origin B!
+    // Its card is what is left of the second one: closing the view is not answered with another.
     await escapeViewer(page);
+    expect(viewerOf(page)).toBeNull();
     await press(button(stripOf(page, "login-1"), "Done"));
     expect(viewerOf(page)).toBeNull();
+    expect(host.of("browserViewerStart")).toHaveLength(1);
 
-    await host.push({ state: "awaitingLogin", activeLoginOrigin: OTHER_SIGN_IN.origin, interactiveViewerAvailable: true }, [OTHER_SIGN_IN]);
+    await host.waitsFor([OTHER_SIGN_IN, { ...SIGN_IN, id: "login-3", createdAtMs: 3 }]);
     expect(viewerOf(page)).not.toBeNull();
     expect(host.of("browserViewerStart")).toHaveLength(2);
     expect(terminalOf(page)).toBe(terminal);
@@ -955,42 +1005,55 @@ describe("headless Linux direct BrowserViewerModal handover from App", () => {
     expect(host.detached).toEqual({});
   });
 
-  it("on headless Linux when not yet open (e.g. openError), Show browser calls browserAuthOpen { url, focus_if_open: true } first and opens BrowserViewerModal on success", async () => {
-    const failed: BrowserLoginRequestView = { ...SIGN_IN, openError: "Xvnc display busy; retry." };
-    const host = windowHost("headless", { state: "idle", interactiveViewerAvailable: false, pendingLoginRequests: [failed] });
+  it("does not open by itself while the browser does not run, and does once it runs", async () => {
+    const host = windowHost("headless", { state: "idle", pendingLoginRequests: [{ ...SIGN_IN, openError: "Xvnc display busy; retry." }] });
     const page = await mount(<App link={host.link} />);
     expect(viewerOf(page)).toBeNull();
     expect(stripOf(page)?.querySelector('[role="alert"]')?.textContent).toBe("Xvnc display busy; retry.");
 
-    await press(button(stripOf(page), "Show browser"));
-    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", url: SIGN_IN.url, focus_if_open: true }]);
+    await press(button(stripOf(page), "Open browser"));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen", request_id: "login-1" }]);
     expect(viewerOf(page)).not.toBeNull();
     expect(host.of("browserViewerStart")).toEqual([{ op: "browserViewerStart" }]);
     expect(dialogOf(page)).toBeNull();
   });
 
-  it("unmounts BrowserViewerModal immediately when disconnected or when host ends awaitingLogin elsewhere", async () => {
-    const host = windowHost("headless", ACTIVE_HEADLESS);
+  it("does not open by itself for a browser that only waits for its owner, and shows it from the card", async () => {
+    const host = windowHost("headless", { state: "awaitingSetup" });
+    const page = await mount(<App link={host.link} />);
+    expect(viewerOf(page)).toBeNull();
+    host.answerOnce("browserAuthOpen", stamped(50, [], { state: "awaitingSetup", interactiveViewerAvailable: true }));
+    await press(button(stepOf(page), "Show browser"));
+    expect(host.of("browserAuthOpen")).toEqual([{ op: "browserAuthOpen" }]);
+    expect(viewerOf(page)).not.toBeNull();
+    // Set up, allowed and connected in that one view.
+    for (const [nth, state] of (["awaitingAllow", "disconnected", "ready"] as const).entries()) {
+      await host.late(stamped(51 + nth, [], { state, interactiveViewerAvailable: true }));
+      expect(stepOf(page)?.dataset.step).toBe(state === "ready" ? undefined : state);
+      expect(viewerOf(page)).not.toBeNull();
+    }
+    expect(host.of("browserViewerStart")).toHaveLength(1);
+  });
+
+  it("goes at once when the host is gone or its browser ended, and is not reopened by itself for a request it opened for", async () => {
+    const host = windowHost("headless", READY);
     const page = await mount(<App link={host.link} />);
     expect(viewerOf(page)).not.toBeNull();
     expect(host.of("browserViewerStart")).toHaveLength(1);
 
-    // Host drops: viewer unmounts and stops cleanly, pending strips clear.
     await host.become({ kind: "noHost", why: "connection lost", reason: "error" });
     expect(viewerOf(page)).toBeNull();
     expect(stripsOf(page)).toEqual([]);
     expect(host.of("browserViewerStop")).toEqual([{ op: "browserViewerStop", viewer_id: "v-1" }]);
 
-    // Reconnects with the same request already viewed before: does NOT unexpectedly re-auto-open.
     await host.become(host.connected(2));
     expect(stripsOf(page)).toHaveLength(1);
     expect(viewerOf(page)).toBeNull();
     expect(host.of("browserViewerStart")).toHaveLength(1);
 
-    // Re-open manually via Show browser, then host transitions to stopped elsewhere -> viewer unmounts immediately.
     await press(button(stripOf(page), "Show browser"));
     expect(viewerOf(page)).not.toBeNull();
-    await host.push({ state: "stopped", interactiveViewerAvailable: false, activeLoginOrigin: undefined }, []);
+    await host.push({ state: "stopped" }, []);
     expect(viewerOf(page)).toBeNull();
     expect(stripsOf(page)).toEqual([]);
   });
@@ -998,7 +1061,7 @@ describe("headless Linux direct BrowserViewerModal handover from App", () => {
 
 describe("Settings manual CF4 browser maintenance", () => {
   it("keeps discreet Settings -> Capabilities -> Open CF4 browser and Clear saved profile intact", async () => {
-    const host = windowHost("desktop", WAITING_IDLE);
+    const host = windowHost("desktop", { state: "idle", pendingLoginRequests: [SIGN_IN] });
     const page = await mount(<App link={host.link} />);
     await press(page.querySelector<HTMLButtonElement>('button[aria-label="App settings"], .command-bar button[title="App settings"]'));
     const capTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((one) => one.textContent?.trim() === "Capabilities");
@@ -1008,63 +1071,40 @@ describe("Settings manual CF4 browser maintenance", () => {
     const browser = dialogOf(page);
     expect(browser?.open).toBe(true);
     expect(browser?.querySelector("h2")?.textContent).toBe("CF4 browser");
-    expect(button(browser, "Open CF4 browser")).toBeDefined();
+    expect(button(browser, "Open browser")).toBeDefined();
     expect(button(browser, "Clear saved profile")).toBeDefined();
   });
 
-  it("keeps Done disabled and skips headless auto-viewer for queued login items when a blank Settings browser is open, while preserving explicit Settings Resume", async () => {
-    const host = windowHost("headless", {
-      state: "awaitingLogin",
-      interactiveViewerAvailable: true,
-      pendingLoginRequests: [SIGN_IN, OTHER_SIGN_IN],
-    });
+  it("says in the window that a stopped browser has not ended yet: its card is gone by then", async () => {
+    const host = windowHost("desktop", { state: "awaitingAllow" });
+    const cleanupMsg = "browser stop cleanup pending: helper still exiting";
+    const release = host.hold("browserAuthStop");
+    host.refuseNext("browserAuthStop", cleanupMsg, "browser-cleanup-pending");
+
     const page = await mount(<App link={host.link} />);
+    await press(button(stepOf(page), "Not now"));
+    await host.push({ state: "stopped", browserRunning: true });
+    expect(stepOf(page)).toBeNull();
+    release();
+    await settle();
+    const banner = () => page.querySelector<HTMLElement>(".browser-auth-banner");
+    expect(banner()?.getAttribute("role")).toBe("alert");
+    expect(banner()?.textContent).toContain(cleanupMsg);
 
-    // Blank Settings session (`activeLoginOrigin` omitted) must NOT auto-open BrowserViewerModal
-    // for a queued For You item, and must disable `Done` on BOTH queued origins!
-    expect(viewerOf(page)).toBeNull();
-    expect(host.of("browserViewerStart")).toEqual([]);
-    expect(stripsOf(page)).toHaveLength(2);
-    for (const id of ["login-1", "login-2"]) {
-      const strip = stripOf(page, id);
-      expect(button(strip, "Done")?.disabled).toBe(true);
-      expect(strip?.querySelector(".login-queued")?.textContent).toContain("manual CF4 browser session is open from App settings");
-    }
-
-    // Explicit Settings -> Capabilities -> Open CF4 browser -> Resume agent STILL works cleanly!
-    await press(page.querySelector<HTMLButtonElement>('button[aria-label="App settings"], .command-bar button[title="App settings"]'));
-    const capTab = [...page.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((one) => one.textContent?.trim() === "Capabilities");
-    await press(capTab);
-    await press(button(page, "Open CF4 browser"));
-    const browser = dialogOf(page);
-    expect(browser?.open).toBe(true);
-    await press(button(browser, "Resume agent"));
-    expect(host.of("browserAuthResume")).toEqual([{ op: "browserAuthResume" }]);
+    // Gone by itself once the browser has ended.
+    await host.push({ browserRunning: false });
+    expect(banner()).toBeNull();
   });
 
-  it("keeps cleanup-pending Dismiss warnings visible in the persistent App banner even when browserAuthChanged unmounts the strip first", async () => {
-    const host = windowHost("desktop", ACTIVE_DESKTOP);
-    const cleanupMsg = "Sign-in request dismissed, but stopping the CF4 browser is still pending: helper still exiting";
-    const releaseDismiss = host.hold("browserLoginDismiss");
-    host.refuseNext("browserLoginDismiss", cleanupMsg, "browser-cleanup-pending");
-
+  it("lets that warning be dismissed", async () => {
+    const host = windowHost("desktop", { state: "disconnected" });
+    host.refuseNext("browserAuthStop", "browser stop cleanup pending: helper still exiting", "browser-cleanup-pending");
     const page = await mount(<App link={host.link} />);
-    expect(stripsOf(page)).toHaveLength(1);
-    await press(button(stripOf(page), "Dismiss"));
-    expect(host.of("browserLoginDismiss")).toHaveLength(1);
-
-    // Remove the strip before the request returns. The warning belongs to App.
-    await host.push({ state: "stopped", activeLoginOrigin: undefined }, []);
-    expect(stripsOf(page)).toEqual([]);
-    releaseDismiss();
-    await settle();
-
+    await press(button(stepOf(page), "Stop"));
     const banner = page.querySelector<HTMLElement>(".browser-auth-banner");
-    expect(banner?.getAttribute("role")).toBe("alert");
-    expect(banner?.textContent).toContain(cleanupMsg);
-    expect(banner?.textContent).not.toContain("Not dismissed");
-
-    // Owner can explicitly dismiss the persistent warning banner cleanly.
+    expect(banner).not.toBeNull();
+    // Said once: not on the card as well.
+    expect(stepOf(page)?.querySelector('[role="alert"]')).toBeNull();
     await press(button(banner, "Dismiss"));
     expect(page.querySelector(".browser-auth-banner")).toBeNull();
   });

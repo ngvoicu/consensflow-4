@@ -102,8 +102,8 @@ For an agent on the team
                                       control the host-managed ConsensFlow browser or run allowlisted
                                       diagnostics (when Browser Use is set to ConsensFlow; default
                                       target is isolated; on authenticated you see and control only
-                                      the tabs you opened). request-login opens the CF4 browser for
-                                      the host's owner to sign in and returns at once; a board note
+                                      the tabs you opened). request-login asks the host's owner to
+                                      sign in in the CF4 browser and returns at once; a board note
                                       follows when sign-in completes, is dismissed, or expires (then
                                       verify access with open and inspect)
   cf4 desktop status                  the desktop lease, and the actions this host runs now: how each

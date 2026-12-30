@@ -1031,6 +1031,7 @@ impl Desktop for AgentDesktopEngine {
                     let parsed = parse_worker_reply(
                         &self.handles,
                         &scope,
+                        cx.browser_pid,
                         &op,
                         prepared.bound_target.as_ref(),
                         target_label,
@@ -2295,6 +2296,7 @@ fn collect_child_output(child: &mut std::process::Child) -> WorkerIoResult {
 fn parse_worker_reply(
     handles: &HandleStore,
     scope: &HandleScope,
+    browser_pid: Option<u32>,
     op: &DesktopOp,
     bound_target: Option<&super::handles::BoundHandle>,
     target_label: String,
@@ -2414,7 +2416,7 @@ fn parse_worker_reply(
     let reply = match op {
         DesktopOp::ListApps => {
             reject_negative_read_disposition(positive_disposition)?;
-            let (apps, truncated, incomplete_reason) = parse_apps(handles, scope, payload)?;
+            let (apps, truncated, incomplete_reason) = parse_apps(handles, scope, browser_pid, payload)?;
             DesktopReply {
                 ok: true,
                 target_label,
@@ -2433,7 +2435,7 @@ fn parse_worker_reply(
         }
         DesktopOp::ListWindows { .. } => {
             reject_negative_read_disposition(positive_disposition)?;
-            let (windows, truncated, incomplete_reason) = parse_windows(handles, scope, payload)?;
+            let (windows, truncated, incomplete_reason) = parse_windows(handles, scope, browser_pid, payload)?;
             DesktopReply {
                 ok: true,
                 target_label,
@@ -2848,9 +2850,21 @@ fn inventory_label(text: &str) -> String {
     clamp_chars(text, MAX_NODE_STRING_CHARS)
 }
 
+/// Whether a listed application or window is the CF4 browser's. It is its owner's, so desktop agents
+/// never learn of it and get no handle for it.
+fn is_browser_of_owner(item: &Value, browser_pid: Option<u32>) -> bool {
+    let Some(browser_pid) = browser_pid else { return false };
+    let listed_pid = item.get("pid").and_then(Value::as_u64).or_else(|| {
+        let tag = str_field(item, &["pidBirthTag", "pid_birth_tag"])?;
+        tag.split_once(':')?.0.parse().ok()
+    });
+    listed_pid == Some(u64::from(browser_pid))
+}
+
 fn parse_apps(
     handles: &HandleStore,
     scope: &HandleScope,
+    browser_pid: Option<u32>,
     payload: &Value,
 ) -> Result<(Vec<DesktopAppView>, bool, Option<String>), DesktopEngineError> {
     let Some(items) = payload.get("apps").and_then(Value::as_array) else {
@@ -2865,7 +2879,7 @@ fn parse_apps(
         || payload.get("complete").and_then(Value::as_bool) == Some(false);
     let mut reason = truncated.then(|| "application inventory was incomplete".to_owned());
 
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, item) in items.iter().filter(|item| !is_browser_of_owner(item, browser_pid)).enumerate() {
         if idx >= MAX_LIST_ITEMS {
             truncated = true;
             if reason.is_none() {
@@ -2900,6 +2914,7 @@ fn parse_apps(
 fn parse_windows(
     handles: &HandleStore,
     scope: &HandleScope,
+    browser_pid: Option<u32>,
     payload: &Value,
 ) -> Result<(Vec<DesktopWindowView>, bool, Option<String>), DesktopEngineError> {
     // Real `agent-desktop v1.4.1` `list-windows` returns `data` directly as a JSON array of
@@ -2934,7 +2949,7 @@ fn parse_windows(
     // - Require real `<pid>:<birth>` birth tag (NEVER synthesize `pid:<pid>`, NEVER truncate!).
     // - Reject missing, unsafe, over-long/truncated `window_id` or `pid_birth_tag`.
     // - Reject duplicate/ambiguous raw window identities even past `MAX_LIST_ITEMS`.
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, item) in items.iter().filter(|item| !is_browser_of_owner(item, browser_pid)).enumerate() {
         let Some(raw_ref) = str_field(item, &["ref", "id", "windowId", "window_id", "handle"]) else {
             return Err(DesktopEngineError::new(
                 DesktopErrorCode::InvalidRequest,
@@ -3442,6 +3457,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_agents_see_every_application_and_window_but_the_browser_of_the_owner() {
+        let handles = HandleStore::new();
+        let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
+        // The owner's own Chrome has the same name, and another process.
+        let listed = serde_json::json!({
+            "apps": [
+                {"name": "Google Chrome", "pid": 4242, "bundle_id": "com.google.Chrome"},
+                {"name": "Google Chrome", "pid": 77, "bundle_id": "com.google.Chrome"},
+            ],
+            "windows": [
+                {"id": "w-1", "app_name": "Google Chrome", "title": "Sign in", "pid": 4242, "pidBirthTag": "4242:birth"},
+                {"id": "w-2", "app_name": "Google Chrome", "title": "Sign in", "pidBirthTag": "4242:birth"},
+                {"id": "w-3", "app_name": "Google Chrome", "title": "News", "pid": 77, "pidBirthTag": "77:birth"},
+            ],
+        });
+        for (browser_pid, apps, windows) in
+            [(Some(4242), 1, vec!["News"]), (None, 2, vec!["Sign in", "Sign in", "News"])]
+        {
+            let (seen, truncated, _) = parse_apps(&handles, &scope, browser_pid, &listed).unwrap();
+            assert_eq!((seen.len(), truncated), (apps, false));
+            let (seen, truncated, _) = parse_windows(&handles, &scope, browser_pid, &listed).unwrap();
+            let titles: Vec<_> = seen.iter().map(|window| window.title.as_str()).collect();
+            assert_eq!((titles, truncated), (windows, false), "agents are not told that something is left out");
+        }
+    }
+
+    #[test]
     fn reviewed_manifest_requires_the_target_platform_features() {
         let sha = "a".repeat(64);
         let mut manifest = serde_json::json!({
@@ -3941,6 +3983,7 @@ mod tests {
         let err_empty = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::InvokeControl { element_handle: "cfel_1_a".into() },
             None,
             "Desktop · Local".into(),
@@ -3959,6 +4002,7 @@ mod tests {
         let err_no_disp = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::InvokeControl { element_handle: "cfel_1_a".into() },
             None,
             "Desktop · Local".into(),
@@ -3976,6 +4020,7 @@ mod tests {
         let err_nd = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::InvokeControl { element_handle: "cfel_1_a".into() },
             None,
             "Desktop · Local".into(),
@@ -4005,6 +4050,7 @@ mod tests {
                 let err = parse_worker_reply(
                     &handles,
                     &scope,
+                    None,
                     &read_op,
                     None,
                     "Desktop · Local".into(),
@@ -4026,6 +4072,7 @@ mod tests {
         let err_stderr = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::ListApps,
             None,
             "Desktop · Local".into(),
@@ -4235,6 +4282,7 @@ mod tests {
             parse_worker_reply(
                 &handles,
                 &scope,
+                None,
                 op,
                 bound,
                 "Desktop · Local".into(),
@@ -4550,6 +4598,7 @@ mod tests {
         let contra_disp = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4569,6 +4618,7 @@ mod tests {
         let contra_ok = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4586,6 +4636,7 @@ mod tests {
         let explicit_unknown = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4609,6 +4660,7 @@ mod tests {
         let delivered_on_err = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4627,6 +4679,7 @@ mod tests {
         let err_obj_delivered = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4645,6 +4698,7 @@ mod tests {
         let nested_err = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &invoke_op,
             None,
             "Desktop · Local".into(),
@@ -4698,6 +4752,7 @@ mod tests {
         let dup_win_err = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::ListWindows { app: None },
             None,
             "Desktop · Local".into(),
@@ -4745,6 +4800,7 @@ mod tests {
             let err = parse_worker_reply(
                 &handles,
                 &scope,
+                None,
                 &DesktopOp::InspectWindow {
                     window_handle: win_h.clone(),
                     max_depth,
@@ -4795,6 +4851,7 @@ mod tests {
         let deep_err = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::InspectWindow {
                 window_handle: win_h.clone(),
                 max_depth: Some(1),
@@ -4832,6 +4889,7 @@ mod tests {
         let alias_err = parse_worker_reply(
             &handles,
             &scope,
+            None,
             &DesktopOp::InspectWindow {
                 window_handle: win_h,
                 max_depth: Some(4),
@@ -5086,7 +5144,7 @@ mod tests {
         let scope = HandleScope { host_id: "h".into(), boot_id: "b".into(), lease_generation: 1, controller_epoch: 1 };
         let wins = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::ListWindows { app: None },
             None,
             "Desktop · Local".into(),
@@ -5124,7 +5182,7 @@ mod tests {
 
         let snap = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InspectWindow {
                 window_handle: win_h.clone(),
                 max_depth: Some(5),
@@ -5158,7 +5216,7 @@ mod tests {
         // 4. Real `DeliverySemantics` object dispositions: positive, uncertain, and retry contradiction.
         let click_ok = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5174,7 +5232,7 @@ mod tests {
 
         let click_uncertain = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5193,7 +5251,7 @@ mod tests {
         // BOTH fail closed (matching upstream `DeliverySemantics::deserialize`)!
         let bad_retry = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5209,7 +5267,7 @@ mod tests {
 
         let missing_retry = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5232,7 +5290,7 @@ mod tests {
         ] {
             let wrong_cmd = parse_worker_reply(
                 &handles,
-                &scope,
+                &scope, None,
                 &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
                 None,
                 "Desktop · Local".into(),
@@ -5253,7 +5311,7 @@ mod tests {
         //    `Unknown` on `delivery_uncertain` or missing disposition!
         let timeout_not_delivered = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5270,7 +5328,7 @@ mod tests {
 
         let timeout_omitted = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5286,7 +5344,7 @@ mod tests {
         assert_eq!(timeout_omitted.disposition, DesktopActionDisposition::Unknown);
         let policy_err = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h.clone() },
             None,
             "Desktop · Local".into(),
@@ -5303,7 +5361,7 @@ mod tests {
 
         let perm_err = parse_worker_reply(
             &handles,
-            &scope,
+            &scope, None,
             &DesktopOp::InvokeControl { element_handle: btn_h },
             None,
             "Desktop · Local".into(),
@@ -5430,6 +5488,7 @@ mod tests {
                 state_root: state_root.clone(),
                 state_dir: state_dir.clone(),
                 browser_auth_active: false,
+                browser_pid: None,
             }
         };
 

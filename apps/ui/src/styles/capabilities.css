@@ -303,7 +303,7 @@
 
 /* Which browser signed-in sessions run in, said the same in Settings and beside the CF4 browser:
    plainly where it is the vendor's own, and as a warning (by its mark and its words, not its
-   colour alone) where it is Chrome for Testing or there is none. */
+   colour alone) where there is none, with what can be done about it under the words. */
 .persistent-browser {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -315,7 +315,10 @@
   overflow-wrap: anywhere;
 }
 .persistent-browser > .icon { margin-top: 1px; color: var(--ok); }
+.persistent-browser > p { min-width: 0; margin: 0; font: inherit; color: inherit; }
+.persistent-browser > button { grid-column: 2; justify-self: start; }
 .persistent-browser strong { font-weight: 600; }
+.persistent-browser code { font: 12px var(--mono); }
 .persistent-browser[data-tone="warn"] {
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent);
@@ -344,8 +347,8 @@
 .browser-auth-head > .link-button { margin-left: auto; font-size: 12px; }
 .browser-auth-state::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .browser-auth-state[data-state="idle"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
-.browser-auth-state[data-state="awaitingLogin"] { --state: var(--amber); }
-.browser-auth-state[data-state="authenticated"] { --state: var(--ok); }
+.browser-auth-state:is([data-state="awaitingSetup"], [data-state="awaitingAllow"], [data-state="disconnected"]) { --state: var(--amber); }
+.browser-auth-state[data-state="ready"] { --state: var(--ok); }
 /* What is and is not kept from the owner's other programs: always there, and read as plainly as the rest. */
 .browser-auth-notice {
   display: grid;
@@ -361,18 +364,24 @@
   color: var(--text);
 }
 .browser-auth-notice > .icon { margin-top: 1px; color: var(--accent); }
-.browser-auth-signin, .browser-auth-line[data-tone="warn"] {
-  padding: 10px 12px 12px;
+.browser-auth-line { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+/* What the browser waits for its owner to do. */
+.browser-auth-step {
+  margin: 0;
+  padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent);
   border-radius: 8px;
   background: color-mix(in srgb, var(--amber) 7%, transparent);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
-.browser-auth-signin { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.browser-auth-signin > p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--text); }
-.browser-auth-signin strong, .browser-auth-line[data-tone="warn"] > strong { font-weight: 600; color: var(--amber); }
-.browser-auth-line { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
-.browser-auth-line[data-tone="ok"] { color: var(--ok); }
-.browser-auth-line[data-tone="warn"] { padding-bottom: 10px; color: var(--text); }
+.browser-auth-step > strong { font-weight: 600; }
+.browser-auth-step > strong:first-child { color: var(--amber); }
+/* Said on a line of its own, under the buttons it stands among: the address the clipboard would not take. */
+.owner-step-uncopied { order: 1; flex: 1 0 100%; font-size: 12px; line-height: 1.5; color: var(--amber); overflow-wrap: anywhere; }
+.owner-step-uncopied > code { font: 12px var(--mono); color: var(--text); user-select: all; }
 .browser-auth-problem, .browser-viewer-problem {
   margin: 0;
   background: color-mix(in srgb, var(--danger) 8%, transparent);
@@ -385,21 +394,6 @@
   user-select: text;
 }
 .browser-auth-problem { padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); border-radius: 8px; }
-.browser-auth-open { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 8px; }
-/* Named twice over: drawn the same inside a dialog's form, whose own rules for a label and an input come later. */
-.browser-auth .browser-auth-open > label { grid-column: 1 / -1; display: block; font-size: 12px; color: var(--muted); }
-.browser-auth .browser-auth-open > input {
-  min-width: 0;
-  max-width: 100%;
-  min-height: 33px;
-  padding: 6px 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--ink);
-  color: var(--text);
-  font: 12px var(--mono);
-}
-.browser-auth-open > button { min-height: 33px; padding-inline: 14px; }
 .browser-auth-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Clearing stands apart from stopping: not pressed for it by a slip. */
 .browser-auth-actions > .danger-button { margin-left: auto; }
@@ -416,11 +410,11 @@
   line-height: 1.45;
   color: var(--text);
 }
-.browser-auth-confirm > span { flex: 1 1 260px; min-width: 0; }
+/* The question on a line of its own, so that its two answers stay side by side at any width. */
+.browser-auth-confirm > span { flex: 1 0 100%; }
 .browser-auth-confirm > .danger-button { margin-left: 0; }
 
 @container (max-width: 460px) {
-  .browser-auth-open { grid-template-columns: minmax(0, 1fr); }
   .browser-auth-head > .link-button { margin-left: 0; }
 }
 
@@ -470,7 +464,7 @@ dialog[open]:has(> .browser-viewer) { display: flex; flex-direction: column; }
 .browser-viewer-foot > p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .browser-viewer-foot kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 var(--mono); color: var(--text); }
 
-/* Persistent host-level CF4 browser warning in `.shell-banners` (e.g. Dismiss succeeded while teardown remained pending). */
+/* Persistent host-level CF4 browser warning in `.shell-banners` (it was stopped, but has not ended yet). */
 .browser-auth-banner {
   display: flex;
   flex-wrap: wrap;

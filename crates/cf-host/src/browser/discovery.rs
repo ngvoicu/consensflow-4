@@ -15,24 +15,25 @@ use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
 
 use cf_base::env::Env;
-use cf_proto::PersistentBrowserKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::auth::HANDOVER_INTERRUPTED_MARKER;
 use super::process::write_private_file_atomic;
 use super::sanitize::verify_path_under_root;
 
 /// Minimum supported Node.js major version for ConsensFlow's host-private browser adapter.
 pub const MIN_NODE_MAJOR_VERSION: u32 = 20;
 
-/// Non-secret product label surfaced when persistent sign-in falls back to Chrome for Testing.
-pub const CFT_PERSISTENT_LABEL: &str = "Chrome for Testing";
+/// The first Google Chrome that lets its owner switch on remote debugging for a normal profile.
+pub const MIN_CHROME_MAJOR_VERSION: u32 = 144;
 
-/// Honest disclosure surfaced when persistent sign-in falls back to Chrome for Testing (`m-5361` G1).
-pub const CFT_PERSISTENT_NOTICE: &str = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
+/// The only browser for signed-in pages.
+pub(crate) const GOOGLE_CHROME: &str = "Google Chrome";
 
-/// Honest notice surfaced when persistent sign-in uses a verified vendor-signed browser.
+const INSTALL_CHROME: &str = "Install Google Chrome on this host to use signed-in pages.";
+const UPDATE_CHROME: &str = "Update Google Chrome on this host to version 144 or newer.";
+
+/// Honest notice about the browser for signed-in pages, after its version.
 pub(crate) const VENDOR_SIGNED_NOTICE: &str =
     "Runs in ConsensFlow's isolated host profile directory (never touches personal browser profiles).";
 
@@ -112,31 +113,35 @@ impl DiscoveredRuntime {
     }
 }
 
-/// Resolved persistent browser selection for `ManualOnly` & `ControlledPersistent` (`m-5361` G1).
+/// The Google Chrome that signed-in pages use.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PersistentBrowserSelection {
-    pub kind: PersistentBrowserKind,
-    pub executable: Option<PathBuf>,
-    pub label: Option<String>,
-    pub notice: Option<String>,
+pub(crate) struct SignedInChrome {
+    pub executable: PathBuf,
+    pub major: u32,
 }
 
-/// Non-secret pairing record persisted inside `<browser_root>/host-profile/.cf4-browser-binding.json`
-/// so `ManualOnly` sign-in and `ControlledPersistent` reuse stay strictly paired on the same
-/// executable (cleaned up automatically by `BrowserAuthClear`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserProfileBinding {
-    pub version: u32,
-    pub kind: PersistentBrowserKind,
-    pub executable_path: PathBuf,
-    pub product_label: String,
-}
-
+/// Why this host has no browser for signed-in pages, and what its owner can do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BindingInvalid {
-    pub label: Option<String>,
+pub(crate) struct NoSignedInChrome {
+    /// The browser the saved profile belongs to, when that is not Google Chrome.
+    pub profile_of: Option<String>,
     pub message: String,
+}
+
+impl NoSignedInChrome {
+    pub(crate) fn not_installed() -> Self {
+        Self { profile_of: None, message: INSTALL_CHROME.to_owned() }
+    }
+}
+
+/// Non-secret record of the browser a saved profile belongs to, in
+/// `<browser_root>/host-profile/.cf4-browser-binding.json`. Another browser never opens the profile.
+/// Records of older versions have more fields.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserProfileBinding {
+    version: u32,
+    product_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -191,17 +196,6 @@ fn vendor_cache_key(path: &Path) -> Option<VendorCacheKey> {
     }
     let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     Some(VendorCacheKey { original: path.to_path_buf(), canon, len: meta.len(), mtime_ns })
-}
-
-#[cfg(test)]
-pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
 }
 
 /// Returns `true` iff `path` is an existing regular file with non-zero byte length.
@@ -525,18 +519,22 @@ fn verify_linux_vendor_binary(original_path: &Path, canon: &Path) -> Option<Veri
     verify_linux_root_owned_vendor_elf(canon)
 }
 
+/// Checks that `path` is Google Chrome in a version that signed-in pages can use.
+pub(crate) fn check_google_chrome(path: &Path) -> Result<SignedInChrome, NoSignedInChrome> {
+    let info = vendor_info(path)
+        .filter(|info| info.browser.label == GOOGLE_CHROME)
+        .ok_or_else(NoSignedInChrome::not_installed)?;
+    match info.chrome_major {
+        Some(major) if major >= MIN_CHROME_MAJOR_VERSION => {
+            Ok(SignedInChrome { executable: path.to_path_buf(), major })
+        }
+        _ => Err(NoSignedInChrome { profile_of: None, message: UPDATE_CHROME.to_owned() }),
+    }
+}
+
 /// Offline, file-metadata-cached vendor provenance verification for production Chromium browsers
 /// (Google Chrome, Microsoft Edge, Brave Browser). Proves BOTH signer AND browser product identity;
 /// never trusts unsigned scripts, arbitrary binaries, or non-browser signed apps (e.g. Teams).
-pub(crate) fn verify_vendor_signed_browser(path: &Path) -> Option<VerifiedVendorBrowser> {
-    vendor_info(path).map(|info| info.browser)
-}
-
-/// Version lookup shares the signature cache. A missing version never invalidates a signature.
-pub(crate) fn chrome_major_version(path: &Path) -> Option<u32> {
-    vendor_info(path)?.chrome_major
-}
-
 fn vendor_info(path: &Path) -> Option<VendorInfo> {
     let key = vendor_cache_key(path)?;
     {
@@ -645,83 +643,52 @@ fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Optio
     }
 }
 
-/// Discovers an installed vendor-signed, vendor-auto-updated production Chromium browser on this
-/// host (`m-5361` G1). Never touches personal browser profiles; only locates the verified binary.
-pub(crate) fn discover_system_vendor_browser(env: &Env) -> Option<(PathBuf, &'static str)> {
+/// Finds the installed Google Chrome for signed-in pages. Never touches personal browser profiles;
+/// only locates the verified program.
+pub(crate) fn discover_google_chrome(env: &Env) -> Result<SignedInChrome, NoSignedInChrome> {
+    let mut problem = NoSignedInChrome::not_installed();
+    for candidate in google_chrome_candidates(env) {
+        match check_google_chrome(&candidate) {
+            Ok(chrome) => return Ok(chrome),
+            // A Chrome that is too old says more than a place without one.
+            Err(found) if found.message == UPDATE_CHROME => problem = found,
+            Err(_) => {}
+        }
+    }
+    Err(problem)
+}
+
+fn google_chrome_candidates(env: &Env) -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        const MAC_CANDIDATES: &[(&str, &[&str])] = &[
-            ("Google Chrome", &["Google Chrome.app", "Contents", "MacOS", "Google Chrome"]),
-            ("Microsoft Edge", &["Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"]),
-            ("Brave Browser", &["Brave Browser.app", "Contents", "MacOS", "Brave Browser"]),
-        ];
-        let mut app_roots = vec![PathBuf::from("/Applications")];
-        if let Some(home) = env.user_home() {
-            app_roots.push(home.join("Applications"));
-        }
-        for &(expected_label, parts) in MAC_CANDIDATES {
-            for root in &app_roots {
-                let candidate = parts.iter().fold(root.clone(), |acc, p| acc.join(p));
-                if is_executable_file(&candidate) {
-                    if let Some(verified) = verify_vendor_signed_browser(&candidate) {
-                        if verified.label == expected_label {
-                            return Some((candidate, verified.label));
-                        }
-                    }
-                }
-            }
-        }
-        None
+        [Some(PathBuf::from("/Applications")), env.user_home().map(|home| home.join("Applications"))]
+            .into_iter()
+            .flatten()
+            .map(|root| root.join("Google Chrome.app/Contents/MacOS/Google Chrome"))
+            .collect()
     }
     #[cfg(windows)]
     {
-        const WIN_CANDIDATES: &[(&str, &[&str])] = &[
-            ("Google Chrome", &["Google", "Chrome", "Application", "chrome.exe"]),
-            ("Microsoft Edge", &["Microsoft", "Edge", "Application", "msedge.exe"]),
-            ("Brave Browser", &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]),
-        ];
-        let mut roots = Vec::new();
-        for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(dir) = env.path(var) {
-                if !roots.contains(&dir) {
-                    roots.push(dir);
-                }
-            }
-        }
-        for &(expected_label, parts) in WIN_CANDIDATES {
-            for root in &roots {
-                let candidate = parts.iter().fold(root.clone(), |acc, p| acc.join(p));
-                if is_executable_file(&candidate) {
-                    if let Some(verified) = verify_vendor_signed_browser(&candidate) {
-                        if verified.label == expected_label {
-                            return Some((candidate, verified.label));
-                        }
-                    }
-                }
-            }
-        }
-        None
+        ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|root| env.path(root))
+            .map(|root| root.join("Google").join("Chrome").join("Application").join("chrome.exe"))
+            .collect()
     }
     #[cfg(target_os = "linux")]
     {
         let _ = env;
-        // Directly bind and launch only the verified root-owned vendor ELF (never shell wrappers).
-        for &(elf_path, expected_label) in LINUX_VENDOR_ELFS {
-            let path = PathBuf::from(elf_path);
-            if is_executable_file(&path) {
-                if let Some(verified) = verify_vendor_signed_browser(&path) {
-                    if verified.label == expected_label {
-                        return Some((path, verified.label));
-                    }
-                }
-            }
-        }
-        None
+        // Only the verified root-owned vendor ELF, never a shell wrapper.
+        LINUX_VENDOR_ELFS
+            .iter()
+            .filter(|(_, label)| *label == GOOGLE_CHROME)
+            .map(|(elf, _)| PathBuf::from(elf))
+            .collect()
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = env;
-        None
+        Vec::new()
     }
 }
 
@@ -1264,10 +1231,7 @@ fn extract_revision_from_path(executable: &Path) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Reads `<profile_dir>/.cf4-browser-binding.json`, refusing symlinks or path escapes.
-pub(crate) fn read_profile_binding(
-    browser_root: &Path,
-    profile_dir: &Path,
-) -> Result<Option<BrowserProfileBinding>, String> {
+fn read_profile_binding(browser_root: &Path, profile_dir: &Path) -> Result<Option<BrowserProfileBinding>, String> {
     verify_path_under_root(browser_root, profile_dir)?;
     let binding_path = profile_dir.join(BROWSER_BINDING_FILE);
     match std::fs::symlink_metadata(&binding_path) {
@@ -1290,28 +1254,21 @@ pub(crate) fn read_profile_binding(
     Ok(Some(binding))
 }
 
-pub(crate) fn write_profile_binding(
-    browser_root: &Path,
-    profile_dir: &Path,
-    binding: &BrowserProfileBinding,
-) -> Result<(), String> {
-    verify_path_under_root(browser_root, profile_dir)?;
-    let binding_path = profile_dir.join(BROWSER_BINDING_FILE);
-    if let Ok(meta) = std::fs::symlink_metadata(&binding_path) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to overwrite symlinked browser profile binding metadata".to_owned());
-        }
+/// Records that `profile_dir` belongs to Google Chrome from now on.
+pub(crate) fn bind_profile_to_google_chrome(browser_root: &Path, profile_dir: &Path) -> Result<(), String> {
+    if read_profile_binding(browser_root, profile_dir)?.is_some() {
+        return Ok(());
     }
-    let bytes = serde_json::to_vec_pretty(binding)
+    let binding = BrowserProfileBinding { version: 1, product_label: GOOGLE_CHROME.to_owned() };
+    let bytes = serde_json::to_vec_pretty(&binding)
         .map_err(|e| format!("failed to serialize browser profile binding metadata: {e}"))?;
-    write_private_file_atomic(&binding_path, &bytes)
+    write_private_file_atomic(&profile_dir.join(BROWSER_BINDING_FILE), &bytes)
         .map_err(|e| format!("failed to persist browser profile binding metadata: {e}"))
 }
 
-/// Returns `true` if `profile_dir` contains any file or directory other than CF4's own marker
-/// files (`.cf4-browser-binding.json`, `.cf4-handover-interrupted`, `.cf4-storage-probe-*`),
-/// failing closed (`true`) if an existing directory cannot be read.
-pub(crate) fn has_existing_profile_state(profile_dir: &Path) -> bool {
+/// Whether `profile_dir` has anything that CF4 did not put there itself. A folder that cannot be
+/// read counts.
+fn has_existing_profile_state(profile_dir: &Path) -> bool {
     let entries = match std::fs::read_dir(profile_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
@@ -1322,8 +1279,9 @@ pub(crate) fn has_existing_profile_state(profile_dir: &Path) -> bool {
             return true;
         };
         let name = entry.file_name();
+        // The last two are left over from older versions of CF4.
         let is_cf4_marker = name.to_str().is_some_and(|s| {
-            s == BROWSER_BINDING_FILE || s == HANDOVER_INTERRUPTED_MARKER || s.starts_with(".cf4-storage-probe-")
+            s == BROWSER_BINDING_FILE || s == ".cf4-handover-interrupted" || s.starts_with(".cf4-storage-probe-")
         });
         if !is_cf4_marker {
             return true;
@@ -1332,64 +1290,18 @@ pub(crate) fn has_existing_profile_state(profile_dir: &Path) -> bool {
     false
 }
 
-/// Single cohesive validator for saved `.cf4-browser-binding.json` metadata used across status,
-/// resume, and launch reuse: checks executable presence, refuses lost metadata on non-empty
-/// profiles, and (for `VendorSigned`) verifies BOTH OS provenance AND `verified.label == product_label`.
-pub(crate) fn validate_profile_binding_with<F>(
-    browser_root: &Path,
-    profile_dir: &Path,
-    verify_vendor: F,
-) -> Result<Option<BrowserProfileBinding>, BindingInvalid>
-where
-    F: Fn(&Path) -> Option<VerifiedVendorBrowser>,
-{
-    let Some(binding) =
-        read_profile_binding(browser_root, profile_dir).map_err(|message| BindingInvalid { label: None, message })?
-    else {
-        if has_existing_profile_state(profile_dir) {
-            return Err(BindingInvalid { label: None, message: MISSING_BINDING_METADATA_ERR.to_owned() });
-        }
-        return Ok(None);
-    };
-    if !is_executable_file(&binding.executable_path) {
-        return Err(BindingInvalid {
-            label: Some(binding.product_label.clone()),
-            message: format!(
-                "Previously bound browser ({}) is no longer installed at its recorded path. Clear the saved CF4 browser profile and sign in again.",
-                binding.product_label
-            ),
-        });
+/// Checks that Google Chrome may open the saved profile in `profile_dir`, if there is one.
+pub(crate) fn verify_profile_of_google_chrome(browser_root: &Path, profile_dir: &Path) -> Result<(), NoSignedInChrome> {
+    let refused = |message: String| NoSignedInChrome { profile_of: None, message };
+    match read_profile_binding(browser_root, profile_dir).map_err(refused)? {
+        Some(binding) if binding.product_label == GOOGLE_CHROME => Ok(()),
+        Some(BrowserProfileBinding { product_label, .. }) => Err(NoSignedInChrome {
+            message: format!("The saved profile belongs to {product_label}. Clear it to use Google Chrome."),
+            profile_of: Some(product_label),
+        }),
+        None if has_existing_profile_state(profile_dir) => Err(refused(MISSING_BINDING_METADATA_ERR.to_owned())),
+        None => Ok(()),
     }
-    if binding.kind == PersistentBrowserKind::VendorSigned {
-        let verified = verify_vendor(&binding.executable_path);
-        if verified.is_none_or(|v| v.label != binding.product_label) {
-            return Err(BindingInvalid {
-                label: Some(binding.product_label.clone()),
-                message: format!(
-                    "Previously bound vendor browser ({}) failed signature verification and cannot be reused. Clear the saved CF4 browser profile and sign in again.",
-                    binding.product_label
-                ),
-            });
-        }
-    }
-    if binding.kind == PersistentBrowserKind::Unavailable {
-        return Err(BindingInvalid {
-            label: Some(binding.product_label),
-            message:
-                "Saved CF4 browser profile binding is unavailable. Clear the saved CF4 browser profile and sign in again."
-                    .to_owned(),
-        });
-    }
-    Ok(Some(binding))
-}
-
-/// Verifies that `<profile_dir>/.cf4-browser-binding.json` is present whenever existing profile
-/// state exists on disk, parses cleanly, points to an executable binary, and (for `VendorSigned`
-/// bindings) still passes vendor provenance + matching browser product label verification.
-pub(crate) fn verify_profile_binding_available(browser_root: &Path, profile_dir: &Path) -> Result<(), String> {
-    validate_profile_binding_with(browser_root, profile_dir, verify_vendor_signed_browser)
-        .map(|_| ())
-        .map_err(|err| err.message)
 }
 
 /// Builds a sanitized child environment stripped of personal Playwright extension tokens and CF4
@@ -1455,34 +1367,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chrome_version_uses_the_signature_cache_and_expires_with_the_executable() {
-        use crate::browser::{BrowserEngine, PlaywrightEngineConfig, PlaywrightLibraryEngine};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("chrome");
-        std::fs::write(&path, "original").unwrap();
+    /// Makes `path` pass for a verified browser until its file changes.
+    fn pretend_verified(path: &Path, label: &'static str, chrome_major: Option<u32>) {
+        std::fs::write(path, "original").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let browser = VerifiedVendorBrowser { label: "Google Chrome" };
-        let key = vendor_cache_key(&path).unwrap();
-        vendor_signature_cache().lock().unwrap().insert(key, Some(VendorInfo { browser, chrome_major: Some(159) }));
-        assert_eq!(verify_vendor_signed_browser(&path), Some(browser));
-        assert_eq!(chrome_major_version(&path), Some(159));
+        let info = VendorInfo { browser: VerifiedVendorBrowser { label }, chrome_major };
+        vendor_signature_cache().lock().unwrap().insert(vendor_cache_key(path).unwrap(), Some(info));
+    }
+
+    #[test]
+    fn signed_in_pages_need_google_chrome_144_or_newer() {
+        use crate::browser::{BrowserEngine, PlaywrightEngineConfig, PlaywrightLibraryEngine};
+        use cf_proto::PersistentBrowserKind::{Unavailable, VendorSigned};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chrome");
         let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
             vendor_browser_override: Some(path.clone()),
             browser_root_override: Some(tmp.path().join("browser")),
             ..PlaywrightEngineConfig::default()
         });
-        let env = Env::from_pairs([("PATH", "")]);
-        let notice = engine.runtime_status_in_env(&env, false).persistent_browser_notice.unwrap();
-        assert_eq!(notice, format!("Version 159. {VENDOR_SIGNED_NOTICE}"));
+        let shown = || {
+            let status = engine.runtime_status_in_env(&Env::from_pairs([("PATH", "")]), false);
+            (status.persistent_browser_kind, status.persistent_browser_label, status.persistent_browser_notice.unwrap())
+        };
+        assert_eq!(shown(), (Unavailable, None, INSTALL_CHROME.to_owned()));
+
+        pretend_verified(&path, "Google Chrome", Some(159));
+        assert_eq!(
+            shown(),
+            (VendorSigned, Some("Google Chrome".to_owned()), format!("Version 159. {VENDOR_SIGNED_NOTICE}"))
+        );
+        for too_old in [Some(143), None] {
+            pretend_verified(&path, "Google Chrome", too_old);
+            assert_eq!(shown(), (Unavailable, None, UPDATE_CHROME.to_owned()), "{too_old:?}");
+        }
+        pretend_verified(&path, "Google Chrome", Some(144));
+        assert_eq!(shown().0, VendorSigned);
+        pretend_verified(&path, "Microsoft Edge", None);
+        assert_eq!(shown(), (Unavailable, None, INSTALL_CHROME.to_owned()));
+
+        // The cache forgets a program that was replaced.
+        pretend_verified(&path, "Google Chrome", Some(159));
         std::fs::write(&path, "unsigned replacement").unwrap();
-        assert_eq!(chrome_major_version(&path), None);
-        assert_eq!(verify_vendor_signed_browser(&path), None);
+        assert_eq!(shown(), (Unavailable, None, INSTALL_CHROME.to_owned()));
+    }
+
+    #[test]
+    fn a_saved_profile_stays_with_the_browser_it_belongs_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let profile = root.join("host-profile");
+        let binding = profile.join(BROWSER_BINDING_FILE);
+        std::fs::create_dir(&profile).unwrap();
+        let check = || verify_profile_of_google_chrome(&root, &profile);
+
+        assert_eq!(check(), Ok(()), "a new profile belongs to nobody yet");
+        std::fs::write(profile.join(".cf4-handover-interrupted"), "").unwrap();
+        std::fs::write(profile.join(".cf4-storage-probe-1"), "").unwrap();
+        assert_eq!(check(), Ok(()), "leftovers of an older CF4 are not a person's data");
+
+        bind_profile_to_google_chrome(&root, &profile).unwrap();
+        std::fs::write(profile.join("Local State"), "{}").unwrap();
+        assert_eq!(check(), Ok(()));
+
+        for (kind, label) in [("cftTrustedOnly", "Chrome for Testing"), ("vendorSigned", "Microsoft Edge")] {
+            let old = serde_json::json!({
+                "version": 1, "kind": kind, "executablePath": "/gone", "productLabel": label,
+            });
+            std::fs::write(&binding, old.to_string()).unwrap();
+            let refused = check().unwrap_err();
+            assert_eq!(refused.profile_of.as_deref(), Some(label));
+            assert_eq!(
+                refused.message,
+                format!("The saved profile belongs to {label}. Clear it to use Google Chrome.")
+            );
+        }
+
+        std::fs::remove_file(&binding).unwrap();
+        assert!(check().unwrap_err().message.contains("missing its browser binding"));
+        std::fs::write(&binding, "not json").unwrap();
+        assert!(check().unwrap_err().message.contains("unreadable"));
     }
 
     #[cfg(target_os = "macos")]
