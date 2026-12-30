@@ -12,7 +12,7 @@ mod record;
 use crate::hook::{self, Asked, Syntax};
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
-    MemberLaunch, Named, StatusSource,
+    MemberLaunch, Named, ProbeOutcome, StatusSource,
 };
 
 const DISABLE_AUTO_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
@@ -529,7 +529,7 @@ impl Harness for Claude {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
-        self.launch_on_installed(member, caps, &|| None, &|_| false)
+        self.launch_on_installed(member, caps, &|| None, &|_| ProbeOutcome::Unknown)
     }
 
     /// A task's terminal has nobody to answer a prompt: Claude Code denies it, where its version
@@ -539,7 +539,7 @@ impl Harness for Claude {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
         version: &dyn Fn() -> Option<String>,
-        _accepts: &dyn Fn(&[&str]) -> bool,
+        _accepts: &dyn Fn(&[&str]) -> ProbeOutcome,
     ) -> LaunchSpec {
         let deny_prompts = is_task(member) && version().is_some_and(|said| denies_prompts(&said));
         let mut args = Vec::new();
@@ -1137,7 +1137,7 @@ mod tests {
         member.agent_env = env;
         member.role_brief = "You are a worker.";
         let version = version.map(str::to_owned);
-        Claude.launch_on_installed(&member, &Default::default(), &|| version.clone(), &|_| false)
+        Claude.launch_on_installed(&member, &Default::default(), &|| version.clone(), &|_| ProbeOutcome::Unknown)
     }
 
     #[test]
@@ -1200,7 +1200,7 @@ mod tests {
             member.pre_turn = pre_turn;
             let asked = || -> Option<String> { panic!("no task: its version is not asked") };
             assert_eq!(
-                Claude.launch_on_installed(&member, &Default::default(), &asked, &|_| false),
+                Claude.launch_on_installed(&member, &Default::default(), &asked, &|_| ProbeOutcome::Unknown),
                 Claude.launch(&member)
             );
         }

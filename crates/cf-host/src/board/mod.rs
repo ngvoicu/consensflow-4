@@ -623,9 +623,9 @@ impl LivePane {
     /// person's choice, and is heard as any other.
     fn resume_missed(&mut self, session: &str) -> bool {
         let known = self.telling.known_session();
-        let missed = self.expected_resume_id.as_deref().is_some_and(|expected| expected != session)
+        let missed = self.expected_resume_id.as_deref().is_some_and(|expected| !expected.eq_ignore_ascii_case(session))
             && !self.telling.turn_seen()
-            && known.is_none_or(|known| known == session);
+            && known.is_none_or(|known| known.eq_ignore_ascii_case(session));
         if !missed {
             self.expected_resume_id = None;
         } else if known.is_none() {
@@ -3617,10 +3617,6 @@ impl BoardRuntime {
             Some(live) => live.hear(root),
             None => root,
         }
-    }
-
-    fn is_working(&self, key: PaneKey) -> bool {
-        self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.telling.is_working())
     }
 
     /// The terminal a member's call comes from: the Chief's or a Counsel's own; for a member that

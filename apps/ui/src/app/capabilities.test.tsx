@@ -29,6 +29,7 @@ import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
+import { watchCapabilities } from "../host/capabilities";
 import { FIXTURE_PROVISION_MS, fixtureLink } from "../host/fixture";
 import { OFFERED_SETS, ruleSetsReply } from "../host/fixtureRules";
 import { AppSettingsDialog } from "./dialogs/AppSettingsDialog";
@@ -1027,6 +1028,155 @@ describe("Settings → Capabilities: Native Harness Memory", () => {
     await settle();
     expect(asked).toHaveBeenCalledTimes(1);
     await show(settings("Build Mac", remote));
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+  });
+
+  it("ignores an in-flight GET that resolves after a newer save, keeps Saved feedback, and avoids a redundant same-window GET", async () => {
+    const link = fixtureLink({ ready: true });
+    const siblingViews: Array<[string, number]> = [];
+    const stopSibling = watchCapabilities(link, (answer) => {
+      if (answer.ok) siblingViews.push([answer.view.settings.computerUse, answer.view.settings.revision]);
+    });
+    try {
+      const page = await mount(<AppSettingsDialog bridge={link} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
+      expect(option(page, "computerUse", "native")?.checked).toBe(true);
+      expect(siblingViews).toEqual([["native", 0]]);
+
+      // Start an in-flight GET via watchCapabilities (captures computerUse: "native", revision: 0).
+      const { external, release, asked } = delayNextRead(link);
+      await act(async () => {
+        await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+      });
+      expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet"]);
+
+      // While that older GET is still in flight, save a newer choice in this window.
+      await press(option(page, "computerUse", "consensflow"));
+      expect(option(page, "computerUse", "consensflow")?.checked).toBe(true);
+      expect(statusOf(page)).toBe("Saved. Computer Use on Local is now ConsensFlow.");
+      expect(diagnostic(page, "host")?.textContent).toContain("settings revision 1");
+      // Sibling watchers receive the fresher saved view without a redundant second GET.
+      expect(siblingViews.at(-1)).toEqual(["consensflow", 1]);
+      expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+
+      // Now the older in-flight GET resolves: it must NOT overwrite the newer saved view or erase "Saved.".
+      release();
+      await settle();
+      expect(option(page, "computerUse", "consensflow")?.checked).toBe(true);
+      expect(statusOf(page)).toBe("Saved. Computer Use on Local is now ConsensFlow.");
+      expect(diagnostic(page, "host")?.textContent).toContain("settings revision 1");
+      expect(siblingViews.at(-1)).toEqual(["consensflow", 1]);
+      expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    } finally {
+      stopSibling();
+    }
+  });
+
+  it("ignores an in-flight GET that resolves after a newer Run checks", async () => {
+    const link = fixtureLink();
+    const page = await mount(<AppSettingsDialog bridge={link} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
+    expect(diagnostic(page, "checks")?.textContent).toContain("Not run since host start.");
+
+    // Trigger an in-flight GET that captures the unverified view (verifiedAtMs undefined).
+    const { external, release, asked } = delayNextRead(link);
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    });
+    expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet"]);
+
+    // Run checks finishes while the earlier GET is still in flight.
+    await press(button(page, "Run checks"));
+    expect(statusOf(page)).toMatch(/^Checks complete\./);
+    expect(diagnostic(page, "checks")?.textContent).not.toContain("Not run since host start.");
+    expect(diagnostic(page, "checks")?.querySelector("time")).not.toBeNull();
+    const verifiedLines = linesOf(diagnostic(page, "checks"));
+
+    // Releasing the stale GET must NOT overwrite the verified view or clear "Checks complete.".
+    release();
+    await settle();
+    expect(statusOf(page)).toMatch(/^Checks complete\./);
+    expect(linesOf(diagnostic(page, "checks"))).toEqual(verifiedLines);
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+  });
+
+  it("ignores an in-flight GET that resolves after a newer install", async () => {
+    const host = capabilitiesHost({ runtime: { ...MISSING_RUNTIME, detail: HOST_NOT_INSTALLED }, settings: { browserUse: "consensflow" } });
+    const page = await mount(<CapabilitiesSection bridge={host.bridge} hostLabel="Local" since={1} />);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Not installed");
+
+    // Start a slow watchCapabilities GET capturing missingRuntime via a since bump.
+    const { release, asked } = delayNextRead(host.bridge);
+    await show(<CapabilitiesSection bridge={host.bridge} hostLabel="Local" since={2} />);
+    expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet"]);
+
+    // Install completes while the earlier GET is still in flight.
+    await press(button(page, "Install runtime"));
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(page.querySelector('.settings-foot [role="status"]')?.textContent).toBe("ConsensFlow browser runtime is ready on Local.");
+
+    // Releasing the stale GET must NOT revert Ready to Not installed.
+    release();
+    await settle();
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(page.querySelector('.settings-foot [role="status"]')?.textContent).toBe("ConsensFlow browser runtime is ready on Local.");
+  });
+
+  it("still refreshes cleanly on external hostCapabilitiesChanged after a same-window save and when concurrent with a save", async () => {
+    const link = fixtureLink({ ready: true });
+    const external = link.request.bind(link);
+    const asked = vi.spyOn(link, "request");
+    const page = await mount(<AppSettingsDialog bridge={link} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
+    asked.mockClear();
+
+    // Same-window save suppresses its own duplicate GET.
+    await press(option(page, "computerUse", "consensflow"));
+    expect(option(page, "computerUse", "consensflow")?.checked).toBe(true);
+    expect(statusOf(page)).toBe("Saved. Computer Use on Local is now ConsensFlow.");
+    expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesSet"]);
+
+    // An external window's change immediately afterwards still refreshes cleanly and clears "Saved.".
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", computer_use: "native" });
+    });
+    expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesSet", "hostCapabilitiesGet"]);
+    expect(option(page, "computerUse", "native")?.checked).toBe(true);
+    expect(statusOf(page)).toBe("");
+
+    // An external change arriving while our save is in flight and succeeds (2 events during 1 save) still refreshes.
+    let releaseSave!: () => void;
+    const heldSave = new Promise<void>((done) => {
+      releaseSave = done;
+    });
+    asked.mockImplementationOnce(async (req) => {
+      const answer = await external(req);
+      await heldSave;
+      return answer;
+    });
+    await press(option(page, "computerUse", "consensflow"));
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    });
+    releaseSave();
+    await settle();
+    expect(option(page, "computerUse", "consensflow")?.checked).toBe(true);
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+
+    // An external change arriving while our save is in flight and refused still refreshes cleanly.
+    let releaseRefused!: () => void;
+    const heldRefusal = new Promise<void>((done) => {
+      releaseRefused = done;
+    });
+    asked.mockImplementationOnce(async () => {
+      await heldRefusal;
+      return { kind: "error", code: "refused", message: "the settings file is read-only" };
+    });
+    await press(option(page, "computerUse", "native"));
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: false });
+    });
+    releaseRefused();
+    await settle();
+    expect(alertOf(page)).toBe("Not saved: the settings file is read-only");
+    expect(option(page, "computerUse", "consensflow")?.checked).toBe(true);
     expect(memoryOption(page, "off")?.checked).toBe(true);
   });
 });

@@ -34,9 +34,9 @@ pub const BOARD: &str = "board";
 #[ts(export)]
 pub enum MemberRole {
     Chief,
-    /// The person's private read-only advisor (`@counsel`): persistent terminal talking directly
-    /// with the person, full read-only board/history/screen visibility, and approval-gated `say`
-    /// messages to the Chief. Takes no tasks and never coordinates tasks.
+    /// The person's private advisor (`@counsel`) can read project files, board history and screens,
+    /// publish and maintain its own project memory, and send approval-gated `say` messages to the
+    /// Chief. Project files stay read-only. Counsel neither takes nor coordinates tasks.
     Counsel,
     /// Takes tasks and does them in the project's folder.
     #[default]
@@ -4778,6 +4778,7 @@ pub(crate) mod tests {
                 topic: MemoryTopic::Choice,
                 source_task_id: None,
                 supersedes: None,
+                detached_specs: Vec::new(),
             },
         };
         let saved_wire = to_value(&saved_reply).unwrap();
@@ -4791,6 +4792,7 @@ pub(crate) mod tests {
                 withdrawn_at_ms: 1_700_000_000_000,
                 withdrawn_by_name: "chief".to_owned(),
                 withdrawn_by_role: "chief".to_owned(),
+                detached_specs: Vec::new(),
             },
         };
         let withdrawn_wire = to_value(&withdrawn_reply).unwrap();

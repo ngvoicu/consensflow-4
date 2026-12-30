@@ -4838,6 +4838,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
             topic: MemoryTopic::Choice,
             source_task_id: Some("T-2".to_owned()),
             supersedes: Some("M-8".to_owned()),
+            detached_specs: Vec::new(),
         },
     };
     assert_eq!(reply(&saved_reply), "Saved M-9 (decision · choice · T-2 · supersedes M-8).\n");
@@ -4849,6 +4850,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
             withdrawn_at_ms: 1_764_672_120_000,
             withdrawn_by_name: "chief".to_owned(),
             withdrawn_by_role: "chief".to_owned(),
+            detached_specs: Vec::new(),
         },
     };
     assert_eq!(reply(&withdrawn_reply), "Withdrew M-5 (at 2025-12-02 10:42:00 UTC by chief (chief)).\n");

@@ -739,9 +739,11 @@ pub(super) fn mask_blind_reply(reply: &mut BoardReply) {
         BoardReply::MemorySaved { saved } => {
             saved.handle = cf_engine::BLIND_MEMORY_HANDLE.to_owned();
             saved.supersedes = None;
+            saved.detached_specs.clear();
         }
         BoardReply::MemoryWithdrawn { withdrawn } => {
             withdrawn.handle = cf_engine::BLIND_MEMORY_HANDLE.to_owned();
+            withdrawn.detached_specs.clear();
         }
         BoardReply::Board { board } => {
             board.change = 0;

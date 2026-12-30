@@ -2128,13 +2128,21 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
         .await;
     assert_eq!(c, 0, "{err}");
     let own = extract_memory_handle(&out);
+    let (c, _, err) = host.run_cf4(&["spec", "create", "guide", "--title", "Guide"], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    let (c, _, err) = host.run_cf4(&["spec", "link", "guide", &own], &chief_env, "").await;
+    assert_eq!(c, 0, "{err}");
     let revised = counsel_mcp
         .call("memory_save", json!({"kind":"finding", "topic":"risk", "summary":"Revision", "supersedes":own}))
         .await;
     assert!(!revised.is_error, "{}", revised.text);
-    let (c, _, err) =
-        host.run_cf4(&["memory", "withdraw", &extract_memory_handle(&revised.text)], &counsel_env, "").await;
+    let replacement = extract_memory_handle(&revised.text);
+    assert!(revised.text.contains(&format!("Ask the Chief to link {replacement} to the affected specs (guide).")));
+    let (c, _, err) = host.run_cf4(&["spec", "link", "guide", &replacement], &chief_env, "").await;
     assert_eq!(c, 0, "{err}");
+    let (c, out, err) = host.run_cf4(&["memory", "withdraw", &replacement], &counsel_env, "").await;
+    assert_eq!(c, 0, "{err}");
+    assert!(out.contains("Ask the Chief to link a replacement to the affected specs (guide)."), "{out}");
     let (c, _, err) = host.run_cf4(&["memory", "withdraw", &m_chief_unlinked], &counsel_env, "").await;
     assert_eq!(c, 1, "Counsel CLI memory withdraw must fail: {err}");
     let counsel_wd = counsel_mcp.call("memory_withdraw", json!({"handle": m_chief_unlinked})).await;

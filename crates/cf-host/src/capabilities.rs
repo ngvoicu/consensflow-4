@@ -1637,6 +1637,8 @@ mod tests {
 
     #[cfg(unix)]
     use crate::browser::{BrowserEngine, BrowserEngineError, BrowserLaunchRequest, OwnedBrowserSession};
+    #[cfg(unix)]
+    use cf_harness::ProbeOutcome;
 
     #[test]
     fn agy_hook_allow_requires_empty_stdout() {
@@ -2091,9 +2093,43 @@ done
         assert_eq!(row_of(&after_restart, "claude", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Enabled);
     }
 
+    /// Keep a separate log of feature-list invocations. On a rejection only
+    /// memory_tool is unsupported, so the other flags should survive.
+    #[cfg(unix)]
+    fn codex_for_launch(bin: &Path, combined: ProbeOutcome, record: &str) {
+        let probe = match combined {
+            ProbeOutcome::Supported => "exit 0",
+            ProbeOutcome::Unsupported => r#"case "$*" in *"--disable memory_tool "*) exit 1 ;; *) exit 0 ;; esac"#,
+            ProbeOutcome::Unknown => "exec /bin/sleep 10",
+        };
+        write_executable(
+            bin,
+            "codex",
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+    *" features list")
+        printf '%s\n' "$*" >> "$0.probes"
+        {probe}
+        ;;
+esac
+{record}
+exec /bin/sleep 60
+"#
+            ),
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_launch_applies_capability_suppressions_and_tracks_needs_relaunch() {
+        for outcome in [ProbeOutcome::Supported, ProbeOutcome::Unsupported, ProbeOutcome::Unknown] {
+            check_codex_launch(outcome).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_codex_launch(outcome: ProbeOutcome) {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let bin = tmp.path().join("bin");
@@ -2113,17 +2149,14 @@ args = ["-y", "@playwright/mcp"]
         )
         .unwrap();
 
-        // Fake `codex` binary that logs its exact CLI arguments atomically and stays alive until stopped.
+        // Record the terminal's exact CLI arguments atomically.
         let args_tmp = tmp.path().join("codex-launched-args.tmp");
-        write_executable(
+        codex_for_launch(
             &bin,
-            "codex",
+            outcome,
             &format!(
-                r#"#!/bin/sh
-printf '%s\n' "$@" > '{}'
-mv '{}' '{}'
-exec /bin/sleep 60
-"#,
+                r#"printf '%s\n' "$@" > '{}'
+mv '{}' '{}'"#,
                 args_tmp.display(),
                 args_tmp.display(),
                 args_log.display()
@@ -2197,7 +2230,21 @@ exec /bin/sleep 60
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let probes = std::fs::read_to_string(bin.join("codex.probes")).unwrap();
+        assert_eq!(probes.lines().count(), if outcome == ProbeOutcome::Unsupported { 6 } else { 1 }, "{probes}");
+        assert_eq!(
+            probes.lines().next().unwrap(),
+            "-c features.memories=false -c memories.generate_memories=false --disable memory_tool \
+             --disable memories --disable external_agent_memory_import features list"
+        );
         let launched_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(launched_args.contains("-c\nfeatures.memories=false\n-c\nmemories.generate_memories=false\n"));
+        assert!(launched_args.contains("--disable\nmemories\n"));
+        assert_eq!(launched_args.contains("--disable\nmemory_tool\n"), outcome != ProbeOutcome::Unsupported);
+        assert_eq!(
+            launched_args.contains("--disable\nexternal_agent_memory_import\n"),
+            outcome != ProbeOutcome::Unknown
+        );
         assert!(
             launched_args.contains("mcp_servers.personal-pw.enabled=false"),
             "Codex launch under ConsensFlow must suppress personal-pw: {launched_args}"
@@ -2886,7 +2933,7 @@ args = ["-y", "@playwright/mcp"]
 "#,
         )
         .unwrap();
-        write_executable(&bin, "codex", "#!/bin/sh\nexec /bin/sleep 60\n");
+        codex_for_launch(&bin, ProbeOutcome::Supported, "");
 
         let path_val = format!("{}:/usr/bin:/bin", bin.display());
         let env = Env::from_pairs([

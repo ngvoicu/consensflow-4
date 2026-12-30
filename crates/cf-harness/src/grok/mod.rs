@@ -89,6 +89,37 @@ const TAKES_A_VALUE: &[&str] = &[
 
 pub struct Grok;
 
+/// An explicit resume can open Grok's picker even when the board keeps no conversation.
+/// Only a UUID gives the host a session to check against SessionStart.
+pub fn resume_id(args: &[String]) -> Option<&str> {
+    // A fork resumes the source transcript under a new ID of Grok's choosing.
+    if crate::any_option(args, &["--fork-session"]) {
+        return None;
+    }
+    let mut options = args.iter().map(String::as_str).take_while(|arg| *arg != "--");
+    while let Some(arg) = options.next() {
+        let value = match arg {
+            "-r" | "--resume" => options.next()?,
+            _ if TAKES_A_VALUE.contains(&arg) => {
+                options.next();
+                continue;
+            }
+            _ => match arg
+                .strip_prefix("--resume=")
+                .or_else(|| arg.strip_prefix("-r="))
+                .or_else(|| arg.strip_prefix("-r"))
+            {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        if crate::external_session::hyphenated_uuid(value) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 pub(crate) fn home(env: &crate::HostEnv<'_>) -> PathBuf {
     env.path("GROK_HOME").unwrap_or_else(|| env.profile_or_home().join(".grok"))
 }
@@ -392,6 +423,25 @@ mod tests {
             assert_eq!(harness.may_tell_in_error(), !grok, "{}", harness.id());
             let commands: &[&str] = if grok { &["/new", "/clear"] } else { &[] };
             assert_eq!(harness.no_screen_commands(), commands, "{}", harness.id());
+        }
+    }
+
+    #[test]
+    fn only_a_manual_resume_with_an_explicit_uuid_predicts_a_session() {
+        let id = "0d6f4f3e-1111-4222-8333-444455556666";
+        let upper = id.to_ascii_uppercase();
+        assert_eq!(resume_id(&["--resume", &upper].map(str::to_owned)), Some(upper.as_str()));
+        assert_eq!(resume_id(&["--fork-session", "-r", id].map(str::to_owned)), None);
+        assert_eq!(resume_id(&["--resume", id, "--fork-session"].map(str::to_owned)), None);
+        assert_eq!(resume_id(&["--resume", id, "--", "--fork-session"].map(str::to_owned)), Some(id));
+        for flag in ["-r ", "--resume ", "-r", "-r=", "--resume="] {
+            let args = format!("--verbose {flag}{id}").split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(resume_id(&args), Some(id));
+        }
+        assert_eq!(resume_id(&["--resume".to_owned()]), None);
+        for args in ["--resume title", "-rtitle", "--continue", "--fork", "--session-id", "-s", "-- -r", "--rules -r"] {
+            let args = format!("{args} {id}").split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(resume_id(&args), None, "{args:?}");
         }
     }
 

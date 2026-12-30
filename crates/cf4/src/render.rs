@@ -1373,6 +1373,12 @@ pub fn reply(reply: &BoardReply) -> String {
     reply_for(Channel::Cli, reply)
 }
 
+fn relink_notice(out: &mut String, slugs: &[String], replacement: &str) {
+    if !slugs.is_empty() {
+        let _ = writeln!(out, "Ask the Chief to link {replacement} to the affected specs ({}).", slugs.join(", "));
+    }
+}
+
 /// A call that failed (`crate::CallError::tool_error`), as the command line writes it to stderr:
 /// to the person, its words as ever (`cf4: <words>`); to a team member, its code before them
 /// (`cf4: [CODE] <words>`); with `--json`, for either, one object
@@ -2166,16 +2172,19 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                 let _ = write!(out, " · supersedes {prev}");
             }
             out.push_str(").\n");
+            relink_notice(&mut out, &saved.detached_specs, &saved.handle);
             out
         }
         BoardReply::MemoryWithdrawn { withdrawn } => {
-            format!(
+            let mut out = format!(
                 "Withdrew {} (at {} by {} ({})).\n",
                 withdrawn.handle,
                 cf_engine::history::utc_seconds(withdrawn.withdrawn_at_ms),
                 withdrawn.withdrawn_by_name,
                 withdrawn.withdrawn_by_role,
-            )
+            );
+            relink_notice(&mut out, &withdrawn.detached_specs, "a replacement");
+            out
         }
         BoardReply::MemorySearch { hits, total_matched, truncated } => {
             if hits.is_empty() {

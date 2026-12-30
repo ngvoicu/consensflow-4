@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
+use cf_harness::ProbeOutcome;
 use cf_proto::HarnessReadiness;
 
 use crate::found::program as find_program;
@@ -75,7 +76,7 @@ pub fn probe_harness(env: &Env, program: &str) -> HarnessProbe {
     HarnessProbe { installed: true, version: None, readiness: HarnessReadiness::Unknown, detail: None }
 }
 
-/// How long a launch may wait for a version or help probe.
+/// How long a launch may wait for a version, help or feature-list probe.
 const PROBE_BOUND: Duration = Duration::from_secs(2);
 /// How long what a program said is good for. The file at its path may only start another (a link,
 /// npm's shim), and says nothing of when that one changes.
@@ -100,40 +101,42 @@ pub(crate) fn version_said(env: &Env, path: &Path) -> Option<String> {
     Some(said)
 }
 
-/// Cache both supported and unsupported help probes for the resolved executable, never its output.
-pub(crate) fn accepts_flags(env: &Env, path: &Path, args: &[&str]) -> bool {
+/// Cache support by executable and exact arguments, including each Codex feature spelling.
+pub(crate) fn accepts_flags(env: &Env, path: &Path, args: &[&str]) -> ProbeOutcome {
     struct Probe {
         program: PathBuf,
         args: Vec<String>,
         at: Instant,
-        supported: bool,
+        outcome: ProbeOutcome,
     }
     static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
     let probes = || PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let same = |probe: &Probe| probe.program == path && probe.args == args;
     if let Some(probe) = probes().iter().find(|probe| same(probe) && probe.at.elapsed() < PROBE_KEPT) {
-        return probe.supported;
+        return probe.outcome;
     }
     let Ok(Some(code)) = crate::quota::program_at(env, path).args(args.iter().copied()).ended_within(PROBE_BOUND)
     else {
         // A timeout or spawn failure says nothing about flag support. Retry on the next launch.
-        return false;
+        return ProbeOutcome::Unknown;
     };
-    let supported = code == 0;
+    let outcome = if code == 0 { ProbeOutcome::Supported } else { ProbeOutcome::Unsupported };
     let mut probes = probes();
     probes.retain(|probe| !same(probe) && probe.at.elapsed() < PROBE_KEPT);
     probes.push(Probe {
         program: path.to_owned(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         at: Instant::now(),
-        supported,
+        outcome,
     });
-    supported
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ProbeOutcome::{Supported, Unknown, Unsupported};
 
     #[cfg(unix)]
     fn install_probe(program: &Path, script: &str) {
@@ -151,10 +154,26 @@ mod tests {
         let timeout = tmp.path().join("timeout");
         install_probe(&timeout, "exec /bin/sleep 10");
         for program in [tmp.path().join("missing"), timeout] {
-            assert!(!accepts_flags(&env, &program, &args));
+            assert_eq!(accepts_flags(&env, &program, &args), Unknown);
             install_probe(&program, "exit 0");
-            assert!(accepts_flags(&env, &program, &args), "should retry {program:?}");
+            assert_eq!(accepts_flags(&env, &program, &args), Supported, "should retry {program:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_feature_probes_cache_each_spelling_separately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let program = tmp.path().join("codex");
+        install_probe(&program, r#"[ "$*" = '--disable memories features list' ]"#);
+        let accepts = |feature| accepts_flags(&env, &program, &["--disable", feature, "features", "list"]);
+        assert_eq!(accepts("memories"), Supported);
+        assert_eq!(accepts("memory_tool"), Unsupported);
+        install_probe(&program, r#"[ "$*" != '--disable memories features list' ]"#);
+        assert_eq!(accepts("memories"), Supported);
+        assert_eq!(accepts("memory_tool"), Unsupported);
+        assert_eq!(accepts("external_agent_memory_import"), Supported);
     }
 
     #[cfg(unix)]
@@ -170,13 +189,13 @@ mod tests {
         let args = ["--disable-memory", "help"];
         install(&first, 0);
         install(&second, 1);
-        assert!(accepts_flags(&env, &first, &args));
-        assert!(!accepts_flags(&env, &second, &args));
-        assert!(!accepts_flags(&env, &first, &["help"]));
+        assert_eq!(accepts_flags(&env, &first, &args), Supported);
+        assert_eq!(accepts_flags(&env, &second, &args), Unsupported);
+        assert_eq!(accepts_flags(&env, &first, &["help"]), Unsupported);
         install(&first, 1);
         install(&second, 0);
-        assert!(accepts_flags(&env, &first, &args));
-        assert!(!accepts_flags(&env, &second, &args));
+        assert_eq!(accepts_flags(&env, &first, &args), Supported);
+        assert_eq!(accepts_flags(&env, &second, &args), Unsupported);
     }
 
     /// Asked once while its answer is kept; asked again where it failed or gave none.

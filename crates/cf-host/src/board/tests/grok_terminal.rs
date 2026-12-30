@@ -39,6 +39,10 @@ impl Harness for StandIn {
         self.as_it.no_screen_commands()
     }
 
+    fn names_a_conversation(&self, args: &[String]) -> bool {
+        self.as_it.names_a_conversation(args)
+    }
+
     fn record_at(
         &self,
         place: &cf_harness::record::RecordPlace<'_>,
@@ -58,12 +62,14 @@ impl Harness for StandIn {
                     *) printf '%s\n' "$line" >> "$0" ;;
                 esac
             done"#;
+        let launch = self.as_it.launch(member);
         LaunchSpec {
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned(), self.kept.to_string_lossy().into_owned()],
             status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
             conversation: self.conversation,
-            env: self.as_it.launch(member).env,
+            env: launch.env,
+            briefed: launch.briefed,
             ..MockHarness(self.id()).launch(member)
         }
     }
@@ -80,12 +86,12 @@ struct Terminal {
 
 impl Terminal {
     async fn started(as_it: Arc<dyn Harness>) -> Self {
-        Self::started_after(as_it, Named::NotKept, |_, _| {}).await
+        Self::started_after(as_it, Named::NotKept, &[], |_, _| {}).await
     }
 
     /// A Chief whose last conversation was `OLD`, of which these are left in Grok's home.
     async fn started_on_old(transcript: bool, session: bool) -> Self {
-        Self::started_after(Arc::new(cf_harness::Grok), Named::AsAsked, |home, write_down| {
+        Self::started_after(Arc::new(cf_harness::Grok), Named::AsAsked, &[], |home, write_down| {
             let grok = home.join(".grok/agent-host");
             if transcript {
                 let folder = grok.join("projects/p/agent-transcripts").join(OLD);
@@ -103,6 +109,7 @@ impl Terminal {
     async fn started_after(
         as_it: Arc<dyn Harness>,
         conversation: Named,
+        args: &[String],
         before: impl FnOnce(&Path, &dyn Fn(&str)),
     ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
@@ -112,6 +119,7 @@ impl Terminal {
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(harness)]);
         let project = project_of(&rt, tmp.path(), "p");
         let chief = member_on(&rt, &project, "chief", MemberRole::Chief, id, None);
+        rt.board.ledger().member_change(chief.id, id, None, None, None, args).unwrap();
         before(tmp.path(), &|name| rt.board.ledger().conversation_set(chief.id, None, id, name, 1).unwrap());
         rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
         for waiting in rt.board.ledger().unread_for_member(chief.id).unwrap() {
@@ -400,6 +408,39 @@ async fn grok_is_resumed_only_where_it_still_has_the_session() {
         // One it cannot take up is waited for by nobody: its first message is typed at once.
         t.passes(t.now(), &[0, 300]);
         t.is_entered(&[usize::from(!resumed)]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_grok_resume_holds_the_role_and_mail_until_the_expected_session_starts() {
+    for args in [vec![format!("-r{OLD}")], vec!["--resume".to_owned(), OLD.to_owned()]] {
+        let t = Terminal::started_after(Arc::new(cf_harness::Grok), Named::NotKept, &args, |_, _| {}).await;
+        assert!(t.live(|live| live.took_up.is_none() && live.expected_resume_id.as_deref() == Some(OLD)));
+        assert!(t.live(|live| live.telling.role_boot_due()));
+        t.passes(t.now(), &[0, 300, 5_000]);
+        assert_eq!(t.held(t.now()), Some(cf_engine::Hold::Starting));
+        assert_eq!(t.entered(), [0]);
+        t.hook_names(NEW);
+        t.passes(t.now(), &[0, 300, 600_000, 600_300]);
+        assert_eq!(t.held(t.now()), Some(cf_engine::Hold::ScreenOpen));
+        assert_eq!(t.entered(), [0]);
+        t.hook_names(OLD);
+        t.passes(t.now(), &[0, 300]);
+        t.is_entered(&[1]).await;
+        assert_eq!(t.conversations(), (None, vec![]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grok_fork_or_a_change_of_uuid_case_does_not_open_a_picker() {
+    let resume = format!("-r{}", OLD.to_ascii_uppercase());
+    for (args, session) in [(vec![resume.clone()], OLD), (vec![resume, "--fork-session".to_owned()], NEW)] {
+        let t = Terminal::started_after(Arc::new(cf_harness::Grok), Named::NotKept, &args, |_, _| {}).await;
+        assert_eq!(t.live(|live| live.telling.held_for_a_session()), session == OLD);
+        t.hook_names(session);
+        assert!(t.live(|live| live.expected_resume_id.is_none()));
+        t.passes(t.now(), &[0, 300]);
+        t.is_entered(&[1]).await;
     }
 }
 

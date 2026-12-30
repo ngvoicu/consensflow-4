@@ -10,7 +10,7 @@
 
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec,
-    MemberLaunch, Named, StatusSource,
+    MemberLaunch, Named, ProbeOutcome, StatusSource,
 };
 
 mod hooks;
@@ -52,6 +52,10 @@ const FLAGS: &[Flag] = &[
     },
     Flag { flag: "--disable memory_tool", why: "override the legacy feature name when native memory is off" },
     Flag { flag: "--disable memories", why: "override --enable memories when native memory is off" },
+    Flag {
+        flag: "--disable external_agent_memory_import",
+        why: "disable imports separately when native memory is off",
+    },
     Flag {
         flag: "-c tools.experimental_request_user_input.enabled=false",
         why: "withholds the question tool for task takers, after their own settings",
@@ -437,6 +441,37 @@ fn npm_executable(shim: &std::path::Path, arch: &str) -> Option<std::path::PathB
         .find(|bin| bin.is_file())
 }
 
+// Codex applies --enable after -c, and 0.180.0 still lists imports as enabled
+// with features.memories=false.
+const MEMORY_FLAGS: [[&str; 2]; 5] = [
+    ["-c", "features.memories=false"],
+    ["-c", "memories.generate_memories=false"],
+    ["--disable", "memory_tool"],
+    ["--disable", "memories"],
+    ["--disable", "external_agent_memory_import"],
+];
+
+/// One probe for a current Codex. Only a definite rejection warrants checking
+/// individual options. If the probe fails, keep the four original protections
+/// for blind tasks and memory-off launches, without assuming import support.
+fn disable_memory(args: &mut Vec<String>, accepts: &dyn Fn(&[&str]) -> ProbeOutcome) {
+    let combined = accepts(&[MEMORY_FLAGS.as_flattened(), &["features", "list"]].concat());
+    for [option, value] in MEMORY_FLAGS {
+        let support = match combined {
+            ProbeOutcome::Unsupported => accepts(&[option, value, "features", "list"]),
+            _ => combined,
+        };
+        let include = match support {
+            ProbeOutcome::Supported => true,
+            ProbeOutcome::Unsupported => false,
+            ProbeOutcome::Unknown => value != "external_agent_memory_import",
+        };
+        if include {
+            args.extend([option, value].map(str::to_owned));
+        }
+    }
+}
+
 impl Harness for Codex {
     #[cfg(windows)]
     fn resolve_executable(&self, found: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
@@ -607,6 +642,16 @@ impl Harness for Codex {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
+        self.launch_on_installed(member, caps, &|| None, &|_| ProbeOutcome::Unknown)
+    }
+
+    fn launch_on_installed(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+        _version: &dyn Fn() -> Option<String>,
+        accepts: &dyn Fn(&[&str]) -> ProbeOutcome,
+    ) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
         // The member's own developer instructions, put after the role brief (`instructions_after`).
         let flags = self.pick_flags();
@@ -712,10 +757,7 @@ impl Harness for Codex {
             args.push(override_kv.clone());
         }
         if !member.native_memory_enabled {
-            set(&mut args, "features.memories".to_owned(), "false".to_owned());
-            set(&mut args, "memories.generate_memories".to_owned(), "false".to_owned());
-            // Codex applies --enable after -c and handles the legacy name independently.
-            args.extend(["--disable", "memory_tool", "--disable", "memories"].map(str::to_owned));
+            disable_memory(&mut args, accepts);
         }
         args.extend(own_args[end..].iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
@@ -858,7 +900,7 @@ mod tests {
             ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
             ("GIT_CONFIG_GLOBAL".to_owned(), "/copies/demo/T-1.gitconfig".to_owned()),
         ];
-        Codex.launch(&MemberLaunch {
+        installed(&MemberLaunch {
             conversation: None,
             model,
             effort: None,
@@ -886,21 +928,54 @@ mod tests {
             .find_map(|pair| (pair[0] == "-c").then(|| pair[1].strip_prefix(key)?.strip_prefix('=')).flatten())
     }
 
-    const MEMORY_OFF: [&str; 8] = [
-        "-c",
-        "features.memories=false",
-        "-c",
-        "memories.generate_memories=false",
-        "--disable",
-        "memory_tool",
-        "--disable",
-        "memories",
-    ];
+    fn installed(member: &MemberLaunch<'_>) -> LaunchSpec {
+        Codex.launch_on_installed(member, &Default::default(), &|| None, &|_| ProbeOutcome::Supported)
+    }
+
+    const MEMORY_OFF: &[&str] = MEMORY_FLAGS.as_flattened();
 
     /// What came before the memory overrides, excluding any resume or prompt.
     fn before_memory(args: &[String]) -> &[String] {
         let at = args.windows(MEMORY_OFF.len()).position(|args| args == MEMORY_OFF).unwrap();
         &args[..at]
+    }
+
+    #[test]
+    fn codex_probes_memory_once_and_keeps_the_original_suppressions_on_timeout() {
+        use ProbeOutcome::{Supported, Unknown, Unsupported};
+        let mut member = crate::tests::member_launch(&[], false);
+        let launch = |member: &MemberLaunch<'_>, probe: &dyn Fn(&[&str]) -> ProbeOutcome| {
+            Codex.launch_on_installed(member, &Default::default(), &|| None, probe)
+        };
+        let base = launch(&member, &|_| Unsupported);
+        member.native_memory_enabled = true;
+        assert_eq!(launch(&member, &|_| panic!("memory is enabled")), base);
+        member.native_memory_enabled = false;
+        for (result, flags) in [(Supported, MEMORY_OFF), (Unknown, &MEMORY_OFF[..8])] {
+            let calls = std::cell::Cell::new(0);
+            let spec = launch(&member, &|args| {
+                calls.set(calls.get() + 1);
+                assert_eq!(args, [MEMORY_OFF, &["features", "list"]].concat());
+                result
+            });
+            assert_eq!(calls.get(), 1);
+            assert_eq!(&spec.args[base.args.len()..], flags);
+        }
+    }
+
+    #[test]
+    fn codex_retries_a_rejected_probe_per_flag_and_keeps_unconfirmed_original_flags() {
+        let mut args = Vec::new();
+        disable_memory(&mut args, &|probe| {
+            assert!(probe.ends_with(&["features", "list"]));
+            match probe {
+                [_, "memories", "features", "list"] => ProbeOutcome::Unknown,
+                [_, "memory_tool", "features", "list"] => ProbeOutcome::Unsupported,
+                [_, _, "features", "list"] => ProbeOutcome::Supported,
+                _ => ProbeOutcome::Unsupported,
+            }
+        });
+        assert_eq!(args, [&MEMORY_OFF[..4], &MEMORY_OFF[6..]].concat());
     }
 
     #[test]
@@ -912,6 +987,7 @@ mod tests {
             "--enable=memories",
             "--enable memory_tool",
             "--enable=memory_tool",
+            "--enable external_agent_memory_import",
         ] {
             let own = options.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
             let prompt = [own.as_slice(), &["--".to_owned(), "prompt".to_owned()]].concat();
@@ -921,13 +997,13 @@ mod tests {
             ] {
                 let mut member = crate::tests::member_launch(args, false);
                 member.conversation = conversation;
-                let mut off = Codex.launch(&member);
+                let mut off = installed(&member);
                 let at = before_memory(&off.args).len();
                 assert!(off.args[..at].ends_with(&own), "{options}");
                 off.args.drain(at..at + MEMORY_OFF.len());
                 assert_eq!(off.args[at..], tail);
                 member.native_memory_enabled = true;
-                assert_eq!(Codex.launch(&member), off);
+                assert_eq!(installed(&member), off);
             }
         }
     }
@@ -938,7 +1014,7 @@ mod tests {
         let off = "tools.experimental_request_user_input.enabled=false";
         for conversation in [None, Some(Conversation::TakeUp { name: "thread-1" })] {
             let launch = |board_only_ask| {
-                Codex.launch(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, board_only_ask) })
+                installed(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, board_only_ask) })
             };
             let native = launch(false);
             assert!(!native.args.iter().any(|arg| arg == off));
@@ -950,7 +1026,7 @@ mod tests {
             assert_eq!(board, native);
         }
         let prompt = [own[0].clone(), own[1].clone(), "--".to_owned(), "start".to_owned()];
-        let board = Codex.launch(&crate::tests::member_launch(&prompt, true));
+        let board = installed(&crate::tests::member_launch(&prompt, true));
         let options = before_memory(&board.args);
         assert_eq!(&options[options.len() - 4..], ["-c", &own[1], "-c", off]);
         assert_eq!(board.args[board.args.len() - 2..], ["--", "start"]);
@@ -993,7 +1069,7 @@ mod tests {
         let bypass = "--dangerously-bypass-approvals-and-sandbox";
         let spec = launch(None, &[], None);
         assert_eq!(spec.args.iter().filter(|arg| *arg == bypass).count(), 1, "{:?}", spec.args);
-        let taken_up = Codex.launch(&MemberLaunch {
+        let taken_up = installed(&MemberLaunch {
             conversation: Some(Conversation::TakeUp { name: "t-1" }),
             model: None,
             effort: None,
@@ -1049,7 +1125,7 @@ mod tests {
             member.own_settings = file;
             member.via_batch_shim = shim;
             member.conversation = conversation;
-            let spec = Codex.launch(&member);
+            let spec = installed(&member);
             let set: Vec<&String> = spec.args.iter().filter(|arg| arg.starts_with("developer_instructions=")).collect();
             assert!(set.len() <= 1, "{:?}", spec.args);
             (spec.briefed, set.first().map(|setting| setting["developer_instructions=".len()..].to_owned()), spec.args)
@@ -1103,7 +1179,7 @@ mod tests {
     }
 
     fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {
-        Codex.launch(&MemberLaunch {
+        installed(&MemberLaunch {
             conversation: None,
             model: None,
             effort: None,
@@ -1163,7 +1239,7 @@ mod tests {
             ],
             ..board()
         };
-        let spec = Codex.launch(&MemberLaunch {
+        let spec = installed(&MemberLaunch {
             agent_env: &mcp.env,
             mcp: Some(&mcp),
             ..crate::tests::member_launch(&[], false)
@@ -1207,7 +1283,7 @@ mod tests {
         // (`instructions_after`): they never take its place.
         assert!(Codex.pick_flags().merged.settings.contains(&"developer_instructions"));
         // Windows `.cmd`/`.bat` batch shims omit CLI brief and fall back to first-inbox delivery (`#14`).
-        let shim = Codex.launch(&MemberLaunch {
+        let shim = installed(&MemberLaunch {
             conversation: None,
             model: None,
             effort: None,
@@ -1231,7 +1307,7 @@ mod tests {
     }
 
     fn launch_briefed(role_brief: &str, own: &[String]) -> LaunchSpec {
-        Codex.launch(&MemberLaunch {
+        installed(&MemberLaunch {
             conversation: Some(Conversation::TakeUp { name: "thread-1" }),
             model: Some("gpt-5.4"),
             effort: None,
@@ -1329,7 +1405,7 @@ mod tests {
             }
             for conversation in [None, Some(Conversation::New { name: "n" }), Some(Conversation::TakeUp { name: "t" })]
             {
-                let spec = Codex.launch(&MemberLaunch {
+                let spec = installed(&MemberLaunch {
                     conversation,
                     model: Some("gpt-6"),
                     effort: Some("high"),
@@ -1400,7 +1476,7 @@ mod tests {
     #[test]
     fn notify_captures_thread_id_without_overwriting_user_notify() {
         let with_conv = |own: crate::OwnSettings<'_>, args: &[String]| {
-            Codex.launch(&MemberLaunch {
+            installed(&MemberLaunch {
                 conversation: Some(Conversation::New { name: "ignored" }),
                 model: None,
                 effort: None,

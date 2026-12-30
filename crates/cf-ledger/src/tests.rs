@@ -5769,7 +5769,9 @@ fn spec_memory_derives_all_linked_task_kinds_at_read_time() {
     // its task is linked.
     assert!(store.spec_unlink_memory(p.id, spec.id, decision.seq).unwrap());
     assert!(shown(p.id, spec.id).contains(&(decision.seq, false, via)));
+    assert!(store.memory_spec_slugs(p.id, decision.id).unwrap().is_empty());
     assert!(store.spec_link_memory(p.id, spec.id, decision.seq).unwrap());
+    assert_eq!(store.memory_spec_slugs(p.id, decision.id).unwrap(), [spec.slug.as_str()]);
     assert!(store.spec_unlink_task(p.id, spec.id, linked.id).unwrap());
     let by_hand = [&decision, &finding, &attempt, &project_rule, &done_both].map(|rec| (rec.seq, true, None));
     assert_eq!(shown(p.id, spec.id), by_hand);
@@ -5801,6 +5803,9 @@ fn spec_memory_derives_all_linked_task_kinds_at_read_time() {
         )
         .unwrap();
     assert_eq!(shown(p.id, spec.id), by_hand);
+    for project in [p.id, q.id] {
+        assert!(store.memory_spec_slugs(project, other_decision.id).unwrap().is_empty());
+    }
 }
 
 #[test]

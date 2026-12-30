@@ -824,7 +824,7 @@ pub(crate) fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
 pub const BLIND_MEMORY_HANDLE: &str = "M-blind";
 
 /// Non-sensitive acknowledgment built from a saved [`MemoryRecord`] — NEVER includes `summary`.
-fn saved_ack(rec: &MemoryRecord) -> MemorySavedAck {
+fn saved_ack(rec: &MemoryRecord, detached_specs: Vec<String>) -> MemorySavedAck {
     MemorySavedAck {
         handle: memory_label(rec.seq),
         origin: rec.origin,
@@ -833,6 +833,7 @@ fn saved_ack(rec: &MemoryRecord) -> MemorySavedAck {
         topic: rec.topic,
         source_task_id: rec.source_task_id.map(task_label),
         supersedes: rec.supersedes_seq.map(memory_label),
+        detached_specs,
     }
 }
 
@@ -1203,6 +1204,22 @@ impl Board {
         Ok(target.id)
     }
 
+    /// Counsel and the Coordinator can revise their own memory but need the Chief
+    /// to link a replacement. Look up only the authorized original, inside the write.
+    fn detached_specs(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        original: Option<i64>,
+    ) -> Result<Vec<String>, BoardError> {
+        match (caller, original) {
+            (Caller::Member(member), Some(id)) if member.role.is_counsel() => {
+                Ok(self.ledger.memory_spec_slugs(project.id, id)?)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Saves one explicit project-scoped CF4 Memory entry (`BoardCall::MemorySave`), returning a
     /// non-sensitive [`MemorySavedAck`] (NEVER containing `summary`).
     pub fn memory_save(
@@ -1263,7 +1280,7 @@ impl Board {
                     supersedes_id,
                 })
                 .map_err(|err| map_memory_ledger_err(err, "cannot save memory referencing another project"))?;
-            let mut ack = saved_ack(&record);
+            let mut ack = saved_ack(&record, self.detached_specs(&live_caller, &live_project, supersedes_id)?);
             if self.is_blind_caller(&live_caller)? {
                 ack.handle = BLIND_MEMORY_HANDLE.to_owned();
             }
@@ -1311,6 +1328,7 @@ impl Board {
                 withdrawn_at_ms: record.withdrawn_at_ms.unwrap_or(now),
                 withdrawn_by_name: record.withdrawn_by_name.unwrap_or(actor_name),
                 withdrawn_by_role: record.withdrawn_by_role.unwrap_or(actor_role),
+                detached_specs: self.detached_specs(&live_caller, &live_project, Some(target_id))?,
             })
         })
     }

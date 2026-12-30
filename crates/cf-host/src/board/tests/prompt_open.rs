@@ -79,6 +79,22 @@ impl Terminal {
         self.rt.handle(Some(grant), Some("p"), None, None, call)
     }
 
+    fn finish_task(&self) {
+        let worker = self.rt.board.caller(Some(CURRENT)).unwrap();
+        let task = self.key.task.unwrap();
+        self.rt.board.task_finish(&worker, Some(task), "done").unwrap();
+        assert!(matches!(self.rt.accept(&Caller::Person, &self.project, task), Err(BoardError::Refused(_))));
+    }
+
+    fn accept_and_check_closed(&self) {
+        let accept =
+            BoardCall::TaskAccept { task_id: cf_proto::board::task_label(self.key.task.unwrap()), outcome: None };
+        let reply = self.rt.handle(None, Some("p"), None, None, accept).unwrap();
+        assert!(matches!(reply, BoardReply::Accept { .. }));
+        assert!(!self.rt.slots().contains_key(&self.key));
+        assert!(self.pane.wait_ended());
+    }
+
     /// Its hook before a turn's first model call.
     fn turn_starts(&self) {
         self.calls(CURRENT, BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false }).unwrap();
@@ -153,25 +169,61 @@ async fn messages_reach_an_open_prompt_one_a_turn_while_background_work_goes_on(
     assert_eq!(t.pane.snapshot().root_status.map(|root| root.state), Some(ProgramState::Working));
 }
 
-/// A worker launched with its own conversation arguments has no `--quiet` start hook.
-/// Its first mid-turn check comes after the inbox read that started the turn.
+/// A worker's sessionless start or, if that hook failed, its own first call must close
+/// the prompt before the next mid-turn check. A second message can already be waiting.
+#[tokio::test]
+async fn a_worker_without_quiet_keeps_the_second_message_out_of_the_live_turn() {
+    for start in
+        [Some(BoardCall::Started), Some(BoardCall::TaskShow { task_id: None }), Some(BoardCall::ProjectList), None]
+    {
+        let t = Terminal::at_work(MemberRole::Worker).await;
+        let first = t.arrives("first");
+        t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+        t.calls(ENDED, BoardCall::Started).unwrap();
+        assert_eq!(t.told(), Some(first));
+        if let Some(call) = start {
+            t.calls(CURRENT, call).unwrap();
+            assert!(t.live(|live| live.telling.at_work() && live.telling.about_to_read()));
+        }
+        let second = t.arrives("second");
+        assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+        assert_eq!((t.told(), t.held()), (None, Some(cf_engine::Hold::Working)));
+        assert_eq!(t.reads(), (vec!["first".to_owned()], true));
+        assert_eq!(t.rt.next_unread(t.key), Some(second));
+
+        t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+        assert_eq!(t.told(), Some(second));
+    }
+}
+
 #[tokio::test]
 async fn a_mid_turn_check_closes_the_prompt_when_no_start_hook_was_heard() {
     let t = Terminal::at_work(MemberRole::Worker).await;
-    let first = t.arrives("first");
     t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
-    assert_eq!(t.told(), Some(first));
-    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
-
     t.calls(CURRENT, BoardCall::MidTurnCheck).unwrap();
     assert!(t.live(|live| live.telling.at_work()));
-    let second = t.arrives("second");
+    t.arrives("first");
     assert_eq!((t.told(), t.held()), (None, Some(cf_engine::Hold::Working)));
-    assert_eq!(t.reads(), (vec!["first".to_owned()], true));
-    assert_eq!(t.rt.next_unread(t.key), Some(second));
+}
 
+#[tokio::test]
+async fn accepting_a_finished_task_ends_its_terminal_with_background_work_at_the_prompt() {
+    let t = Terminal::at_work(MemberRole::Worker).await;
+    t.finish_task();
     t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
-    assert_eq!(t.told(), Some(second));
+    assert!(t.live(|live| live.telling.in_turn() && !live.telling.at_work()));
+    t.accept_and_check_closed();
+}
+
+#[tokio::test]
+async fn a_finished_task_can_be_accepted_while_blocked_or_in_error() {
+    for state in [ProgramState::Blocked, ProgramState::Error] {
+        let t = Terminal::at_work(MemberRole::Worker).await;
+        t.finish_task();
+        t.reports(state).await;
+        assert!(t.live(|live| live.telling.state() == Some(state) && live.telling.at_work()));
+        t.accept_and_check_closed();
+    }
 }
 
 #[tokio::test]

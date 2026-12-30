@@ -3085,7 +3085,9 @@ impl BoardRuntime {
             pre_resolved
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .is_some_and(|program| crate::readiness::accepts_flags(&self.cfg.env, program, args))
+                .map_or(cf_harness::ProbeOutcome::Unknown, |program| {
+                    crate::readiness::accepts_flags(&self.cfg.env, program, args)
+                })
         };
         let launch = MemberLaunch {
             conversation,
@@ -3323,9 +3325,16 @@ impl BoardRuntime {
             telling = telling.never_telling_in_error();
         }
         telling.reminder_unresolved(reminder_standing);
-        // A blind task's terminal is not told the sessions it is heard to be in.
-        let expected_resume_id =
-            took_up.as_ref().filter(|_| harness.id() == "grok" && !is_blind_task).map(|old| old.name.clone());
+        // A manual Grok resume can open the same picker as a kept conversation. Gate
+        // typing on SessionStart without creating a conversation pointer for it.
+        let expected_resume_id = if harness.id() == "grok" && !is_blind_task {
+            took_up
+                .as_ref()
+                .map(|old| old.name.clone())
+                .or_else(|| cf_harness::grok::resume_id(&own_args).map(str::to_owned))
+        } else {
+            None
+        };
         if expected_resume_id.is_some() {
             telling = telling.waiting_for_its_session(self.uptime_ms().as_u64());
         }

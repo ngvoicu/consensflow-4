@@ -405,18 +405,27 @@ impl BoardRuntime {
     ) -> Result<(), BoardError> {
         let in_project = self.project_for(caller, project)?;
         let task = self.board.may_accept(caller, &in_project, Self::task_id(task_id)?)?;
-        self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)
+        self.wait_for_task_turn(self.key_of_task(&task), task_id)
+    }
+
+    /// Only a Working agent holds up acceptance. Blocked and Error can still be in
+    /// the turn, and an open prompt can still have background jobs running.
+    fn task_at_work(&self, key: PaneKey) -> bool {
+        self.slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.telling.is_working() && live.telling.at_work())
     }
 
     /// Waits, for a while, until the terminal of a task has ended its turn. A member reports its
     /// task from inside its turn, so whoever accepts at once arrives a moment before that turn
     /// is over. Only that terminal is waited for: its member's other tasks' go on as they are.
-    fn wait_for_the_terminal_to_rest(&self, key: Option<PaneKey>, task_id: &str) -> Result<(), BoardError> {
+    fn wait_for_task_turn(&self, key: Option<PaneKey>, task_id: &str) -> Result<(), BoardError> {
         let Some(key) = key else {
             return Ok(());
         };
         let give_up = Instant::now() + ACCEPT_WAIT;
-        while self.is_working(key) {
+        while self.task_at_work(key) {
             if Instant::now() >= give_up {
                 return Err(refused(format!(
                     "the team member that holds {task_id} is still working; accept it when its turn \
@@ -452,9 +461,8 @@ impl BoardRuntime {
         let task = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
         let key = self.key_of_task(&task);
-        // The terminal rested before this call took the board's turn. If it has begun another
-        // turn since, it is at work on the task again.
-        if key.is_some_and(|key| self.is_working(key)) {
+        // The agent may have begun another turn since wait_to_accept returned.
+        if key.is_some_and(|key| self.task_at_work(key)) {
             return Err(refused(format!(
                 "the team member that holds {label} is working again; accept it when its turn has ended"
             )));

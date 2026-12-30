@@ -173,6 +173,11 @@ pub fn is_repeat_invocation(event: &[u8]) -> bool {
     serde_json::from_slice::<Value>(event).is_ok_and(|parsed| invocation_after_first(&parsed))
 }
 
+/// agy's first model call of a root turn, including when it omits the zero.
+pub fn is_first_invocation(event: &[u8]) -> bool {
+    own_event(event).is_some_and(|event| before_a_model_call(&event) && !invocation_after_first(&event))
+}
+
 /// Whether agy's event is for a model call after the first of its turn ([`is_repeat_invocation`]).
 fn invocation_after_first(event: &Value) -> bool {
     let number = event.get("invocationNum").or_else(|| event.get("invocation_num")).and_then(Value::as_u64);

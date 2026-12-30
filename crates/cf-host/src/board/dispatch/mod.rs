@@ -432,6 +432,7 @@ impl BoardRuntime {
         // Socket cancellation is independent of the turn, including while
         // waiting to enter the ledger transaction.
         running.request.check_line(self)?;
+        self.note_turn_by_hook(&running.caller, running.request.pass, &call);
         match call {
             BoardCall::ProjectLookup { .. }
             | BoardCall::ProjectStart { .. }
@@ -471,7 +472,6 @@ impl BoardRuntime {
             }
         }
         let on = OnProject { caller, pass: request.pass, project: &project, prepared };
-        self.note_turn_by_hook(caller, request.pass, &call);
         let reply = self.in_project(&on, call, changes)?;
         if let Some(name) = &kind.standing_hire {
             changes.hired = Some((project.clone(), name.clone()));

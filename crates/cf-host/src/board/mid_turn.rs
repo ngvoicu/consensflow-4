@@ -32,14 +32,17 @@ pub(crate) const fn agent_reads_reply(call: &BoardCall) -> bool {
 }
 
 impl BoardRuntime {
-    /// While agy reports `working` for a background job, only its hooks mark the turns in between.
+    /// While agy reports `working` for a background job, its hooks and the agent's own
+    /// calls mark the turns in between. An inbox read closes the prompt before its receipt.
     pub(super) fn note_turn_by_hook(&self, caller: &Caller, pass: Option<&str>, call: &BoardCall) {
         let Caller::Member(member) = caller else { return };
         let opened = match call {
             BoardCall::PromptOpen => true,
-            // A worker with its own conversation arguments has no start hook. Its mid-turn
-            // check also proves the turn began if the start hook never reached the host.
-            BoardCall::Started | BoardCall::MidTurnCheck | BoardCall::TeamNews { ends: false, told: None, .. } => false,
+            BoardCall::Started
+            | BoardCall::MidTurnCheck
+            | BoardCall::TeamNews { ends: false, told: None, .. }
+            | BoardCall::Inbox => false,
+            _ if agent_reads_reply(call) => false,
             _ => return,
         };
         let key = self.key_of_caller(member);

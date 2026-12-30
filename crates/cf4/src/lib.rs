@@ -916,10 +916,13 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         // Grok Build's, in a task: that it runs is all it is for (its adapter's `hooks`). The host is
         // not told the session, which may be one left.
         SessionRoleMode::Quiet if cf_harness::session_role::is_stop(&event) => return,
-        // Before agy's later model calls are passed over below: they are what it answers. The host
-        // is told no session: it hears of one by the hooks of a turn's start.
+        // Agy runs this hook even when a worker's own conversation arguments omit --quiet.
+        // Mark the first model call without naming a session. Later calls ask what waits.
         SessionRoleMode::MidTurn => {
-            if cf_harness::session_role::is_mid_turn(&event) && !of_a_sub_agent(env, &event) {
+            if of_a_sub_agent(env, &event) {
+                return;
+            }
+            if cf_harness::session_role::is_mid_turn(&event) {
                 let said = on_the_hooks_line(env, invocation, cwd, None, async |line| {
                     let BoardReply::MidTurn { count, read_role } = line.call(BoardCall::MidTurnCheck).await.ok()?
                     else {
@@ -929,6 +932,8 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
                     cf_harness::session_role::mid_turn_answer(&event, &said)
                 });
                 print_answer(out, said.as_deref());
+            } else if cf_harness::session_role::is_first_invocation(&event) {
+                on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::Started).await.ok());
             }
             return;
         }

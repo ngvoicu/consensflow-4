@@ -570,6 +570,15 @@ pub enum PromptSignal {
     Unrecognized { id: String, summary: String, reason: String },
 }
 
+/// What a noninteractive flag probe established about the installed executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Supported,
+    Unsupported,
+    /// The program could not be run or did not answer in time.
+    Unknown,
+}
+
 /// One thing an adapter adds to a launch, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flag {
@@ -638,13 +647,13 @@ pub trait Harness: Send + Sync {
     /// launch uses what only some versions have. `version` runs the program the launch will start
     /// and gives what it prints for `--version`, or none: only an adapter that needs it asks, and
     /// takes a version it cannot read for one that has none of it. `accepts` checks whether a
-    /// help command succeeds on that same executable, without starting a session.
+    /// help or feature-list command succeeds on that same executable, without starting a session.
     fn launch_on_installed(
         &self,
         member: &MemberLaunch<'_>,
         caps: &capabilities::LaunchCapabilities,
         _version: &dyn Fn() -> Option<String>,
-        _accepts: &dyn Fn(&[&str]) -> bool,
+        _accepts: &dyn Fn(&[&str]) -> ProbeOutcome,
     ) -> LaunchSpec {
         self.launch_with_capabilities(member, caps)
     }
@@ -912,7 +921,8 @@ mod tests {
 
     #[test]
     fn agy_only_probes_and_disables_memory_for_supported_local_launches() {
-        let launch = |args: &[String], native_memory_enabled, supported: Option<bool>| {
+        use ProbeOutcome::{Supported, Unknown, Unsupported};
+        let launch = |args: &[String], native_memory_enabled, supported: Option<ProbeOutcome>| {
             let mut member = member_launch(args, false);
             member.native_memory_enabled = native_memory_enabled;
             member.conversation = Some(Conversation::TakeUp { name: "kept" });
@@ -922,8 +932,9 @@ mod tests {
             })
         };
         let native = launch(&[], true, None);
-        assert_eq!(launch(&[], false, Some(false)), native);
-        let mut off = launch(&[], false, Some(true));
+        assert_eq!(launch(&[], false, Some(Unsupported)), native);
+        assert_eq!(launch(&[], false, Some(Unknown)), native);
+        let mut off = launch(&[], false, Some(Supported));
         assert_eq!(off.args.pop().unwrap(), "--disable-memory");
         assert_eq!(off, native);
         for flag in ["--remote-agent", "-remote-agent"] {
@@ -931,11 +942,34 @@ mod tests {
                 let args = [format!("{flag}{value}")];
                 assert_eq!(launch(&args, false, None), launch(&args, true, None));
             }
-            for args in [vec![format!("{flag}=false")], vec!["--".to_owned(), flag.to_owned()]] {
-                let mut off = launch(&args, false, Some(true));
+            let remote = [format!("{flag}=false"), "--remote-agent".to_owned()];
+            assert_eq!(launch(&remote, false, None), launch(&remote, true, None));
+            for args in [
+                vec![format!("{flag}=false")],
+                vec![format!("{flag}=FALSE")],
+                vec![format!("{flag}=0")],
+                vec![format!("{flag}=f")],
+                vec![format!("{flag}=F")],
+                vec![flag.to_owned(), "--remote-agent=false".to_owned()],
+                vec!["--".to_owned(), flag.to_owned()],
+            ] {
+                let mut off = launch(&args, false, Some(Supported));
                 let at = off.args.len() - args.len() - 1;
                 assert_eq!(off.args.remove(at), "--disable-memory");
                 assert_eq!(off, launch(&args, true, None));
+            }
+        }
+        for flag in ["--disable-memory", "-disable-memory"] {
+            let prompt = ["--".to_owned(), format!("{flag}=false")];
+            let own = [flag.to_owned(), format!("{flag}=false"), prompt[0].clone(), prompt[1].clone()];
+            assert_eq!(launch(&own, false, Some(Supported)), launch(&prompt, false, Some(Supported)));
+            assert!(launch(&own, true, None).args.ends_with(&own));
+            for result in [Unknown, Unsupported] {
+                for value in ["", "=true", "=T", "=1"] {
+                    let keep = format!("{flag}{value}");
+                    let own = [keep.clone(), format!("{flag}=F"), format!("{flag}=0"), format!("{flag}=FALSE")];
+                    assert_eq!(launch(&own, false, Some(result)), launch(&[keep], true, None));
+                }
             }
         }
     }
@@ -1298,7 +1332,7 @@ mod tests {
                     },
                     &caps,
                     &|| None,
-                    &|_| true,
+                    &|_| ProbeOutcome::Supported,
                 );
                 // Only Codex's first turn may take minutes to begin (`T-417`).
                 let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };

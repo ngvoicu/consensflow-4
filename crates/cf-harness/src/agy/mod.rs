@@ -17,7 +17,8 @@ pub use stop::{leaves_work_running, stop_answer};
 
 use crate::hook::{self, Asked, Syntax};
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec, MemberLaunch,
+    ProbeOutcome, StatusSource,
 };
 
 const FLAGS: &[Flag] = &[
@@ -55,7 +56,8 @@ const FLAGS: &[Flag] = &[
               role brief first where its session was not given it as it is now, whether the person \
               typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says. \
               For whoever takes tasks, a `PreInvocation` hook runs `cf4 session-role --mid-turn`, \
-              which says at the turn's later model calls how many messages wait. agy 1.6.3 was \
+              which marks the turn's start without naming a session and says at later model \
+              calls how many messages wait. agy 1.6.3 was \
               seen to hand its model the role's rule, the team's news and that notice \
               (`scripts/live/check-agy-hooks.py`, 2026-12-23). Neither hook asks the board \
               anything between turns, so an idle member stays idle. News past what a hook may \
@@ -154,12 +156,20 @@ pub(crate) fn models_listed(text: &str, at: i64) -> Result<cf_proto::ModelListin
     Ok(cf_proto::ModelListing::read(models, at, MODELS_HOW))
 }
 
-/// agy accepts both spellings of its boolean flag. A bare flag means true.
+/// Go accepts one or two dashes. A bare boolean flag means true.
+fn bool_flag(arg: &str, name: &str) -> Option<bool> {
+    let arg = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let (flag, value) = arg.split_once('=').unwrap_or((arg, "true"));
+    (flag == name).then(|| !matches!(value.to_ascii_lowercase().as_str(), "false" | "0" | "f"))
+}
+
+/// Go's last boolean flag wins.
 fn remote_agent(args: &[String]) -> bool {
-    args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
-        let (name, value) = arg.split_once('=').unwrap_or((arg, "true"));
-        matches!(name, "-remote-agent" | "--remote-agent") && value != "false"
-    })
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| bool_flag(arg, "remote-agent"))
+        .last()
+        .unwrap_or(false)
 }
 
 pub struct Agy;
@@ -298,7 +308,7 @@ impl Harness for Agy {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
-        self.launch_on_installed(member, caps, &|| None, &|_| false)
+        self.launch_on_installed(member, caps, &|| None, &|_| ProbeOutcome::Unknown)
     }
 
     fn launch_on_installed(
@@ -306,7 +316,7 @@ impl Harness for Agy {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
         _version: &dyn Fn() -> Option<String>,
-        accepts: &dyn Fn(&[&str]) -> bool,
+        accepts: &dyn Fn(&[&str]) -> ProbeOutcome,
     ) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
@@ -350,7 +360,7 @@ impl Harness for Agy {
         // are merged with the launch's (`settings_with`), in a file of the launch's own: what a
         // settings file of theirs holds is not put on the command line.
         args.push("--dangerously-skip-permissions".to_owned());
-        let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
+        let (theirs, mut own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
         // Theirs as the object they are: an empty one where they gave none. Given and not
         // readable as one, they are not passed on, and what review they set is not known.
         let theirs = match theirs {
@@ -366,8 +376,18 @@ impl Harness for Agy {
         };
         let settings = member.launch_dir.join("settings.json");
         args.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
-        if !member.native_memory_enabled && !remote_agent(&own_args) && accepts(&["--disable-memory", "help"]) {
-            args.push("--disable-memory".to_owned());
+        if !member.native_memory_enabled {
+            // Drop conflicting values, keeping the member's own suppression unless
+            // this launch supplies it. A timeout must not remove their flag.
+            let add = !remote_agent(&own_args) && accepts(&["--disable-memory", "help"]) == ProbeOutcome::Supported;
+            let mut options = true;
+            own_args.retain(|arg| {
+                options &= arg != "--";
+                !options || bool_flag(arg, "disable-memory").is_none_or(|disabled| disabled && !add)
+            });
+            if add {
+                args.push("--disable-memory".to_owned());
+            }
         }
         args.extend(own_args);
 
@@ -821,8 +841,8 @@ exit 0
 /// with `--quiet` on `SessionStart` and at each turn's first `PreInvocation`, so the board learns
 /// agy's `conversation_id` as soon as the window opens (and again on `/new`), before any board
 /// command is called. `PreInvocation`, which comes before each model call of a turn, is where agy
-/// takes the word of the member's turns too ([`hook::of_turns`]): `--turn`, which tells the session
-/// itself, and `--mid-turn` answer each the calls that are theirs. With `deny_browser_cmd`, adds a
+/// takes the word of the member's turns too ([`hook::of_turns`]). `--turn` names the session.
+/// `--mid-turn` marks the first call even without `--quiet`. With `deny_browser_cmd`, adds a
 /// `PreToolUse` deny group matching `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the
 /// project's own `.agents`.
 fn hooks_json(member: &MemberLaunch<'_>, windows: bool, deny_browser_cmd: Option<&str>) -> Option<String> {

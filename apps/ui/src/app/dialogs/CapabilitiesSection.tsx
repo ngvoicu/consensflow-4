@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { BrowserRuntimeState } from "../../bindings/BrowserRuntimeState";
 import type { BrowserRuntimeStatusView } from "../../bindings/BrowserRuntimeStatusView";
@@ -12,7 +12,7 @@ import type { HarnessNativeSource } from "../../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
 import type { NativeConfigSource } from "../../bindings/NativeConfigSource";
 import type { Bridge } from "../../host/bridge";
-import { requestCapabilities, watchCapabilities } from "../../host/capabilities";
+import { type CapabilitiesAnswer, requestCapabilities, watchCapabilities } from "../../host/capabilities";
 import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
@@ -1206,17 +1206,30 @@ export function CapabilitiesSection({
   const onCapabilitiesViewRef = useLatest(onCapabilitiesView);
   const lastView = useRef<HostCapabilitiesView | null>(null);
   /** Shows what the host answered, and tells whoever else goes by it. */
-  const took = (answered: HostCapabilitiesView) => {
-    // A save confirmation can become misleading when another window changes the choice.
-    const previous = lastView.current;
-    if (previous && (previous.settings.revision !== answered.settings.revision || previous.nativeMemoryEnabled !== answered.nativeMemoryEnabled)) {
-      setOutcome((was) => was?.ok ? null : was);
-    }
-    lastView.current = answered;
-    setProblem(null);
-    setView(answered);
-    onCapabilitiesViewRef.current?.(answered);
-  };
+  const took = useCallback(
+    (answered: HostCapabilitiesView) => {
+      // A save confirmation can become misleading when another window changes the choice.
+      const previous = lastView.current;
+      if (previous && (previous.settings.revision !== answered.settings.revision || previous.nativeMemoryEnabled !== answered.nativeMemoryEnabled)) {
+        setOutcome((was) => (was?.ok ? null : was));
+      }
+      lastView.current = answered;
+      setProblem(null);
+      setView(answered);
+      onCapabilitiesViewRef.current?.(answered);
+    },
+    [onCapabilitiesViewRef],
+  );
+  const receiveWatch = useCallback(
+    (answer: CapabilitiesAnswer) => {
+      if (answer.ok) {
+        took(answer.view);
+      } else {
+        setProblem(answer.why);
+      }
+    },
+    [took],
+  );
   const here = useRef(true);
   useEffect(() => {
     here.current = true;
@@ -1230,14 +1243,8 @@ export function CapabilitiesSection({
     // watchCapabilities starts with a fresh read even if we already have a view.
     if (!connected && lastView.current !== null) return;
     setProblem(null);
-    return watchCapabilities(bridge, (answer) => {
-      if (answer.ok) {
-        took(answer.view);
-      } else {
-        setProblem(answer.why);
-      }
-    });
-  }, [bridge, connected, since, asked]);
+    return watchCapabilities(bridge, receiveWatch);
+  }, [bridge, connected, since, asked, receiveWatch]);
   const readAgain = () => setAsked((n) => n + 1);
 
   // An install this window is not waiting for: read again until the host says what it came to.
@@ -1317,7 +1324,7 @@ export function CapabilitiesSection({
     const token = ++installTokenRef.current;
     updateBusy({ act: "install" });
     setOutcome(null);
-    const answer = await requestCapabilities(bridge, { op: "hostBrowserProvision" });
+    const answer = await requestCapabilities(bridge, { op: "hostBrowserProvision" }, { skip: receiveWatch });
     if (installTokenRef.current === token) {
       installTokenRef.current += 1;
     }
@@ -1326,7 +1333,9 @@ export function CapabilitiesSection({
     }
     // Refused, or not answered: the host is read for what it now holds. The install may have got
     // part of the way, have ended all the same, or go on without this window.
-    const now = answer.ok ? answer : await requestCapabilities(bridge, { op: "hostCapabilitiesGet" });
+    const now = answer.ok
+      ? answer
+      : await requestCapabilities(bridge, { op: "hostCapabilitiesGet" }, { skip: receiveWatch, commit: true });
     if (!here.current) {
       return;
     }
@@ -1356,12 +1365,16 @@ export function CapabilitiesSection({
     setOutcome(null);
     onSaveState?.("saving");
     // Only what is named: a choice left out stays as the host holds it, whoever set it last.
-    const answer = await requestCapabilities(bridge, {
-      op: "hostCapabilitiesSet",
-      ...(change.browserUse === undefined ? {} : { browser_use: change.browserUse }),
-      ...(change.computerUse === undefined ? {} : { computer_use: change.computerUse }),
-      ...(change.nativeMemoryEnabled === undefined ? {} : { native_memory_enabled: change.nativeMemoryEnabled }),
-    });
+    const answer = await requestCapabilities(
+      bridge,
+      {
+        op: "hostCapabilitiesSet",
+        ...(change.browserUse === undefined ? {} : { browser_use: change.browserUse }),
+        ...(change.computerUse === undefined ? {} : { computer_use: change.computerUse }),
+        ...(change.nativeMemoryEnabled === undefined ? {} : { native_memory_enabled: change.nativeMemoryEnabled }),
+      },
+      { skip: receiveWatch },
+    );
     if (!here.current) {
       return;
     }
@@ -1391,7 +1404,7 @@ export function CapabilitiesSection({
     }
     updateBusy({ act: "check" });
     setOutcome(null);
-    const answer = await requestCapabilities(bridge, { op: "hostCapabilitiesVerify" });
+    const answer = await requestCapabilities(bridge, { op: "hostCapabilitiesVerify" }, { skip: receiveWatch });
     if (!here.current) {
       return;
     }

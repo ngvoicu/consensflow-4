@@ -2733,11 +2733,10 @@ describe("Computer Use in the window", () => {
     // And gone again with Native, while nothing is under way.
     await press(page.querySelector<HTMLInputElement>('.capability-choice[data-capability="computerUse"] input[value="native"]'));
     expect(control(page)).toBeNull();
-    // Both views share one refresh per change event, even when Settings made the change.
+    // Settings read the capabilities when it was shown, and each save was answered with them: no redundant GET for this window's own save.
     expect(capabilityOps()).toEqual([
       "hostCapabilitiesGet", "hostCapabilitiesGet",
-      "hostCapabilitiesSet", "hostCapabilitiesGet",
-      "hostCapabilitiesSet", "hostCapabilitiesGet",
+      "hostCapabilitiesSet", "hostCapabilitiesSet",
     ]);
   });
 

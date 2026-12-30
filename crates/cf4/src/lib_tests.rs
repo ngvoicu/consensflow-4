@@ -1270,8 +1270,8 @@ fn a_start_hook_prints_what_the_host_says_its_session_lacks_and_then_says_so() {
 }
 
 /// `m-8191`: `cf4 session-role --mid-turn` prints how many messages wait as its harness adds it
-/// to the agent's context. Nothing where none do, for a turn's first model call or a helper
-/// agent's step (asking nothing), and with a host that refuses, fails, is slow or is not
+/// to the agent's context. Nothing where none do, for a turn's first model call (reports
+/// Started) or a helper's step (asks nothing), and with a host that refuses, fails, is slow or is not
 /// there: never an error, and nothing on stderr.
 #[cfg(unix)]
 #[test]
@@ -1306,7 +1306,11 @@ fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
     let one = cf_harness::session_role::mid_turn_text(1).unwrap();
     let said = cf_harness::session_role::mid_turn_answer(after_a_call.as_bytes(), &format!("{read_first}\n\n{one}"));
     assert_eq!(Some(out), said);
-    for event in [agy(0).as_str(), helper, "", "not json"] {
+    let ((code, out, err), asked) = ran(Does::Answers, &agy(0));
+    assert_eq!((code, out, err), SILENT);
+    assert!(matches!(&asked[..], [HostRequest::Board { call: BoardCall::Started, session: None, .. }]));
+    let child = r#"{"hookEventName":"PreInvocation","conversationId":"child","rootConversationId":"root"}"#;
+    for event in [child, helper, "", "not json"] {
         assert_eq!(ran(Does::Waits { count: 2 }, event), (SILENT, Vec::new()), "{event}");
     }
     for does in [

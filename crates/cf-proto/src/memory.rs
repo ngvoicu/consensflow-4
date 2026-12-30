@@ -433,6 +433,10 @@ pub struct MemorySavedAck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub supersedes: Option<String>,
+    /// Spec slugs for the CLI and MCP relink notice to Counsel. Absent on older receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(skip)]
+    pub detached_specs: Vec<String>,
 }
 
 /// Non-sensitive acknowledgment returned by `BoardCall::MemoryWithdraw` (safe to persist in
@@ -450,6 +454,10 @@ pub struct MemoryWithdrawnAck {
     pub withdrawn_by_name: String,
     /// Actor role word who withdrew this record (`"person"` for the person).
     pub withdrawn_by_role: String,
+    /// Spec slugs for the CLI and MCP relink notice to Counsel. Absent on older receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(skip)]
+    pub detached_specs: Vec<String>,
 }
 
 /// `M-<seq>` for a project-local memory sequence number.
@@ -562,6 +570,7 @@ mod tests {
             withdrawn_at_ms: 1_700_000_005_000,
             withdrawn_by_name: "w1".to_owned(),
             withdrawn_by_role: "worker".to_owned(),
+            detached_specs: Vec::new(),
         };
         let val = serde_json::to_value(&ack).unwrap();
         assert_eq!(
@@ -587,6 +596,7 @@ mod tests {
             topic: MemoryTopic::Choice,
             source_task_id: Some("T-9".to_owned()),
             supersedes: Some("M-2".to_owned()),
+            detached_specs: Vec::new(),
         };
         let val = serde_json::to_value(&ack).unwrap();
         assert_eq!(

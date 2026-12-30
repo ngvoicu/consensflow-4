@@ -791,6 +791,20 @@ impl Ledger {
         )
     }
 
+    /// Explicit links stay with the original memory row when it is superseded or withdrawn.
+    pub fn memory_spec_slugs(&self, project_id: i64, memory_id: i64) -> Result<Vec<String>, LedgerError> {
+        self.many(
+            "SELECT s.slug
+             FROM spec_memory_links AS l
+             JOIN project_specs AS s ON s.id = l.spec_id
+             JOIN project_memory AS m ON m.id = l.memory_id
+             WHERE m.id = ?1 AND m.project_id = ?2 AND s.project_id = ?2
+             ORDER BY s.slug",
+            params![memory_id, project_id],
+            |row| Ok(Ok(row.get(0)?)),
+        )
+    }
+
     /// The current CF4 Memory a spec shows, each record once, by `seq` ascending, strictly within
     /// `project_id`: every record linked to it by hand, and every record whose
     /// source task is linked to it — derived as it is read, so linking or unlinking a task shows at

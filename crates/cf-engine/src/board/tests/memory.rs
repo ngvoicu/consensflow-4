@@ -366,6 +366,20 @@ fn counsel_and_coordinator_save_project_memory_searchable_by_workers_and_attache
         board.native_spec_link_memory(&t.chief, project, guide.slug, *seq).unwrap();
     }
     assert_eq!(context().unwrap().matches("Shared guidance").count(), 2);
+    let other = NativeSpecCreateInput { slug: "checklist", ..guide };
+    board.native_spec_create(&t.chief, project, &other).unwrap();
+    for (author, seq) in &authors {
+        board.native_spec_link_memory(&t.chief, project, other.slug, *seq).unwrap();
+        let revised =
+            board.memory_save(author, project, &MemorySaveInput { supersedes_seq: Some(*seq), ..input }).unwrap();
+        assert_eq!(revised.detached_specs, ["checklist", "guide"]);
+        let new_seq = cf_proto::parse_memory_label(&revised.handle).unwrap();
+        // Only the explicit new link needs attention on withdrawal.
+        board.native_spec_link_memory(&t.chief, project, other.slug, new_seq).unwrap();
+        let withdrawn = board.memory_withdraw(author, project, new_seq).unwrap();
+        assert_eq!(withdrawn.detached_specs, ["checklist"]);
+    }
+    assert!(!context().unwrap().contains("Shared guidance"));
     board.ledger().task_set_blind(task.id, true).unwrap();
     assert_eq!(context(), None);
     assert!(board.memory_search(&t.worker, project, &query).is_err());
