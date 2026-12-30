@@ -799,6 +799,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         status: None,
         held: held.map(str::to_owned),
         launch_warning: None,
+        harness: None,
     };
     let mut w1 = member("w1", MemberRole::Worker, None);
     w1.running = true;
@@ -1542,6 +1543,7 @@ fn only_the_person_sees_launch_details_and_switch_targets_on_the_board() {
         terminals: ["T-1", "T-2"]
             .map(|task| cf_proto::TerminalView {
                 launch_warning: Some("Pi runs without the board's hooks.".into()),
+                harness: None,
                 ..a_terminal(Some(task), false, None)
             })
             .into(),
@@ -2210,6 +2212,7 @@ fn a_terminal(task: Option<&str>, running: bool, held: Option<String>) -> cf_pro
         status: None,
         held,
         launch_warning: None,
+        harness: None,
     }
 }
 
@@ -3403,6 +3406,7 @@ fn the_board_says_each_members_own_availability_once_and_each_tasks_refusal() {
         status: None,
         held: None,
         launch_warning: None,
+        harness: None,
     };
     let fable = LimitView {
         heading: "Fable limit reached".to_owned(),
@@ -3604,6 +3608,7 @@ fn a_paused_projects_board_offers_no_try_again_and_once_resumed_offers_it_again(
         status: None,
         held: None,
         launch_warning: None,
+        harness: None,
     };
     let members = vec![
         // A paused project's blocked member: the host offers it nothing.

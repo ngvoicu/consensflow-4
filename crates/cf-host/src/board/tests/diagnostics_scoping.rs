@@ -58,6 +58,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
                 status: Some(err_status),
                 held: None,
                 launch_warning: Some(format!("no hooks · {MARKER}")),
+                harness: Some(MARKER.to_owned()),
             },
             TerminalView {
                 task: Some("T-2".to_owned()),
@@ -66,6 +67,7 @@ fn member_with_diagnostics(role: MemberRole) -> MemberView {
                 status: Some(work_status),
                 held: None,
                 launch_warning: None,
+                harness: None,
             },
         ],
         off: None,

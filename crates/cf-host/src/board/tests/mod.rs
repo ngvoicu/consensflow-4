@@ -141,11 +141,20 @@ pub(super) fn make_runtime_with(
     clock: Arc<impl cf_base::time::Clock + 'static>,
     harnesses: Vec<Arc<dyn Harness>>,
 ) -> Arc<BoardRuntime> {
+    make_runtime_in(tmp, clock, harnesses, Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]))
+}
+
+pub(super) fn make_runtime_in(
+    tmp: &Path,
+    clock: Arc<impl cf_base::time::Clock + 'static>,
+    harnesses: Vec<Arc<dyn Harness>>,
+    env: Env,
+) -> Arc<BoardRuntime> {
     let cfg = BoardConfig {
         ledger_path: tmp.join("unused.sqlite3"),
         launches_root: tmp.join("launches"),
         cf4: PathBuf::from("/usr/bin/true"),
-        env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
+        env,
         harnesses,
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
@@ -263,6 +272,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         took_up: None,
         to_keep: None,
         overdue_kept: false,
+        expected_resume_id: None,
         named_by_the_agent: None,
         session_slot: None,
         session_used: false,

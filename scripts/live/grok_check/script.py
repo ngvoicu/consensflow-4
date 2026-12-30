@@ -15,6 +15,8 @@ READ_ROLE = "Read it now, before anything else, with: "
 RULES_NOW = "The user changed the rules that apply to you."
 BOARDS_MARK = "<cf4-board>"
 SUB_AGENT = "You are running as a subagent"
+# What Grok tells the model of a call that a hook denied, and why the board's hook denies one.
+GUARDED = "Rejected: the board is for the team member that started you"
 INBOX_LINES = ("Read your board inbox with cf4 inbox.", "Run cf4 inbox once to load your role")
 
 
@@ -31,6 +33,10 @@ def text_of(message):
 
 def is_turn(asked):
     return len(asked.get("tools") or []) > TURN_TOOLS
+
+
+def tools(asked):
+    return {tool["function"]["name"] for tool in asked["tools"]}
 
 
 def is_sub_agents(asked):

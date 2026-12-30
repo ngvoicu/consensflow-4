@@ -225,7 +225,7 @@ fn role_text(member: &Member, opts: BriefOptions) -> String {
 /// Writes each role file a launch wrote again as it is now, for a harness that reads it again. A
 /// harness that writes none for a launch gets none.
 pub(super) fn write_role_files(files: &[LaunchFile]) {
-    for file in files.iter().filter(|file| file.path.is_file()) {
+    for file in files.iter().filter(|file| file.path.exists()) {
         warn_err("rewrite_role_file", crate::launch_files::write_file(&file.path, &file.contents));
     }
 }

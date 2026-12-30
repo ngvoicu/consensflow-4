@@ -73,6 +73,7 @@ impl BoardRuntime {
             return false;
         }
         let mut woke_proof = false;
+        let mut let_go = false;
         // A call made while its terminal is being started (Muse Code starts the board's
         // server as it starts, before its pane is in its slot; Claude Code's and Pi's hooks
         // run as it starts) is kept for that pane, which is told it as it is put in its
@@ -80,6 +81,7 @@ impl BoardRuntime {
         let (proved_info, to_keep) = match self.slots().get_mut(&key) {
             Some(TerminalSlot { live: Some(live), .. }) => {
                 let is_command_door = matches!(live.door, DeliveryDoor::Command { .. });
+                let held = live.telling.held_for_a_session();
                 let (proved, conn_id, to_keep) = if look.root_rollout && is_command_door {
                     if let Some(conn_id) = request.bound.and_then(|scope| scope.proved_conn(live, request.pass)) {
                         let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::Call, Some(conn_id));
@@ -93,6 +95,8 @@ impl BoardRuntime {
                 } else {
                     (false, None, live.session_heard(session))
                 };
+                // Grok Build may report nothing more once it has taken a conversation up (2.0.31).
+                let_go = held && !live.telling.held_for_a_session();
                 let info = proved.then(|| (live.pane_id.clone(), live.telling.selection(), conn_id));
                 (info, to_keep)
             }
@@ -116,7 +120,7 @@ impl BoardRuntime {
             self.announce(member.id);
             woke_proof = true;
         }
-        woke_proof
+        woke_proof || let_go
     }
 
     /// The session its agent's own call (or its harness's hook) named for `key`'s terminal, as

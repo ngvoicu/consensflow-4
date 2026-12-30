@@ -72,6 +72,8 @@ pub struct ConversationFlags {
     /// Options that take the conversation. The next word is the option's only where it is no option
     /// itself: many offer a pick when they stand alone, and no conversation's name begins with a dash.
     pub named: &'static [&'static str],
+    /// Those of `named` whose conversation may be joined to them, as in `-rTITLE`.
+    pub attached: &'static [&'static str],
     /// Options that take none.
     pub flags: &'static [&'static str],
     /// Commands (Codex's `resume`), before or after its options. The session is the first word after
@@ -176,6 +178,8 @@ pub fn without_conversation(flags: &ConversationFlags, args: &[String]) -> Optio
     let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let (args, after) = args.split_at(end);
     let options = Options { optional: flags.named, flags: flags.flags, ..Default::default() };
+    let attached =
+        |arg: &str| flags.attached.iter().any(|flag| arg.strip_prefix(flag).is_some_and(|rest| !rest.is_empty()));
     let mut rest = Vec::new();
     let mut found = false;
     let mut in_command = false;
@@ -186,6 +190,9 @@ pub fn without_conversation(flags: &ConversationFlags, args: &[String]) -> Optio
         if let Some((_, took)) = option_at(&PickFlags::default(), &options, args, at) {
             found = true;
             at += took;
+        } else if attached(arg) {
+            found = true;
+            at += 1;
         } else if !in_command && flags.commands.contains(&arg) {
             found = true;
             in_command = true;

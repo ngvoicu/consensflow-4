@@ -3,7 +3,7 @@ use super::*;
 /// Pre-checked conversation record status resolved outside `self.turn` (rules T1–T5).
 #[derive(Debug, Clone, Default)]
 pub(super) enum ConvCheck {
-    /// Not pre-checked (falls back to `record_exists` only if no candidate check was done).
+    /// Not pre-checked (falls back to [`can_take_up`] only if no candidate check was done).
     #[default]
     Unchecked,
     /// Pre-checked off-turn for `(conversation_name, exists_on_disk)`.
@@ -20,6 +20,22 @@ pub(super) enum ConvCheck {
 fn board_channels(harness: &dyn Harness) -> (bool, bool) {
     let mcp = harness.meta().capabilities.supports_mcp;
     (mcp, mcp && harness.board_link())
+}
+
+/// Whether `harness` still has what it takes its conversation `name` up from. Grok Build keeps that
+/// apart from the transcript the board reads: with the transcript alone, its `--resume` opens a picker
+/// on a new session (2.0.31).
+fn can_take_up(harness: &dyn Harness, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> bool {
+    if !crate::history::record_exists(harness, place, name) {
+        return false;
+    }
+    match harness.record_at(place, name) {
+        // Where it is not known whether it is there, it is not taken for gone.
+        Ok(cf_harness::record::RecordAt::Under { dir, .. }) if harness.id() == "grok" => {
+            dir.with_file_name("sessions").join(name).try_exists().unwrap_or(true)
+        }
+        _ => true,
+    }
 }
 
 pub(super) enum LinkRestart {
@@ -2614,7 +2630,7 @@ impl BoardRuntime {
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
         let record_key = PaneKey { member: member.id, task: prev_task.or(key.task) };
         let launch_dir = self.launch_dir(&project, &member, record_key);
-        let exists = crate::history::record_exists(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name);
+        let exists = can_take_up(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name);
         Some(ConvCheck::Checked(name, exists))
     }
 
@@ -2755,7 +2771,7 @@ impl BoardRuntime {
                 _ => crate::history::Folders::of(&self.cfg.env).is_none_or(|f| {
                     let record_key = PaneKey { member: member.id, task: prev_task.or(of_task) };
                     let record_dir = self.launch_dir(project, member, record_key);
-                    crate::history::record_exists(harness, &f.place(cwd, Some(&record_dir)), &name)
+                    can_take_up(harness, &f.place(cwd, Some(&record_dir)), &name)
                 }),
             };
         let runs = self.runs_on(member);
@@ -3006,6 +3022,12 @@ impl BoardRuntime {
         }
         if computer_enabled {
             agent_env.push(("CF4_COMPUTER_USE".to_owned(), "consensflow".to_owned()));
+        }
+        // The person's own settings for each launch, which its adapter adds the member's model and effort
+        // to: what it sets takes the place of what the terminal inherits.
+        if harness.id() == "grok" {
+            let own = self.cfg.env.text("GROK_CONFIG").map(|config| ("GROK_CONFIG".to_owned(), config.to_owned()));
+            agent_env.extend(own);
         }
         // A Counsel's place in the Consensus Group, which decides the tools `cf4` offers it.
         let consensus_env = seat.consensus_word().map(|place| (CONSENSUS_ENV.to_owned(), place.to_owned()));
@@ -3295,6 +3317,12 @@ impl BoardRuntime {
             telling = telling.never_telling_in_error();
         }
         telling.reminder_unresolved(reminder_standing);
+        // A blind task's terminal is not told the sessions it is heard to be in.
+        let expected_resume_id =
+            took_up.as_ref().filter(|_| harness.id() == "grok" && !is_blind_task).map(|old| old.name.clone());
+        if expected_resume_id.is_some() {
+            telling = telling.waiting_for_its_session(self.uptime_ms().as_u64());
+        }
         if boot_launched {
             telling.role_boot_launched(self.uptime_ms().as_u64());
         } else if standing_terminal && !spec.briefed && (took_up.is_none() || imported.is_some()) {
@@ -3345,6 +3373,7 @@ impl BoardRuntime {
                 named_by_its_record: (!is_blind_task && spec.conversation == Named::FromItsRecord && named)
                     .then(|| (of_task, member.harness.clone())),
                 hook_session: HookSession::default(),
+                expected_resume_id,
                 launched_at_ms,
                 launch_dir,
                 took_up,

@@ -22,7 +22,7 @@ import {
   supportKindLabel,
   useQuotaStatus,
 } from "../useQuotaStatus";
-import { clockTime } from "../words";
+import { clockTime, GROK_BILLING_NOTE } from "../words";
 import type { SaveState } from "./CapabilitiesSection";
 import "../../styles/quota.css";
 
@@ -573,6 +573,7 @@ export function QuotaSection({
                   </tbody>
                 </table>
               </div>
+              {capabilities.some((cap) => cap.harness === "grok") ? <p className="dialog-help">{GROK_BILLING_NOTE}</p> : null}
             </section>
           ) : null}
         </div>

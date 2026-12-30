@@ -547,6 +547,10 @@ describe("QuotaSection & AppSettingsDialog Quota tab", () => {
     expect(page.querySelector(".quota-matrix")?.textContent).toContain("Antigravity");
     expect(page.querySelector(".quota-matrix")?.textContent).toContain("Muse Code");
     expect(page.querySelector(".quota-matrix")?.textContent).toContain("Grok Build");
+    // No threshold stops Grok Build, which can go on to bill: said once, under the matrix.
+    expect([...page.querySelectorAll(".quota-matrix-wrap > .dialog-help")].map((one) => one.textContent)).toEqual([
+      "With pay as you go set to unlimited, Grok Build can bill you past your plan's quota. ConsensFlow does not cap it: set a limit or turn pay as you go off in your Grok account before you leave a team running.",
+    ]);
 
     // API-key / unsupported source renders no threshold form and explains why.
     const apiCard = page.querySelector<HTMLElement>('.quota-source-card[data-scope="codex:apikey"]')!;

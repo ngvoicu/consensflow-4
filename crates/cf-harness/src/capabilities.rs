@@ -1938,11 +1938,10 @@ impl GrokConfig {
             }
         };
         plugins.retain(|path| path.is_dir());
-        if installed {
-            grok_installed_plugins(scan, dir, &mut plugins, hasher);
-        }
         plugins.sort();
-        plugins.dedup();
+        if installed {
+            grok_installed_plugins(self, scan, dir, &mut plugins, hasher);
+        }
         for plugin in plugins {
             self.scan_plugin(scan, &plugin, Some(scope), hasher);
         }
@@ -1951,11 +1950,12 @@ impl GrokConfig {
     // Claude imports have already passed the activation check on the registry key.
     // Grok-native plugins are enabled by manifest name or the entire folder name.
     fn scan_plugin(&self, scan: &mut HarnessConfigScan, plugin: &Path, grok_scope: Option<&str>, hasher: &mut Sha256) {
-        let manifest = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"]
-            .map(|file| plugin.join(file))
-            .into_iter()
-            .find(|file| file.exists())
-            .unwrap_or_else(|| plugin.join("plugin.json"));
+        let manifest =
+            ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"]
+                .map(|file| plugin.join(file))
+                .into_iter()
+                .find(|file| file.exists())
+                .unwrap_or_else(|| plugin.join("plugin.json"));
         let doc = if grok_plugin_file(plugin, &manifest) {
             read_grok_config(&manifest, hasher)
         } else {
@@ -2043,30 +2043,22 @@ fn grok_registry_plugins(root: &Path, registry: &Value) -> Option<Vec<PathBuf>> 
     Some(plugins)
 }
 
-fn grok_installed_plugins(scan: &mut HarnessConfigScan, dir: &Path, plugins: &mut Vec<PathBuf>, hasher: &mut Sha256) {
+fn grok_installed_plugins(
+    config: &GrokConfig,
+    scan: &mut HarnessConfigScan,
+    dir: &Path,
+    plugins: &mut Vec<PathBuf>,
+    hasher: &mut Sha256,
+) {
     let Ok(root) = dir.canonicalize() else {
         scan.push_unreadable(dir, false);
         plugins.clear();
         return;
     };
-    // Top-level installs need no registry entry. Apply the same boundary to
-    // them and use canonical paths so a registered directory is scanned once.
-    plugins.retain_mut(|path| match path.canonicalize() {
-        Ok(target) if target != root && target.starts_with(&root) => {
-            *path = target;
-            true
-        }
-        _ => {
-            scan.push_unreadable(path, false);
-            false
-        }
-    });
     let registry = dir.join("registry.json");
-    if !grok_plugin_file(dir, &registry) {
-        scan.push_unreadable(&registry, false);
-        return;
-    }
-    match read_grok_config(&registry, hasher) {
+    let doc =
+        if grok_plugin_file(dir, &registry) { read_grok_config(&registry, hasher) } else { Err(FileScan::Unreadable) };
+    match doc {
         Ok(doc) => match grok_registry_plugins(&root, &doc) {
             Some(paths) => plugins.extend(paths),
             None => scan.push_unreadable(&registry, false),
@@ -2074,6 +2066,25 @@ fn grok_installed_plugins(scan: &mut HarnessConfigScan, dir: &Path, plugins: &mu
         Err(FileScan::Missing) => {}
         Err(error) => scan.push_unreadable(&registry, matches!(error, FileScan::Oversized)),
     }
+
+    // Validate and deduplicate by target, but keep the installed name. A
+    // manifest-less plugin can be enabled by any of its registered or local names.
+    let mut by_target = BTreeMap::new();
+    for path in plugins.drain(..) {
+        let target = match path.canonicalize() {
+            Ok(target) if target != root && target.starts_with(&root) => target,
+            _ => {
+                scan.push_unreadable(&path, false);
+                continue;
+            }
+        };
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|name| config.plugin_enabled(name, "user", false)) {
+            by_target.insert(target, path);
+        } else {
+            by_target.entry(target).or_insert(path);
+        }
+    }
+    plugins.extend(by_target.into_values());
 }
 
 // A plugin may redirect mcpServers to another file inside the plugin. Never
@@ -3012,6 +3023,26 @@ pub fn inspect_member_launch_args_with_scan(
         "pi" => inspect_json_flag_member_args(opts, &["--mcp-config", "--config"], cwd),
         "agy" => inspect_json_flag_member_args(opts, &["--mcp-config"], cwd),
         "devin" => inspect_devin_member_args(opts, cwd),
+        // These can select unscanned config roots or change MCP tool access
+        // outside the per-server denies derived from the project scan.
+        "grok"
+            if has_flag(
+                opts,
+                &[
+                    "--cwd",
+                    "-w",
+                    "--worktree",
+                    "--plugin-dir",
+                    "--add-dir",
+                    "--mcp-config",
+                    "--allow",
+                    "--allowedTools",
+                    "--allowed-tools",
+                ],
+            ) =>
+        {
+            MemberArgsConflicts::both()
+        }
         _ => MemberArgsConflicts::default(),
     }
 }
@@ -5304,6 +5335,117 @@ disabled = ["blocked"]
         let escaped = scan_harness_config("grok", &env, Some(&project));
         assert_eq!(escaped.unreadable_configs, [home.join("custom/plugins/folder/plugin.json").display().to_string()]);
         assert!(!escaped.native_browser_paths.iter().any(|name| name == "outside"));
+    }
+
+    #[test]
+    fn grok_reads_cursor_plugin_manifests_even_with_cursor_imports_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let write = grok_fixture_writer(home);
+        write(
+            ".grok/config.toml",
+            r#"[plugins]
+enabled = ["controls"]"#,
+        );
+        write(
+            ".grok/plugins/bundle/.cursor-plugin/plugin.json",
+            r#"{
+            "name":"controls",
+            "mcpServers":{"desk":{"command":"cua-driver"},"web":{"command":"agent-browser"}}
+        }"#,
+        );
+        let lookup =
+            |key: &str| (key.starts_with("GROK_CURSOR_") && key.ends_with("_ENABLED")).then(|| PathBuf::from("0"));
+        let scan = scan_harness_config("grok", &HostEnv::new(home, &lookup), None);
+        assert!(scan.unreadable_configs.is_empty());
+        assert_eq!(non_disableable_servers("grok", CapabilityKind::ComputerUse, &scan), ["desk"]);
+        assert_eq!(grok_consensflow_plan(&scan).launch.grok.deny_servers, ["web"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_top_level_symlink_uses_its_own_name_and_scans_its_registered_target_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let write = grok_fixture_writer(home);
+        let installed = home.join(".grok/installed-plugins");
+        write(
+            ".grok/installed-plugins/checkout/impl/.mcp.json",
+            r#"{"mcpServers":{
+            "desk":{"command":"cua-driver"}, "database":{"command":"postgres"}
+        }}"#,
+        );
+        std::os::unix::fs::symlink("checkout/impl", installed.join("driver")).unwrap();
+        write(".grok/config.toml", "[plugins]\nenabled = [\"impl\"]");
+        let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
+        assert!(scan.native_computer_paths.is_empty(), "the target name alone is not an installed plugin");
+        let registry = serde_json::json!({"version":1,"repos":{
+            "checkout":{"path":installed.join("checkout"),"plugins":{"impl":{"subdir":"impl"}}}
+        }});
+        write(".grok/installed-plugins/registry.json", &registry.to_string());
+        for enabled in [r#"["driver"]"#, r#"["impl"]"#, r#"["driver","impl"]"#] {
+            write(".grok/config.toml", &format!("[plugins]\nenabled = {enabled}"));
+            let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
+            assert!(scan.unreadable_configs.is_empty(), "{enabled}");
+            assert_eq!(scan.native_computer_paths, ["desk"], "{enabled}");
+            assert_eq!(scan.unclassified_server_count, 1, "{enabled}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_rejects_top_level_plugin_links_outside_the_install_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let write = grok_fixture_writer(home);
+        write(".grok/config.toml", "[plugins]\nenabled = [\"driver\"]");
+        write("outside/.mcp.json", r#"{"mcpServers":{"desk":{"command":"cua-driver"}}}"#);
+        let link = home.join(".grok/installed-plugins/driver");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(home.join("outside"), &link).unwrap();
+        let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
+        assert_eq!(scan.unreadable_configs, [link.display().to_string()]);
+        assert!(scan.native_computer_paths.is_empty());
+    }
+
+    #[test]
+    fn grok_unscanned_member_options_prevent_dual_control_before_the_separator_only() {
+        let scan = HarnessConfigScan::empty("grok");
+        for (flag, value) in [
+            ("--cwd", "/other"),
+            ("--worktree", "other"),
+            ("-w", "other"),
+            ("--plugin-dir", "plugin"),
+            ("--add-dir", "other"),
+            ("--mcp-config", "unread.json"),
+            ("--allow", "MCPTool(browser__*)"),
+            ("--allowedTools", "MCPTool"),
+            ("--allowed-tools", "*"),
+        ] {
+            for args in [vec![flag.to_owned(), value.to_owned()], vec![format!("{flag}={value}")]] {
+                let plan = plan_member_launch_capabilities(
+                    "grok",
+                    settings(CapabilityMode::ConsensFlow, CapabilityMode::ConsensFlow),
+                    &scan,
+                    &args,
+                    None,
+                    &mac_machine(true),
+                    &EngineReadiness::all_ready(),
+                    None,
+                );
+                for row in [plan.browser_row, plan.computer_row] {
+                    assert_eq!(row.effective_integration, HarnessEffectiveIntegration::Native, "{args:?}");
+                    assert_eq!(row.reason, "memberCustomArgsConflict");
+                }
+            }
+        }
+        let args =
+            ["--verbose", "--max-turns", "5", "--deny=MCPTool(foo__*)", "--", "--cwd", "/other", "--plugin-dir=p"]
+                .map(str::to_owned);
+        assert_eq!(
+            inspect_member_launch_args_with_scan("grok", Some(&scan), &args, None),
+            MemberArgsConflicts::default()
+        );
     }
 
     #[test]

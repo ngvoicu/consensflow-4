@@ -691,43 +691,67 @@ describe("notes in a terminal card's head (T-173)", () => {
     }
   });
 
+  /** A host that takes all that is typed, and Shift+Enter pressed in the terminal shown in `at`: what each pane is sent. */
+  function typingHost() {
+    const sent: Array<[pane: string, data: string]> = [];
+    const { bridge } = cardHost();
+    const host: Bridge = {
+      ...bridge,
+      request: async (req) => {
+        if (req.op !== "paneInput") return bridge.request(req);
+        sent.push([req.pane_id, atob(req.data_base64)]);
+        return { kind: "ok" };
+      },
+    };
+    const shiftEnter = async (at: ParentNode | null) => {
+      const keys = at?.querySelector(".xterm-helper-textarea");
+      if (!keys) throw new Error("no terminal shown");
+      act(() => void keys.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })));
+      await settled();
+      return sent.splice(0);
+    };
+    return { host, shiftEnter };
+  }
+
   it("sends Shift+Enter as the harness in the terminal takes it, which a changed member's still running one is not", async () => {
     const opened = vi.spyOn(Terminal.prototype, "open");
     try {
-      const sent: string[] = [];
-      const { bridge } = cardHost();
-      const host: Bridge = {
-        ...bridge,
-        request: async (req) => {
-          if (req.op !== "paneInput") return bridge.request(req);
-          sent.push(atob(req.data_base64));
-          return { kind: "ok" };
-        },
-      };
+      const { host, shiftEnter } = typingHost();
       const on = (over: Partial<MemberView>) => (
         <TerminalCard bridge={host} project="p" member={{ ...chief, paneId: "pane-a", ...over }} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
       );
       const page = live(on({ harness: "pi" }));
       await settled();
-      const shiftEnter = async () => {
-        const keys = page.querySelector(".xterm-helper-textarea");
-        if (!keys) throw new Error("no terminal shown");
-        act(() => void keys.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })));
-        await settled();
-        return sent.splice(0);
-      };
-      expect(await shiftEnter()).toEqual(["\n"]);
+      expect(await shiftEnter(page)).toEqual([["pane-a", "\n"]]);
       // Changed to Grok Build while Pi still runs: `ESC` Enter would send what is written in Pi.
       act(() => root?.render(on({ harness: "grok", startedOn: "pi (anthropic/fable · low)" })));
-      expect(await shiftEnter()).toEqual(["\n"]);
+      expect(await shiftEnter(page)).toEqual([["pane-a", "\n"]]);
       act(() => root?.render(on({ harness: "grok" })));
-      expect(await shiftEnter()).toEqual(["\x1b\r"]);
+      expect(await shiftEnter(page)).toEqual([["pane-a", "\x1b\r"]]);
       act(() => root?.render(on({ harness: "pi", startedOn: "grok" })));
-      expect(await shiftEnter()).toEqual(["\x1b\r"]);
+      expect(await shiftEnter(page)).toEqual([["pane-a", "\x1b\r"]]);
       expect(opened).toHaveBeenCalledTimes(1);
     } finally {
       opened.mockRestore();
     }
+  });
+
+  it("sends Shift+Enter to each of a member's terminals as the harness in that one takes it", async () => {
+    const { host, shiftEnter } = typingHost();
+    // `startedOn` is of the first terminal alone; an older host does not name each one's harness.
+    const shown = async (over: Partial<MemberView>, first: Partial<TerminalView>, second: Partial<TerminalView>) => {
+      const who = member("w1", { paneId: "pane-1", running: true, ...over, terminals: [terminal("T-1", "pane-1", first), terminal("T-2", "pane-2", second)] });
+      const page = live(<>{cardsOf([who]).map((one) => <TerminalCard key={one.key} bridge={host} project="p" member={one.member} terminal={one.terminal} since={1} lit={false} onKeys={nothing} onChanged={nothing} />)}</>);
+      await settled();
+      const sent = [...(await shiftEnter(page.querySelector("[data-task='T-1']"))), ...(await shiftEnter(page.querySelector("[data-task='T-2']")))];
+      act(() => root?.unmount());
+      root = null;
+      return sent;
+    };
+    const grokThenPi = [["pane-1", "\x1b\r"], ["pane-2", "\n"]];
+    expect(await shown({ harness: "grok" }, { harness: "grok" }, { harness: "pi" })).toEqual(grokThenPi);
+    expect(await shown({ harness: "pi", startedOn: "grok" }, { harness: "grok" }, { harness: "pi" })).toEqual(grokThenPi);
+    expect(await shown({ harness: "grok" }, {}, {})).toEqual([["pane-1", "\x1b\r"], ["pane-2", "\x1b\r"]]);
   });
 
   it("says a switch and a new session in one note that can be dismissed, the later taking the earlier's place, and keeps it over the fresh pane", async () => {

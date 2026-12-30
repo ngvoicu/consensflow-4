@@ -803,6 +803,10 @@ export function harnessName(harness: string, known?: ReadonlyArray<{ id: string;
   return fromHost || HARNESSES[harness] || harness;
 }
 
+/** Shown where Grok Build is picked, and where quotas are: its use is not measured, so no threshold stops it. */
+export const GROK_BILLING_NOTE =
+  "With pay as you go set to unlimited, Grok Build can bill you past your plan's quota. ConsensFlow does not cap it: set a limit or turn pay as you go off in your Grok account before you leave a team running.";
+
 /** Single-line summary of a member's configured harness, model, and effort. */
 export function memberLine(member: MemberView): string {
   const runsOn = [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
@@ -855,7 +859,7 @@ export function taskTerminals(member: MemberView): TerminalView[] {
 }
 
 /** A key can outlast its pane during recovery. It has no screen to attach. */
-export type TerminalSlot = TerminalView | { task: string; paneId: null; running: false; status: null; held: string | null; launchWarning?: undefined };
+export type TerminalSlot = TerminalView | { task: string; paneId: null; running: false; status: null; held: string | null; launchWarning?: undefined; harness?: undefined };
 
 /** Rows and cards use the same keys, without treating a missing screen as a pane. */
 export function taskTerminalSlots(member: MemberView): TerminalSlot[] {

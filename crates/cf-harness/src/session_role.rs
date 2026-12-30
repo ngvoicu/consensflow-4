@@ -41,6 +41,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::shell_line::runs_cf4;
 use crate::OwnSettings;
 
 /// The most of a hook's event read; past it, nothing is said.
@@ -275,11 +276,19 @@ pub fn mid_turn_answer(event: &[u8], said: &str) -> Option<String> {
     (!said.is_empty()).then(|| adding(&event, "PostToolUse", said))
 }
 
-/// What `cf4 session-role --guard` prints before a call of one of the board's tools: that it is
-/// denied, where a sub-agent makes it ([`is_helper_event`]). Nothing for the terminal's own agent,
-/// nor for an event that cannot be read: the call then goes on, as with no hook.
+/// What `cf4 session-role --guard` prints before a call of one of the board's tools, or of Grok Build's
+/// shell: that it is denied, where a sub-agent makes it ([`is_helper_event`]) and, of a shell's, where
+/// it runs `cf4`. Nothing for the terminal's own agent, nor for an event that cannot be read: the call
+/// then goes on, as with no hook.
 pub fn pre_tool_use_answer(event: &[u8]) -> Option<String> {
-    is_helper_event(event).then(|| {
+    if !is_helper_event(event) {
+        return None;
+    }
+    let event: Value = serde_json::from_slice(event).ok()?;
+    if event.get("tool_name").and_then(Value::as_str).is_some_and(|tool| GROK_SHELL.contains(&tool)) {
+        event.pointer("/tool_input/command").and_then(Value::as_str).filter(|line| runs_cf4(line))?;
+    }
+    Some(
         serde_json::json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -287,9 +296,13 @@ pub fn pre_tool_use_answer(event: &[u8]) -> Option<String> {
                 "permissionDecisionReason": SUB_AGENT_REFUSED,
             }
         })
-        .to_string()
-    })
+        .to_string(),
+    )
 }
+
+/// Grok Build's shell: `Shell` to its model and in a hook's matcher, but `run_terminal_command` in the
+/// event its hook is handed (2.0.31), also for a command its `Execute` tool runs.
+const GROK_SHELL: [&str; 2] = ["Shell", "run_terminal_command"];
 
 /// Resolves the Claude Code unattended tool-permission wait duration from an optional override
 /// (`CF4_CLAUDE_PERMISSION_TIMEOUT_SECS`), clamped cleanly to `1..=120` seconds (default `120`).
@@ -928,6 +941,169 @@ mod tests {
         for event in ["", "not json", "{}", oversized.as_str()] {
             assert_eq!(pre_tool_use_answer(event.as_bytes()), None, "{:.40}", event);
         }
+    }
+
+    /// Grok Build has no board tools of its own, so what is guarded is its shell. The event names that by
+    /// Grok's own name for it; its sub-agents' events say whose they are by `subagentType`.
+    #[test]
+    fn a_sub_agents_shell_call_is_denied_only_where_it_runs_cf4() {
+        let of = |tool: &str, line: &str, child: bool| {
+            let mut event = json!({
+                "hook_event_name": "PreToolUse", "session_id": "s-1", "tool_name": tool, "tool_input": { "command": line },
+            });
+            if child {
+                event["subagentType"] = json!("general-purpose");
+            }
+            pre_tool_use_answer(event.to_string().as_bytes())
+        };
+        for line in [
+            "cf4",
+            "cf4 inbox",
+            "/path/to/cf4 say chief hi",
+            "\"/Applications/ConsensFlow 4.app/cf4\" inbox",
+            r"C:\cf4\bin\cf4.exe inbox",
+            r"& 'C:\Program Files\cf4\CF4.EXE' inbox",
+            r"\cf4 inbox",
+            "sh -c \"cf4 task finish\"",
+            "bash -lc 'cd /tmp && cf4 inbox'",
+            r#"sh -c "\"/a b/cf4\" inbox""#,
+            "cmd.exe /c cf4 inbox",
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"cf4 inbox\"",
+            "eval 'cf4 inbox'",
+            "CF4_CHANNEL=cli A='b c' cf4 inbox",
+            "env -i PATH=/bin cf4 inbox",
+            "timeout 10s cf4 inbox",
+            "cd /tmp && cf4 inbox",
+            "git status; cf4 inbox | head -5",
+            "echo hi | xargs -n 1 cf4 say chief",
+            "echo hi &\ncf4 inbox",
+            "(cd /tmp; cf4 inbox)",
+            "{ cf4 inbox; }",
+            "if ! cf4 inbox; then echo no; fi",
+            "for one in a b; do cf4 say chief $one; done",
+            "echo $(cf4 inbox)",
+            "echo \"it says `cf4 inbox`\"",
+            "x=$(cf4 inbox) && echo \"$x\"",
+            "# don't wait\ncf4 inbox",
+            "cat <<'EOF' > notes\nit's done\nEOF\ncf4 inbox",
+            "cf4 say chief \"$(cat <<EOF\nhi\nEOF\n)\"",
+            // A script fed to a shell.
+            "bash <<'EOF'\ncf4 inbox\nEOF",
+            "bash -ex <<-EOF 2>&1 | head\n\tcd /tmp\n\tcf4 inbox\n\tEOF",
+            "cat <<EOF | sh\ncf4 inbox\nEOF",
+            "sudo -u me sh -s one <<EOF\ncf4 inbox\nEOF",
+            "echo 'cf4 inbox' | sh",
+            "echo cf4 inbox | bash -",
+            "printf '%s\\n' 'cd /tmp' 'cf4 inbox' |\n  tee run.sh | bash",
+            "bash <<< 'cf4 inbox'",
+            "bash -euo pipefail <<'EOF'\ncf4 inbox\nEOF",
+            "bash -eo pipefail <<'EOF'\ncf4 inbox\nEOF",
+            "bash -O extglob +o posix <<'EOF'\ncf4 inbox\nEOF",
+            "echo 'cf4 inbox' | bash -euo pipefail",
+            "bash <<'EOF' |\ncf4 inbox\nEOF\nhead",
+            // One handed over, whatever its options.
+            "bash -euxc 'cf4 inbox'",
+            "bash -ce 'cf4 inbox'",
+            "bash -euo pipefail -c 'cf4 inbox' name",
+            "bash -c -o pipefail 'cf4 inbox'",
+            "bash --norc --rcfile x -c 'cf4 inbox'",
+            "sh -c -- 'cf4 inbox'",
+            // Found first.
+            "$(command -v cf4) inbox",
+            "\"$(which cf4)\" inbox",
+            "`command -v cf4` inbox",
+            // In an arm of a `case`.
+            "case $x in cf4) cf4 inbox;; esac",
+            "case $x in\n  a|cf4|b) echo;;\n  *) cd /tmp && cf4 inbox;;\nesac",
+            "bash -o pipefail <<<\"cf4 inbox\"",
+            // What a text substitutes.
+            "cat <<EOF\n$(cf4 inbox)\nEOF",
+            "cat > notes <<EOF\nit's `cf4 inbox`\nEOF",
+            "cat <<<\"$(cf4 inbox)\"",
+            "diff <(cf4 inbox) old",
+            "arr=($(cf4 inbox))",
+            // Options with a value beside them.
+            "env -u X cf4 inbox",
+            "env -u X -C /tmp A=b cf4 inbox",
+            "timeout -s KILL 10 cf4 inbox",
+            "timeout -k 5 -s KILL 1.5m cf4 inbox",
+            "sudo -u me cf4 inbox",
+            "xargs -I {} cf4 say chief {}",
+            "nice -n 5 nohup cf4 inbox",
+            "exec -a other cf4 inbox",
+            "command cf4 inbox",
+            "command -p cf4 inbox",
+            // Redirections before it.
+            ">/tmp/o cf4 inbox",
+            "2>/dev/null > /tmp/o cf4 inbox",
+            "< in >>out 2>&1 cf4 inbox",
+            "f() { cf4 inbox; }; f",
+            "f ()\n{\n  cf4 inbox\n}\nf",
+            "function f { cf4 inbox; }; f",
+        ] {
+            for tool in ["Shell", "run_terminal_command"] {
+                assert!(of(tool, line, true).is_some_and(|said| said.contains(SUB_AGENT_REFUSED)), "{tool}: {line}");
+                assert_eq!(of(tool, line, false), None, "the terminal's own agent, {tool}: {line}");
+            }
+        }
+        for line in [
+            "",
+            "ls",
+            "git status",
+            "echo hi",
+            "echo cf400",
+            "echo cf4",
+            "cargo test -p cf4 --lib",
+            "cd crates/cf4 && ls",
+            "cat crates/cf4/src/lib.rs",
+            "ls -l target/debug/cf4",
+            "command -v cf4",
+            "command -V cf4 >/dev/null 2>&1 && echo there",
+            "rg 'cf4 inbox' crates | head",
+            "grep -rn \"cf4 say\" .",
+            "git commit -m \"cf4 inbox: say \\`cf4 say\\` once; cf4 waits\"",
+            "git commit -m \"$(cat <<'EOF'\ncf4 inbox isn't read twice\nEOF\n)\"",
+            "cat > run.sh <<EOF\ncf4 inbox\nEOF",
+            "echo done # cf4 inbox",
+            "cf4x inbox; ./my-cf4 inbox; cf4/run.sh",
+            "bash scripts/cf4.sh",
+            "sh -c 'echo cf4'",
+            "CF4=cf4",
+            "test -x \"$(command -v cf4)\" && echo `which cf4`",
+            "CF4=$(command -v cf4)",
+            "case $x in cf4) echo;; esac",
+            "case $x in cf4|b) echo;; esac",
+            "case $x in a) echo;; cf4) echo;; esac",
+            "case $x in a) echo;; b|cf4|c) echo;; cf4|d) echo;; esac",
+            "case $x in\n  a) ls;;\n  sh) cat <<'EOF'\ncf4 inbox\nEOF\n  ;;\nesac",
+            "arr=(cf4 inbox)",
+            "arr=(\n  -p\n  cf4\n)\ncargo test \"${arr[@]}\"",
+            "echo $() cf4",
+            "[[ $name =~ ^(cf4|cf-host)$ ]]",
+            "echo hi > cf4",
+            "echo hi >&2 >cf4 && ls",
+            "cat < cf4",
+            "env -u cf4 ls",
+            "sudo -u cf4 ls",
+            "timeout -s KILL 10 cargo test -p cf4",
+            "find . -name cf4 | xargs -n 1 ls -l",
+            "echo 'cf4 inbox'; date | sh",
+            "echo 'cf4 inbox' | sh run.sh",
+            "bash run.sh <<'EOF'\ncf4 inbox\nEOF",
+            "bash -euo pipefail run.sh <<'EOF'\ncf4 inbox\nEOF",
+            "bash run.sh -c cf4",
+            "bash -euo pipefail -c 'rg cf4'",
+            "bash <<'EOF'\nrg 'cf4 inbox' crates\nEOF",
+            "cat > run.sh <<'EOF'\n$(cf4 inbox)\nEOF",
+            "cat <<EOF\n\\$(cf4 inbox)\nEOF",
+            "python3 - <<'EOF'\nprint('hi')\ncf4 = 1\nEOF",
+            "grep -q x <<< 'cf4 inbox'",
+        ] {
+            assert_eq!(of("run_terminal_command", line, true), None, "{line}");
+        }
+        // Any other tool a guard is set before is the board's own, whatever it is handed.
+        assert!(of("mcp__cf-board__inbox_read", "ls", true).is_some());
+        assert_eq!(of("mcp__cf-board__inbox_read", "ls", false), None);
     }
 
     #[test]

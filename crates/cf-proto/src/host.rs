@@ -145,8 +145,9 @@ use crate::quota::QuotaStatusView;
 // `BoardReply::GlobalRules`: a thread's rules are `BoardReply::ThreadRules`. `rules` left out of a
 // `ProjectStart` is none, and out of a `ProjectThreadStart` a copy of the source thread's.
 // 34: Grok Build adds `BoardCall::TeamNews.ends` for role and rule updates at turn end,
-// `NativeConfigSource::GrokConfigToml` for native capability detection, and `harness`, `model` and
-// `effort` of `PendingSwitchView`, which an edit of a member with a Switch waiting begins from.
+// `NativeConfigSource::GrokConfigToml` for native capability detection, `harness`, `model` and
+// `effort` of `PendingSwitchView`, which an edit of a member with a Switch waiting begins from, and
+// `TerminalView::harness`, which says what the terminal's keys are for.
 pub const PROTOCOL_VERSION: u32 = 34;
 pub const MIN_PROTOCOL_VERSION: u32 = 34;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.

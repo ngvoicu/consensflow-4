@@ -17,6 +17,7 @@ pub(super) fn plugin(member: &MemberLaunch<'_>) -> (PathBuf, LaunchFile) {
     let hooks = json!({
         "SessionStart": group(Asked::Quiet),
         "PostCompact": group(Asked::Quiet),
+        "PreToolUse": [Syntax::Exec.group("Shell", member.cf4, Asked::Guard)],
         "PostToolUse": group(if member.pre_turn { Asked::Turn } else { Asked::MidTurn }),
         // Grok 2.0.31 writes a turn's last answer to its transcript only where a `Stop` hook runs.
         "Stop": group(if member.pre_turn { Asked::Turn } else { Asked::Quiet }),
@@ -46,6 +47,9 @@ mod tests {
                 let expected = json!({
                     "SessionStart": group("--quiet"),
                     "PostCompact": group("--quiet"),
+                    "PreToolUse": [{"matcher":"Shell","hooks":[{
+                        "type":"command","timeout":5,"command":program,"args":["session-role","--guard"]
+                    }]}],
                     "PostToolUse": group(if pre_turn { "--turn" } else { "--mid-turn" }),
                     "Stop": group(if pre_turn { "--turn" } else { "--quiet" }),
                 });

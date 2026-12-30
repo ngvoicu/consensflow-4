@@ -8,12 +8,12 @@ use serde_json::Value;
 
 use crate::models::{Ended, Exchange, ModelRead, ReadPlace, Step, Whole};
 
-const HOW: &str = "grok --no-auto-update models";
+const HOW: &str = "grok --no-auto-update --no-leader models";
 
 pub(super) fn read(place: &ReadPlace<'_>) -> ModelRead {
     ModelRead {
         program: "grok".to_owned(),
-        args: vec!["--no-auto-update".to_owned(), "models".to_owned()],
+        args: vec!["--no-auto-update".to_owned(), "--no-leader".to_owned(), "models".to_owned()],
         env: Vec::new(),
         cwd: None,
         pre_dirs: Vec::new(),
@@ -136,7 +136,7 @@ mod tests {
         let home = Path::new("/user");
         let mut read = Grok.model_read(&ReadPlace { home, env: Some(HostEnv::empty(home)), refresh: false }).unwrap();
         assert_eq!(read.program, "grok");
-        assert_eq!(read.args, ["--no-auto-update", "models"]);
+        assert_eq!(read.args, ["--no-auto-update", "--no-leader", "models"]);
         assert_eq!(read.post_read_files, [home.join(".grok/agent-host/models_cache.json")]);
         let lines: Vec<_> = output.lines().map(str::to_owned).collect();
         assert!(talk(read.exchange.as_mut(), &lines).unwrap().written.is_empty());

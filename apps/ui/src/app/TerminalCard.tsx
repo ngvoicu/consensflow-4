@@ -428,7 +428,7 @@ export function TerminalCard({
         <TerminalPane
           bridge={bridge}
           paneId={paneId}
-          harness={runningHarness(member)}
+          harness={terminal?.harness ?? runningHarness(member)}
           since={since}
           hostId={hostId}
           bootId={bootId}

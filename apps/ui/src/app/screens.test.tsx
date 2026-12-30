@@ -762,6 +762,17 @@ describe("a project's menu and its dialogs", () => {
     expect(chosen.querySelector("select[aria-label='Tier of worker 2'] option[selected]")?.textContent).toBe("complex");
   });
 
+  it("says that Grok Build can bill past the plan where it is picked, and says it of no other", () => {
+    const noted = (harness: string, harnessLocked: boolean) =>
+      text(drawn(<MemberFields draft={{ name: "w1", harness, model: "", effort: "", read: null, args: [], role: "worker", tier: "" }} harnesses={[]} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" harnessLocked={harnessLocked} />).body);
+    for (const locked of [false, true]) {
+      expect(noted("grok", locked)).toContain("Grok Build can bill you past your plan's quota. ConsensFlow does not cap it: set a limit or turn pay as you go off");
+      for (const other of ["", "claude", "codex", "pi", "devin", "muse", "agy"]) {
+        expect(noted(other, locked), other).not.toMatch(/bill|pay as you go/i);
+      }
+    }
+  });
+
   it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
     const harnesses = [
       { id: "claude", displayName: "Claude Code", installed: true, supportsMcp: true, canGenerateImages: false, canGenerateVideos: false },

@@ -177,9 +177,13 @@ impl UnsentInput {
                         }
                         b'O' => Seq::Ss3,
                         0x1b => Seq::Escape,
-                        // Alt+Enter and the like: a new line in the draft, nothing sent.
                         _ => Seq::None,
                     };
+                    // Alt+Enter, and Shift+Enter as the window sends it: a new line in the draft,
+                    // nothing sent.
+                    if matches!(byte, b'\r' | b'\n') && for_the_prompt {
+                        self.insert_char('\n');
+                    }
                 }
                 Seq::Ss3 => {
                     self.seq = Seq::None;
@@ -530,6 +534,39 @@ mod tests {
         assert!(after(&[b"first", b"\x1b[13;2u", b"second"]));
         assert!(after(&[b"\x1b[200~", b"first\rsecond", b"\x1b[201~"]));
         assert!(!after(&[b"\x1b[200~", b"first\rsecond", b"\x1b[201~", b"\r"]));
+    }
+
+    /// Shift+Enter comes as `ESC CR`. The harness holds a character for each, and so many Backspaces
+    /// take those and none of the text before them.
+    #[test]
+    fn each_shift_enter_is_one_character_of_the_draft() {
+        let mut input = UnsentInput::default();
+        typed(&mut input, "foo");
+        for key in [&b"\x1b\r"[..], b"\x7f"] {
+            for _ in 0..3 {
+                input.feed(key);
+                assert!(input.pending() && !input.unsure(), "{key:?}");
+            }
+        }
+        assert_eq!(input.text.iter().map(|c| c.ch).collect::<String>(), "foo");
+        for _ in 0..3 {
+            input.feed(b"\x7f");
+        }
+        assert!(!input.pending());
+
+        for line in ["/new", "words"] {
+            let mut input = UnsentInput::default();
+            typed(&mut input, line);
+            input.feed(b"\x1b\r");
+            assert!(input.pending(), "{line}");
+            assert!(!input.take_enter_sent() && !input.take_text_sent(), "{line}");
+            assert_eq!(input.take_command_sent(), None, "{line}");
+        }
+
+        // To a question of the harness's it is no text.
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"\x1b\r");
+        assert!(!input.pending());
     }
 
     #[test]

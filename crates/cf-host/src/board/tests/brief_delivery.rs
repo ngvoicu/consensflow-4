@@ -653,18 +653,16 @@ async fn what_is_too_long_for_groks_hook_alone_is_pointed_to_there() {
 
 /// The role file a save writes again is for the harness alone: one that could not be written keeps
 /// nothing from the session.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_role_file_that_could_not_be_written_keeps_no_rules_from_a_session() {
-    use std::os::unix::fs::PermissionsExt as _;
     let event = |seat: &Seat| {
         seat.starts();
         let launch_dir = seat.live(|live| live.launch_dir.clone());
         let file = seat.harness.role_file(&launch_dir, Path::new(&seat.project.dir), "").path;
-        crate::launch_files::write_file(&file, "as launched").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // No file replaces a folder.
+        std::fs::create_dir_all(&file).unwrap();
         seat.saves("GREEN");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "as launched");
+        assert!(file.is_dir());
         vec![seat.turn()]
     };
     matrix(event, alike(&[rules("GREEN")]), alike(&[Nothing]));

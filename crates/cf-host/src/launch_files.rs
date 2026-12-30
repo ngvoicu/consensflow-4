@@ -74,24 +74,31 @@ pub(crate) fn make_folder(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A launch's file, its owner's alone before anything is written in it.
+/// A launch's file, its owner's alone before anything is written in it. It is written beside its place
+/// and moved there whole: a harness may read the one it replaces meanwhile.
 pub(crate) fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         make_folder(folder)?;
     }
+    let beside = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let written = write_new(&beside, contents).and_then(|()| std::fs::rename(&beside, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
+}
+
+/// Writes a new file, closed as this returns: Windows moves none that is open.
+fn write_new(path: &Path, contents: &str) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     #[cfg(windows)]
     windows_private::to_write(&mut options);
     let mut file = options.open(path)?;
-    // A file that was there already lets in whom it did: it is made private all the same.
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     #[cfg(windows)]
     windows_private::make_private(&file)?;
-    file.set_len(0)?;
     std::io::Write::write_all(&mut file, contents.as_bytes())
 }
 
@@ -569,6 +576,30 @@ mod tests {
         assert_eq!(logged, Vec::<String>::new());
         assert!(copies.iter().all(|copy| !copy.exists()));
         assert!(strays.iter().all(|stray| stray.exists()));
+    }
+
+    /// Whoever has the one before open reads it to its end, and never one cut short.
+    #[test]
+    fn a_launchs_file_is_replaced_whole_and_leaves_nothing_beside_it() {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("launch");
+        let file = folder.join("role.md");
+        write_file(&file, "You are a worker.").unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+        write_file(&file, "A chief.").unwrap();
+        let mut before = String::new();
+        reader.read_to_string(&mut before).unwrap();
+        assert_eq!(before, "You are a worker.");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A chief.");
+
+        // A folder in its place cannot be replaced: the write fails, and what it wrote is gone.
+        let taken = folder.join("taken");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        assert!(write_file(&taken, "x").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["role.md", "taken"]);
     }
 
     #[cfg(unix)]

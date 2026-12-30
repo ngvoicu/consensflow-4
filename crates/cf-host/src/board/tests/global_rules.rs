@@ -439,14 +439,12 @@ async fn a_save_writes_the_role_files_of_the_seats_it_changed_again() {
         }
         assert_eq!(std::fs::read_to_string(file(&counsel)).unwrap(), "as launched", "{id}: its rules stayed");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(file(&chief), std::fs::Permissions::from_mode(0o400)).unwrap();
-            let (rules, _) = set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan last.")]);
-            assert_eq!(rules.for_role(MemberRole::Chief).1, "Plan last.", "{id}: saved all the same");
-            assert_eq!(std::fs::read_to_string(file(&chief)).unwrap(), written, "{id}: not written");
-        }
+        // No file replaces a folder.
+        std::fs::remove_file(file(&chief)).unwrap();
+        std::fs::create_dir(file(&chief)).unwrap();
+        let (rules, _) = set_rules(&rt, None, None, &[(MemberRole::Chief, "Plan last.")]);
+        assert_eq!(rules.for_role(MemberRole::Chief).1, "Plan last.", "{id}: saved all the same");
+        assert!(file(&chief).is_dir(), "{id}: not written");
     }
 }
 

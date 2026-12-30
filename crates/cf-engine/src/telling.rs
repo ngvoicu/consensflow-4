@@ -36,6 +36,11 @@ pub const TOLD_AGAIN: u32 = 1;
 /// pane is told of the same message once more (`ITR-03`).
 pub const ERROR_RETRY_DELAY_MS: u64 = 60_000;
 
+/// How long a pane started to take a conversation up is typed nothing while the harness has not said
+/// which one it is in ([`Telling::waiting_for_its_session`]). Grok Build said so within a second; past
+/// this its hooks are taken not to run, and the pane is told as any other.
+pub const SESSION_HEARD_WITHIN_MS: u64 = 30_000;
+
 /// How the board's line gets into this harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Way {
@@ -241,6 +246,8 @@ pub struct Telling {
     /// The person ran a command of the harness's own, and nothing has said since that the
     /// screen it may have opened is closed.
     screen_open: bool,
+    /// Where one is, that the harness opened it by itself ([`Self::screen_opened`]).
+    screen_is_its_own: bool,
     /// The harness's error has stood (not a retry in the middle of a turn, and the host's
     /// look at it is done): `Some(true)` when the pane may be told of a new message (a harness
     /// such as Devin stays in `error` at its prompt until the next message is sent);
@@ -261,6 +268,9 @@ pub struct Telling {
     turn_seen: bool,
     /// The pane is still to be asked, once, to read its role ([`Self::ask_for_role_boot`]).
     role_boot_due: bool,
+    /// Until when nothing is typed for want of the session's name
+    /// ([`Self::waiting_for_its_session`]).
+    session_due_ms: Option<u64>,
 }
 
 impl Telling {
@@ -292,6 +302,7 @@ impl Telling {
             door_failed: false,
             dispatch: 0,
             screen_open: false,
+            screen_is_its_own: false,
             error_stood: None,
             never_in_error: false,
             no_screen_commands: &[],
@@ -299,6 +310,7 @@ impl Telling {
             first_turn_within_ms: 0,
             turn_seen: false,
             role_boot_due: false,
+            session_due_ms: None,
         }
     }
 
@@ -328,6 +340,13 @@ impl Telling {
         self
     }
 
+    /// For a pane started to take a conversation up in a harness that opens a picker where it cannot,
+    /// and reports idle before that is known: nothing is typed until it names the session it is in.
+    pub fn waiting_for_its_session(mut self, now_ms: u64) -> Self {
+        self.session_due_ms = Some(now_ms.saturating_add(SESSION_HEARD_WITHIN_MS));
+        self
+    }
+
     /// What the harness reports now; `None` when it took its report back. Says whether a
     /// turn of the agent's ended with this.
     pub fn status(&mut self, now_ms: u64, state: Option<ProgramState>) -> bool {
@@ -336,8 +355,10 @@ impl Telling {
         if before != state {
             self.state = state;
             self.changed_at_ms = now_ms;
-            // The harness is doing something else now: no screen of the person's is up.
-            self.screen_open = false;
+            // The harness is doing something else now: no screen is up. Its first word that it is at
+            // rest says no such thing of one it opened by itself.
+            let comes_up = before.is_none() && state == Some(ProgramState::Idle);
+            self.screen_open &= self.screen_is_its_own && comes_up;
             self.error_stood = None;
             self.door_failed = false;
             match state {
@@ -353,6 +374,7 @@ impl Telling {
             Some(ProgramState::Idle | ProgramState::Done) => self.idle_seen = true,
             Some(ProgramState::Working) => {
                 self.turn_seen = true;
+                self.session_due_ms = None;
                 // A turn began, and what was sent went with it. A line of the board's that
                 // nobody pressed Enter on was not sent: the harness started this turn by
                 // itself (a background task that ended, a hook, Codex's moment of work as it
@@ -543,6 +565,7 @@ impl Telling {
             let opens_none = self.no_screen_commands.iter().any(|known| known.eq_ignore_ascii_case(&command));
             if !opens_none || self.state == Some(ProgramState::Error) {
                 self.screen_open = true;
+                self.screen_is_its_own = false;
             }
             // Any sent harness command (`/new`, `/resume`, `/fork`, `/model`, ...) may have
             // switched conversations without reporting anything; Esc never restores proof.
@@ -599,9 +622,28 @@ impl Telling {
         }
     }
 
+    /// The session it is in, as the harness last named it.
+    pub fn known_session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The harness opened a screen by itself, which would take the board's keys: nothing is typed
+    /// until the person closes it, or the harness reports something else.
+    pub fn screen_opened(&mut self) {
+        self.screen_open = true;
+        self.screen_is_its_own = true;
+    }
+
+    /// Whether nothing is typed until something is heard that a session's name may be
+    /// ([`Self::session`]): nothing else may follow it that would have the pane looked at again.
+    pub fn held_for_a_session(&self) -> bool {
+        self.session_due_ms.is_some() || self.screen_open
+    }
+
     /// What the harness calls the agent's session, as heard (never proves the conversation on
     /// `Way::Command`: see [`Self::thread_proved`]).
     pub fn session(&mut self, session: &str) {
+        self.session_due_ms = None;
         if self.session.as_deref() != Some(session) {
             // Another session than the one known: void any earlier proof, and the person's
             // command that began it (`/clear`, `/new` typed in the pane, which reports no work
@@ -825,6 +867,11 @@ impl Telling {
         self.idle_seen
     }
 
+    /// Whether the harness has reported work since the pane started.
+    pub fn turn_seen(&self) -> bool {
+        self.turn_seen
+    }
+
     pub fn is_working(&self) -> bool {
         self.state == Some(ProgramState::Working)
     }
@@ -859,6 +906,9 @@ impl Telling {
         }
         if let Err(hold) = may_point(&facts) {
             return Err(if hold == Hold::UnsentInput && self.draft.unsure() { Hold::DraftUnsure } else { hold });
+        }
+        if self.session_due_ms.is_some_and(|due| now_ms < due) {
+            return Err(Hold::Starting);
         }
         if self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS) {
             return Err(Hold::PersonAtIt);
@@ -1301,6 +1351,9 @@ impl Telling {
         }
         if let Some(ErrorRetry::At(at)) = self.error_retry {
             consider(at);
+        }
+        if let Some(due) = self.session_due_ms {
+            consider(due);
         }
         earliest
     }
@@ -2003,6 +2056,7 @@ mod tests {
             ("/new ", false),
             ("/new extra", true),
             ("/newer", true),
+            ("/ne", true),
             ("/", true),
             ("/model", true),
             ("/resume", true),
@@ -2021,6 +2075,82 @@ mod tests {
         sends(&mut t, "/model");
         sends(&mut t, "/new");
         assert_eq!(t.held(later, Some(1)), Some(Hold::ScreenOpen));
+    }
+
+    /// A pane started to take a conversation up reports idle before it is known to be in it. Nothing is
+    /// typed until it names its session or begins a turn, and not for ever where it does neither.
+    #[test]
+    fn a_pane_taking_a_conversation_up_is_typed_nothing_until_it_names_its_session() {
+        let waiting = || {
+            let mut t = Telling::new(TYPED, SETTLE, 0).waiting_for_its_session(0);
+            t.status(100, Some(Idle));
+            t
+        };
+        let mut t = waiting();
+        assert_eq!(t.next(20_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(20_000, Some(1)), Some(Hold::Starting));
+        assert_eq!(t.next_deadline_ms(20_000), Some(SESSION_HEARD_WITHIN_MS));
+        assert_eq!(t.next(SESSION_HEARD_WITHIN_MS, Some(1), false), Step::TypeLine { upto: 1 });
+
+        let mut t = waiting();
+        t.session("one");
+        assert_eq!(t.known_session(), Some("one"));
+        assert_eq!(t.next(20_000, Some(1), false), Step::TypeLine { upto: 1 });
+
+        let mut t = waiting();
+        assert!(!t.turn_seen());
+        t.status(3000, Some(Working));
+        t.status(9000, Some(Done));
+        assert!(t.turn_seen());
+        assert_eq!(t.next(20_000, Some(1), false), Step::TypeLine { upto: 1 });
+    }
+
+    /// Also one opened before the harness first reported idle.
+    #[test]
+    fn a_screen_the_harness_opened_itself_holds_the_line_until_esc_or_a_turn() {
+        for opened_first in [true, false] {
+            for closed_by_esc in [true, false] {
+                let mut t = Telling::new(TYPED, SETTLE, 0);
+                if opened_first {
+                    t.screen_opened();
+                }
+                t.status(100, Some(Idle));
+                if !opened_first {
+                    t.screen_opened();
+                }
+                assert_eq!(t.held(600_000, Some(1)), Some(Hold::ScreenOpen), "{opened_first}");
+                if closed_by_esc {
+                    t.keys(600_000, b"\x1b");
+                } else {
+                    t.status(600_000, Some(Working));
+                    t.status(600_100, Some(Done));
+                }
+                assert_eq!(t.next(700_000, Some(1), false), Step::TypeLine { upto: 1 }, "{opened_first}");
+            }
+        }
+        // A turn is over any screen, also where it is the first the harness reports.
+        let mut t = Telling::new(TYPED, SETTLE, 0);
+        t.screen_opened();
+        t.status(100, Some(Working));
+        t.status(200, Some(Done));
+        assert_eq!(t.held(20_000, Some(1)), None);
+    }
+
+    /// A command sent as the harness still comes up holds no line past its first report, whatever
+    /// opened a screen before.
+    #[test]
+    fn the_first_report_is_over_a_screen_of_the_persons() {
+        for one_before in [false, true] {
+            let mut t = Telling::new(TYPED, SETTLE, 0);
+            if one_before {
+                t.screen_opened();
+            }
+            t.keys(0, b"/model");
+            t.keys(0, b"\r");
+            assert!(t.screen_open);
+            t.status(100, Some(Idle));
+            assert_eq!(t.next(20_000, Some(1), false), Step::TypeLine { upto: 1 }, "{one_before}");
+        }
     }
 
     #[test]

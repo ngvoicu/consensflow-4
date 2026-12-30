@@ -1,8 +1,6 @@
 //! Grok's agent transcript contains user queries, assistant text and tool calls.
 //! It has no model, tool results or reliable record of a turn's failure.
 
-use std::collections::HashSet;
-
 use crate::record::{iso_ms, lines, plain_name, tool_call, Entry, RecordAt, RecordPlace, Who};
 
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
@@ -14,26 +12,39 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     })
 }
 
+/// Before the first text of the user's in a session, and again as it is compacted, Grok writes this in a
+/// text of its own, with no query.
+const CONTEXT: &str = "<available_subagent_types>";
+
 pub(super) fn entries(text: &str) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    let mut queries = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut compacted = false;
     for line in lines(text) {
+        // The repeat comes right after the context.
+        compacted &= line["role"] != "assistant";
         let Some(blocks) = line["message"]["content"].as_array() else { continue };
         for block in blocks {
             let text = block["text"].as_str().unwrap_or_default();
             match (line["role"].as_str(), block["type"].as_str()) {
                 (Some("user"), Some("text")) => {
-                    let Some((before, query)) = text.split_once("<user_query>") else { continue };
+                    let Some((before, query)) = text.split_once("<user_query>") else {
+                        compacted |= text.contains(CONTEXT);
+                        continue;
+                    };
                     let Some((query, _)) = query.rsplit_once("</user_query>") else { continue };
                     let stamp = before
                         .split_once("<timestamp>")
                         .and_then(|(_, rest)| rest.split_once("</timestamp>"))
                         .map(|(stamp, _)| stamp.trim());
                     let query = without_blocks(query, "<cf4-board>", "</cf4-board>");
-                    let query = without_blocks(&query, "<available_subagent_types>", "</available_subagent_types>");
-                    // Compaction writes earlier queries again with the original timestamp.
-                    if !query.is_empty() && queries.insert((stamp.map(str::to_owned), query.clone())) {
-                        entries.push(Entry { who: Who::Person, text: query, at_ms: stamp.and_then(timestamp) });
+                    let query = without_blocks(&query, CONTEXT, "</available_subagent_types>");
+                    let query = Entry { who: Who::Person, text: query, at_ms: stamp.and_then(timestamp) };
+                    // Compacted, it repeats the last query, with its time, and no other. The same text
+                    // at any other place was sent again.
+                    let last = || entries.iter().rev().find(|entry| entry.who == Who::Person);
+                    let repeated = std::mem::take(&mut compacted) && last() == Some(&query);
+                    if !repeated && !query.text.is_empty() {
+                        entries.push(query);
                     }
                 }
                 (Some("assistant"), Some("text")) if !text.trim().is_empty() => {
@@ -134,6 +145,7 @@ mod tests {
 {"role":"assistant","message":{"content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"call_2","name":"Shell","input":{"command":"echo hi"}}]}}
 {"role":"user","message":{"content":[{"type":"text","text":"<user_query>\n<cf4-board>\nupdated rules\n</cf4-board>\n</user_query>"}]}}
 {"role":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}
+{"role":"user","message":{"content":[{"type":"text","text":"<available_subagent_types>agents</available_subagent_types>"}]}}
 {"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Tuesday, Dec 29, 2026, 4:09 PM (UTC+2)</timestamp>\n<user_query>\ncheck\n</user_query>"}]}}
 {"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Tuesday, Dec 29, 2026, 4:10 PM (UTC+2)</timestamp><user_query>check</user_query>"}]}}
 {"role":"user","message":{"content":[{"type":"text","text":"<user_query>one <cf4-board>hidden</cf4-board>two<available_subagent_types>agents</available_subagent_types></user_query>"}]}}
@@ -154,6 +166,67 @@ mod tests {
         assert_eq!(Grok.record_last_used(log), None);
         assert_eq!(Grok.record_refusal(log), None);
         assert_eq!(Grok.record_turn_error(log), None);
+    }
+
+    /// What a transcript of `turns` shows of the user and the agent. `agent:` begins a reply, `board:` an
+    /// answer of a Stop hook's, and `context` is Grok's own text, as it writes one again compacted.
+    fn shown(turns: &[&str], stamp: &str) -> Vec<String> {
+        let log = turns
+            .iter()
+            .map(|word| {
+                let query = |text: &str| ("user", format!("{stamp}\n<user_query>\n{text}\n</user_query>"));
+                let (role, text) = if *word == "context" {
+                    ("user", format!("<system>words</system>\n{CONTEXT}\nagents\n</available_subagent_types>"))
+                } else if let Some(reply) = word.strip_prefix("agent:") {
+                    ("assistant", reply.to_owned())
+                } else if let Some(rules) = word.strip_prefix("board:") {
+                    query(&format!("<cf4-board>\n{rules}\n</cf4-board>"))
+                } else {
+                    query(word)
+                };
+                serde_json::json!({"role":role,"message":{"content":[{"type":"text","text":text}]}}).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Grok.record_entries(&log).into_iter().map(|entry| entry.text).collect()
+    }
+
+    const STAMPS: [&str; 2] = ["", "<timestamp>Tuesday, Dec 29, 2026, 4:09 PM (UTC+2)</timestamp>"];
+
+    #[test]
+    fn identical_replies_are_genuine_with_or_without_a_time() {
+        for stamp in STAMPS {
+            let turns = ["yes", "agent:More?", "yes", "agent:Continue?", "yes", "yes"];
+            assert_eq!(shown(&turns, stamp), ["yes", "More?", "yes", "Continue?", "yes", "yes"], "{stamp}");
+        }
+    }
+
+    /// As 2.0.31 writes it: its own context, the last query again, then what the user sends next, which
+    /// may be the same words in the same minute.
+    #[test]
+    fn a_compacted_session_repeats_its_last_query_alone_and_keeps_every_reply() {
+        let before = ["start", "agent:More?", "yes", "agent:Again?", "yes", "agent:Done."];
+        let kept = ["start", "More?", "yes", "Again?", "yes", "Done."];
+        for stamp in STAMPS {
+            for (after, shows) in [
+                (&["context", "yes"][..], &[][..]),
+                (&["context", "yes", "next", "agent:Ready."], &["next", "Ready."]),
+                (&["context", "yes", "yes", "agent:Ready."], &["yes", "Ready."]),
+                (&["context", "yes", "next", "last", "agent:Ready."], &["next", "last", "Ready."]),
+                (&["context", "yes", "yes", "agent:Ready.", "context", "yes", "yes"], &["yes", "Ready.", "yes"]),
+                // No repeat of the last query is none of the user's earlier ones either.
+                (&["context", "start", "yes"], &["start", "yes"]),
+                // The last query was a hook's answer, which is shown nowhere: the reply after it is new.
+                (&["board:rules", "agent:Read.", "context", "board:rules", "yes"], &["Read.", "yes"]),
+            ] {
+                assert_eq!(shown(&[&before, after].concat(), stamp), [&kept, shows].concat(), "{stamp} {after:?}");
+            }
+            // Once the agent has gone on, the same words are a new reply.
+            let gone_on = ["yes", "agent:A", "context", "agent:B", "yes", "agent:C"];
+            assert_eq!(shown(&gone_on, stamp), ["yes", "A", "B", "yes", "C"], "{stamp}");
+            // A session begins with it too.
+            assert_eq!(shown(&["context", "yes", "agent:More?", "yes"], stamp), ["yes", "More?", "yes"]);
+        }
     }
 
     #[test]

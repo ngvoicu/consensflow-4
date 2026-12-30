@@ -7,8 +7,10 @@ use super::*;
 /// How `harness` is told which one conversation to take up, where a member's own arguments
 /// have it take up the latest in its folder, or offer a pick of those there, naming none; none
 /// where they do not. By each harness's `--help`: `-c`/`--continue` takes up the latest; the
-/// `--resume` of Claude Code, Devin, Grok Build and agy (and agy's `--conversation`) names one by the id
-/// beside it, and offers a pick without one; Pi's `--resume` always offers a pick. Codex and
+/// `--resume` of Claude Code, Devin and agy (and agy's `--conversation`) names one by the id
+/// beside it, and offers a pick without one; Pi's `--resume` always offers a pick. Grok Build's, and
+/// its `--fork`, take up the latest without one, count back from it with `-1`, and look any word that is
+/// no id up among the titles there. Codex and
 /// Muse Code, whose `-c` is a setting, read the word right after `resume` (or Codex's `fork`) as
 /// the session, unless it is `--last` or an option. What follows a bare `--` is no option.
 fn names_none(harness: &str, own_args: &[String]) -> Option<&'static str> {
@@ -33,8 +35,16 @@ fn names_none(harness: &str, own_args: &[String]) -> Option<&'static str> {
         })
     };
     match harness {
-        "claude" | "devin" | "grok" => {
-            (given(&["-c", "--continue"]) || alone(&["-r", "--resume"])).then_some("--resume <id>")
+        "claude" | "devin" => (given(&["-c", "--continue"]) || alone(&["-r", "--resume"])).then_some("--resume <id>"),
+        "grok" => {
+            let no_id = words.iter().enumerate().any(|(at, word)| {
+                let session = match *word {
+                    "-r" | "--resume" | "--fork" => Some(words.get(at + 1).copied().unwrap_or_default()),
+                    word => ["-r=", "-r", "--resume=", "--fork="].iter().find_map(|option| word.strip_prefix(option)),
+                };
+                session.is_some_and(|session| uuid::Uuid::parse_str(session).is_err())
+            });
+            (given(&["-c", "--continue"]) || no_id).then_some("--resume <id>")
         }
         "agy" => (given(&["-c", "--continue"]) || alone(&["-r", "--resume", "--conversation"]))
             .then_some("--conversation <id>"),
@@ -94,6 +104,8 @@ mod tests {
         names_none(harness, &words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>())
     }
 
+    const GROK_ID: &str = "4f1c2d3e-0000-4000-8000-000000000001";
+
     /// The forms each harness's `--help` gives for its latest conversation, or a pick of those,
     /// in its folder; and those that name one, keep none, or are no such thing at all.
     #[test]
@@ -106,7 +118,27 @@ mod tests {
             ("devin", &["--continue"]),
             ("devin", &["-r"]),
             ("grok", &["-c"]),
+            ("grok", &["--continue=true"]),
+            ("grok", &["--continue", "--fork-session"]),
+            ("grok", &["-r"]),
+            ("grok", &["--resume"]),
             ("grok", &["--resume", "--verbose"]),
+            ("grok", &["--resume="]),
+            ("grok", &["--resume=-1"]),
+            ("grok", &["--resume", "-1"]),
+            ("grok", &["--resume", "2"]),
+            ("grok", &["-r=-1"]),
+            ("grok", &["-r", "-1"]),
+            ("grok", &["-r-1"]),
+            ("grok", &["-rTITLE"]),
+            ("grok", &["-rfix=login"]),
+            ("grok", &["--fork"]),
+            ("grok", &["--fork", "--verbose"]),
+            ("grok", &["--fork="]),
+            ("grok", &["--fork=-1"]),
+            ("grok", &["--fork", "-1"]),
+            ("grok", &["--fork", "fix-login-bug"]),
+            ("grok", &["--resume", GROK_ID, "--fork"]),
             ("agy", &["-c", "--mode", "plan"]),
             ("agy", &["--resume"]),
             ("pi", &["-c"]),
@@ -132,7 +164,14 @@ mod tests {
             ("claude", &["--continued"]),
             ("claude", &[]),
             ("devin", &["-r", "four-fall"]),
-            ("grok", &["--resume", "4f1c2d3e"]),
+            ("grok", &["--resume", GROK_ID]),
+            ("grok", &["--resume", GROK_ID, "--fork-session"]),
+            ("grok", &["-r=4f1c2d3e-0000-4000-8000-000000000001"]),
+            ("grok", &["-r4f1c2d3e-0000-4000-8000-000000000001"]),
+            ("grok", &["--fork", GROK_ID]),
+            ("grok", &["--fork=4f1c2d3e-0000-4000-8000-000000000001"]),
+            ("grok", &["--session-id", GROK_ID]),
+            ("grok", &["--", "--resume"]),
             ("agy", &["--conversation", "x"]),
             ("agy", &["-r", "x"]),
             ("pi", &["--session", "x"]),

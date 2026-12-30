@@ -353,6 +353,9 @@ struct LivePane {
     named_by_its_record: Option<(Option<i64>, String)>,
     /// The session its hooks name, where its record names its conversation.
     hook_session: HookSession,
+    /// The Grok conversation it was started to take up, until it is heard to be in that or begins a turn
+    /// ([`Self::resume_missed`]).
+    expected_resume_id: Option<String>,
     /// Epoch milliseconds when this terminal was spawned (bounds read-only session discovery).
     launched_at_ms: EpochMs,
     /// The folder its launch wrote its own files in ([`BoardRuntime::launch_dir_for_start`]):
@@ -603,12 +606,33 @@ impl LivePane {
             }
             return None;
         }
+        if self.resume_missed(session) {
+            return None;
+        }
         self.telling.session(session);
         let to_keep = self.finish_session_heard(session, None);
         if !self.telling.thread_fresh() {
             self.proof_conn = None;
         }
         to_keep
+    }
+
+    /// Whether `session` is only what Grok Build began behind the picker it opens where it cannot take up
+    /// the conversation it was started on (2.0.31). That conversation stays the one to come back to, and
+    /// nothing is typed into the picker. A turn begun there, or another session picked in it, is the
+    /// person's choice, and is heard as any other.
+    fn resume_missed(&mut self, session: &str) -> bool {
+        let known = self.telling.known_session();
+        let missed = self.expected_resume_id.as_deref().is_some_and(|expected| expected != session)
+            && !self.telling.turn_seen()
+            && known.is_none_or(|known| known == session);
+        if !missed {
+            self.expected_resume_id = None;
+        } else if known.is_none() {
+            self.telling.session(session);
+            self.telling.screen_opened();
+        }
+        missed
     }
 
     /// The new conversation it was started on, where it is still to be written down: once, and

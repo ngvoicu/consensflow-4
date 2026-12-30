@@ -83,6 +83,9 @@ class Scripted(unittest.TestCase):
         self.script.careless.add("MARK-1")
         self.assertIsNone(self.script(turn(*asked)))
 
+    def test_the_tools_a_turn_is_offered_are_named(self):
+        self.assertEqual(script.tools({"tools": [{"function": {"name": "Shell"}}]}), {"Shell"})
+
     def test_only_a_turn_of_the_member_with_the_rule_is_refused(self):
         self.script.refused["RULE-1"] = provider.Refusal("no more")
         self.assertEqual(self.script(turn(person("RULE-1"))), "no more")

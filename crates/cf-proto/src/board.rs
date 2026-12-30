@@ -841,6 +841,11 @@ pub struct TerminalView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub launch_warning: Option<String>,
+    /// The harness that runs in it, which its member's change to another leaves as it is until it is
+    /// started again: what its keys are for. As [`MemberView::harness`], only the person is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -4186,6 +4191,7 @@ pub(crate) mod tests {
             status: None,
             held: None,
             launch_warning: None,
+            harness: None,
         };
         let mut wire = json!({"task": "T-9", "paneId": "pane-9", "running": true, "status": null, "held": null});
         assert_eq!(to_value(&terminal).unwrap(), wire);
@@ -4193,7 +4199,12 @@ pub(crate) mod tests {
         wire["launchWarning"] = json!("No hooks.");
         let warned = TerminalView { launch_warning: Some("No hooks.".to_owned()), ..terminal };
         assert_eq!(to_value(&warned).unwrap(), wire);
-        assert_eq!(from_value::<TerminalView>(wire).unwrap(), warned);
+        assert_eq!(from_value::<TerminalView>(wire.clone()).unwrap(), warned);
+        // What runs in it, where the host says it.
+        wire["harness"] = json!("grok");
+        let of_grok = TerminalView { harness: Some("grok".to_owned()), ..warned };
+        assert_eq!(to_value(&of_grok).unwrap(), wire);
+        assert_eq!(from_value::<TerminalView>(wire).unwrap(), of_grok);
         assert!(!TerminalView::decl(&config).contains("movingTo"));
         assert!(!PendingSwitchView::decl(&config).contains("swap"));
     }

@@ -31,6 +31,7 @@ pub mod quota;
 pub mod record;
 pub mod scan;
 pub mod session_role;
+mod shell_line;
 
 pub use access::{AccessProbe, AccessRequest};
 pub use agy::Agy;
@@ -1159,6 +1160,9 @@ mod tests {
                     ("-s one --debug", "--debug"),
                     ("--session-id two --debug", "--debug"),
                     ("--fork another -c --continue --quiet", "--quiet"),
+                    ("-rprevious --debug", "--debug"),
+                    ("-r-1 --debug", "--debug"),
+                    ("--debug -sone word", "--debug word"),
                 ],
             ),
             (

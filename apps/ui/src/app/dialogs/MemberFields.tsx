@@ -15,7 +15,7 @@ import {
   type TakingRole,
   TIERS,
 } from "../projectForms";
-import { harnessName } from "../words";
+import { GROK_BILLING_NOTE, harnessName } from "../words";
 
 /** Each harness's models as the dialog read them, and a Refresh of one. */
 export type Models = ReturnType<typeof useModels>;
@@ -389,6 +389,7 @@ export function MemberFields({
         </select>
       </label>
       {argsLine}
+      {draft.harness === "grok" ? <p className="dialog-help">{GROK_BILLING_NOTE}</p> : null}
       {allowSessionId && continuesOutsideSessions(draft.harness) ? (() => {
         const sessionInputId = `${idPrefix}-session-id`;
         const sessionHintId = `${idPrefix}-session-hint`;

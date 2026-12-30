@@ -225,6 +225,11 @@ impl BoardRuntime {
             })
             .collect();
         let launch_warning = |key: PaneKey| self.slots().get(&key)?.live.as_ref()?.launch_warning.clone();
+        // One that is over is said to be what it would be started on.
+        let harness_of = |key: PaneKey| {
+            let runs = self.slots().get(&key).and_then(|slot| Some(slot.live.as_ref()?.started_on.0.clone()));
+            runs.unwrap_or_else(|| self.member_at(member, key).harness)
+        };
         let own_warning = launch_warning(own_key);
         let (pane_id, running, status, held) = shown
             .first()
@@ -243,6 +248,7 @@ impl BoardRuntime {
                     status: shown.status,
                     held,
                     launch_warning: launch_warning(key),
+                    harness: Some(harness_of(key)),
                 })
             })
             .collect();
@@ -770,8 +776,8 @@ fn scope_status(status: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
 }
 
 fn scope_terminal(terminal: TerminalView) -> TerminalView {
-    let TerminalView { task, pane_id, running, status, held, launch_warning: _ } = terminal;
-    TerminalView { task, pane_id, running, status: status.map(scope_status), held, launch_warning: None }
+    let TerminalView { task, pane_id, running, status, held, launch_warning: _, harness: _ } = terminal;
+    TerminalView { task, pane_id, running, status: status.map(scope_status), held, launch_warning: None, harness: None }
 }
 
 fn scope_member(member: MemberView) -> MemberView {
@@ -1641,6 +1647,30 @@ mod tests {
         }
     }
 
+    /// A terminal keeps the harness it was started on, whatever its member is on by now. One that is over
+    /// is said to be on what it would be started on.
+    #[tokio::test]
+    async fn a_terminal_says_which_harness_runs_in_it() {
+        let team = Team::new();
+        for (name, role) in [("w1", MemberRole::Worker), ("c1", MemberRole::Counsel)] {
+            let member = team.member(name, role);
+            let key = if name == "w1" { team.task(&member) } else { PaneKey::own(member.id) };
+            let shown = |viewer| {
+                let view = team.view(&member, viewer);
+                (view.harness, view.terminals.into_iter().map(|one| (one.running, one.harness)).collect::<Vec<_>>())
+            };
+            let pane = team.pane("at work");
+            let mut live = run(pane.pane_id());
+            live.started_on.0 = "grok".to_owned();
+            team.rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            assert_eq!(shown(Viewer::Person), ("mock".to_owned(), vec![(true, Some("grok".to_owned()))]), "{name}");
+
+            let ended_pane = Some(team.ended("its last").await.pane_id().to_owned());
+            team.rt.slots().insert(key, TerminalSlot { ended_pane, ..Default::default() });
+            assert_eq!(shown(Viewer::Person).1, [(false, Some("mock".to_owned()))], "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn quota_and_model_details_are_private_in_replayed_replies() {
         let team = Team::new();
@@ -1672,6 +1702,7 @@ mod tests {
             status: shown.status.clone(),
             held: None,
             launch_warning: Some(secret.into()),
+            harness: Some(secret.into()),
         });
         board.tasks[0].slot_wait = Some(cf_proto::SlotWait::QuotaThreshold { member: worker.name.clone() });
         let reply = BoardReply::Board { board };

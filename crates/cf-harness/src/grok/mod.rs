@@ -24,7 +24,11 @@ const FLAGS: &[Flag] = &[
     Flag { flag: "--session-id <id>", why: "start on the name the board assigned" },
     Flag { flag: "--resume <id>", why: "take up this member's previous session" },
     Flag { flag: "--rules <brief>", why: "give each new session the role brief and the member's own rules" },
-    Flag { flag: "--disallowed-tools AskQuestion", why: "keep questions on the board for tasks" },
+    Flag { flag: "--no-plan", why: "keep unattended tasks out of plan review" },
+    Flag {
+        flag: "--disallowed-tools AskQuestion,SwitchMode,CreatePlan",
+        why: "keep questions on the board and tasks out of plan mode",
+    },
     Flag { flag: "--deny MCPTool(<server>__*)", why: "exclude competing browser tools for this launch" },
     Flag { flag: "TERM_PROGRAM=ConsensFlow4", why: "identify the terminal to Grok" },
     Flag { flag: "GROK_DISABLE_AUTOUPDATER=1", why: "disable automatic updates for this run" },
@@ -38,6 +42,48 @@ const FLAGS: &[Flag] = &[
     Flag { flag: "REX_SESSION=cf4", why: "enable program status on Windows" },
     #[cfg(windows)]
     Flag { flag: "REX_BLOCK=cf4", why: "enable program status on Windows" },
+];
+
+// An option's value is not a startup prompt. Include Grok's compatibility aliases.
+const TAKES_A_VALUE: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--agents",
+    "--allow",
+    "--allowedTools",
+    "--allowed-tools",
+    "--cwd",
+    "--debug-file",
+    "--deny",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--fork",
+    "--json-schema",
+    "--leader-socket",
+    "-m",
+    "--model",
+    "--max-turns",
+    "--output-format",
+    "--permission-mode",
+    "--plugin-dir",
+    "--prompt-file",
+    "--prompt-json",
+    "-r",
+    "--resume",
+    "--reasoning-effort",
+    "--effort",
+    "--rules",
+    "-s",
+    "--session-id",
+    "--sandbox",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--system-prompt-override",
+    "--tools",
+    "-w",
+    "--worktree",
+    "--worktree-ref",
+    "--ref",
 ];
 
 pub struct Grok;
@@ -128,6 +174,7 @@ impl Harness for Grok {
     fn conversation_flags(&self) -> ConversationFlags {
         ConversationFlags {
             named: &["-r", "--resume", "-s", "--session-id", "--fork"],
+            attached: &["-r", "-s"],
             flags: &["-c", "--continue", "--fork-session"],
             ..Default::default()
         }
@@ -141,7 +188,8 @@ impl Harness for Grok {
             fixed: Options {
                 // A pick without a value survives own_pick. Never pass it on, even
                 // when a later argument (such as the role prompt) could supply one.
-                optional: &["--permission-mode", "-m", "--model", "--effort", "--reasoning-effort"],
+                valued: &["--cwd"],
+                optional: &["--permission-mode", "-m", "--model", "--effort", "--reasoning-effort", "-p", "--single"],
                 flags: &["--trust", "--always-approve", "--yolo", "--no-leader", "--no-auto-update"],
                 ..Default::default()
             },
@@ -157,7 +205,17 @@ impl Harness for Grok {
     fn launch_with_capabilities(&self, member: &MemberLaunch<'_>, caps: &LaunchCapabilities) -> LaunchSpec {
         let flags = self.pick_flags();
         let own = self.own_pick(member.args);
-        let (their_rules, own_args) = pick::take_out(&flags, &flags.merged, &self.drop_fixed(&own.rest));
+        let (their_rules, mut own_args) = pick::take_out(&flags, &flags.merged, &self.drop_fixed(&own.rest));
+        // Also remove a dangling --cwd and the attached -pPROMPT spelling.
+        // On tasks we supply --no-plan once, even if the member included it.
+        let mut options = true;
+        own_args.retain(|arg| {
+            options &= arg != "--";
+            !options
+                || !(arg == "--cwd"
+                    || arg.starts_with("-p")
+                    || (member.board_only_ask && crate::is_option(arg, "--no-plan")))
+        });
         let mut env = member.agent_env.to_vec();
         add_environment(
             &mut env,
@@ -195,12 +253,17 @@ impl Harness for Grok {
             .join("\n\n");
         let rules_at = args.len();
         if member.board_only_ask {
-            args.extend(["--disallowed-tools".to_owned(), "AskQuestion".to_owned()]);
+            args.extend(["--no-plan", "--disallowed-tools", "AskQuestion,SwitchMode,CreatePlan"].map(str::to_owned));
         }
         for server in caps.grok.deny_servers.iter().collect::<BTreeSet<_>>() {
-            args.extend(["--deny".to_owned(), format!("MCPTool({server}__*)")]);
+            let escaped = server.replace('\\', "\\\\").replace(')', "\\)");
+            args.extend(["--deny".to_owned(), format!("MCPTool({escaped}__*)")]);
         }
-        let boot = member.role_boot.filter(|_| !resumed && !crate::may_hold_a_prompt(&own_args, &["--plugin-dir"]));
+        let boot = member.role_boot.filter(|_| {
+            !resumed
+                && !crate::any_option(&own_args, &["--prompt-file", "--prompt-json"])
+                && !crate::may_hold_a_prompt(&own_args, TAKES_A_VALUE)
+        });
         args.extend(own_args);
         let with_rules = crate::argv_bytes(self.program(), &args) + "--rules".len() + rules.len() + 2;
         // `cmd.exe` cannot carry a text of several lines to a batch file.
@@ -210,7 +273,7 @@ impl Harness for Grok {
         }
         let briefed = fits && !member.role_brief.is_empty() && !resumed;
         if let Some(line) = boot.filter(|_| !briefed) {
-            args.push(line.to_owned());
+            args.extend(["--".to_owned(), line.to_owned()]);
         }
         LaunchSpec {
             program: self.program().to_owned(),
@@ -226,6 +289,39 @@ impl Harness for Grok {
 }
 
 fn add_environment(env: &mut Vec<(String, String)>, model: Option<&str>, effort: Option<&str>, windows: bool) {
+    let same_key = |a: &str, b: &str| if windows { a.eq_ignore_ascii_case(b) } else { a == b };
+    let config = (model.is_some() || effort.is_some()).then(|| {
+        let mut config = env
+            .iter()
+            .rev()
+            .find(|(key, _)| same_key(key, "GROK_CONFIG"))
+            .and_then(|(_, value)| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).ok())
+            .unwrap_or_default();
+        let models = config.entry("models").or_insert(serde_json::Value::Null);
+        if !models.is_object() {
+            *models = serde_json::json!({});
+        }
+        if let Some(model) = model {
+            models["default"] = model.into();
+        }
+        if let Some(effort) = effort {
+            models["default_reasoning_effort"] = effort.into();
+        }
+        serde_json::Value::Object(config).to_string()
+    });
+
+    // Keep the first position of a key and the last value, as on launch.
+    let inherited = std::mem::take(env);
+    let mut set = |key: String, value: String| {
+        if let Some(pair) = env.iter_mut().find(|(name, _)| same_key(name, &key)) {
+            *pair = (key, value);
+        } else {
+            env.push((key, value));
+        }
+    };
+    for (key, value) in inherited {
+        set(key, value);
+    }
     for (name, value) in [
         ("TERM_PROGRAM", "ConsensFlow4"),
         ("GROK_DISABLE_AUTOUPDATER", "1"),
@@ -233,27 +329,20 @@ fn add_environment(env: &mut Vec<(String, String)>, model: Option<&str>, effort:
         ("GROK_MEMORY", "0"),
         ("GROK_PROMPT_SUGGESTIONS", "0"),
     ] {
-        env.push((name.to_owned(), value.to_owned()));
+        set(name.to_owned(), value.to_owned());
     }
     for vendor in ["CLAUDE", "CURSOR"] {
         for feature in ["HOOKS", "MCPS", "SKILLS", "RULES", "AGENTS"] {
-            env.push((format!("GROK_{vendor}_{feature}_ENABLED"), "0".to_owned()));
+            set(format!("GROK_{vendor}_{feature}_ENABLED"), "0".to_owned());
         }
     }
     if windows {
         for name in ["REX_SESSION", "REX_BLOCK"] {
-            env.push((name.to_owned(), "cf4".to_owned()));
+            set(name.to_owned(), "cf4".to_owned());
         }
     }
-    let mut models = serde_json::Map::new();
-    if let Some(model) = model {
-        models.insert("default".to_owned(), model.into());
-    }
-    if let Some(effort) = effort {
-        models.insert("default_reasoning_effort".to_owned(), effort.into());
-    }
-    if !models.is_empty() {
-        env.push(("GROK_CONFIG".to_owned(), serde_json::json!({ "models": models }).to_string()));
+    if let Some(value) = config {
+        set("GROK_CONFIG".to_owned(), value);
     }
 }
 
@@ -323,7 +412,7 @@ mod tests {
                     "role\n\nfirst\n\nsecond",
                 ];
                 if !pre_turn {
-                    expected.extend(["--disallowed-tools", "AskQuestion"]);
+                    expected.extend(["--no-plan", "--disallowed-tools", "AskQuestion,SwitchMode,CreatePlan"]);
                 }
                 expected.push("--verbose");
                 assert_eq!(spec.args, expected);
@@ -352,6 +441,70 @@ mod tests {
             &spec.args[spec.args.len() - 5..],
             ["--deny", "MCPTool(a__*)", "--deny", "MCPTool(z__*)", "--verbose"]
         );
+    }
+
+    #[test]
+    fn deny_rules_escape_backslashes_and_closing_parentheses() {
+        let mut caps = LaunchCapabilities::default();
+        caps.grok.deny_servers.push(r"team\web)tool".to_owned());
+        let spec = Grok.launch_with_capabilities(&member_launch(&[], false), &caps);
+        assert!(spec.args.windows(2).any(|pair| pair == ["--deny", r"MCPTool(team\\web\)tool__*)"]));
+    }
+
+    #[test]
+    fn custom_options_cannot_move_the_terminal_or_force_single_turn_mode() {
+        let plain = Grok.launch(&member_launch(&[], false));
+        for line in [
+            "--cwd /elsewhere",
+            "--cwd=/elsewhere",
+            "--cwd",
+            "-p",
+            "-p hi",
+            "-p=hi",
+            "-phi",
+            "--single",
+            "--single hi",
+            "--single=hi",
+        ] {
+            let args = line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(Grok.launch(&member_launch(&args, false)).args, plain.args, "{line}");
+        }
+        let args = ["--", "--cwd", "folder", "-p", "--single"].map(str::to_owned);
+        assert!(Grok.launch(&member_launch(&args, false)).args.ends_with(&args));
+        let own = ["--no-plan".to_owned()];
+        for task in [true, false] {
+            let spec = Grok.launch(&member_launch(&own, task));
+            assert_eq!(spec.args.iter().filter(|arg| *arg == "--no-plan").count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_boot_line_follows_valued_options_and_never_joins_an_existing_prompt() {
+        let boot = "--read your role";
+        let launch = |words: &[&str]| {
+            let args = words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            Grok.launch(&MemberLaunch { role_boot: Some(boot), ..member_launch(&args, false) })
+        };
+        for args in [
+            &["--max-turns", "5", "--add-dir", "/tmp"][..],
+            &["--max-turns=5", "--debug-file", "log", "--verbose"],
+            &["--agent", "a", "--tools", "Shell", "--ref", "main"],
+            &["--cwd", "/tmp", "--single"],
+            &[],
+        ] {
+            let spec = launch(args);
+            assert_eq!(&spec.args[spec.args.len() - 2..], ["--", boot], "{args:?}");
+        }
+        for args in [
+            &["--prompt-file", "input.txt"][..],
+            &["--prompt-file=input.txt"],
+            &["--prompt-json", "[]"],
+            &["--prompt-json=[]"],
+            &["--max-turns", "5", "hello"],
+            &["--", "hello"],
+        ] {
+            assert!(!launch(args).starts_on(boot), "{args:?}");
+        }
     }
 
     #[test]
@@ -400,6 +553,56 @@ mod tests {
         for key in ["REX_SESSION", "REX_BLOCK"] {
             assert!(env.contains(&(key.to_owned(), "cf4".to_owned())));
         }
+    }
+
+    #[test]
+    fn the_launch_environment_keeps_unrelated_config_and_one_value_per_key() {
+        let mut env = [
+            ("TERM_PROGRAM", "parent"),
+            ("GROK_CONFIG", r#"{"models":{"default":"old","other":42},"features":{"extra":true}}"#),
+            ("GROK_MEMORY", "1"),
+            ("GROK_MEMORY", "1"),
+            ("GROK_CURSOR_MCPS_ENABLED", "1"),
+            ("EXTRA", "first"),
+            ("EXTRA", "last"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .to_vec();
+        add_environment(&mut env, Some("new"), Some("high"), false);
+        assert_eq!(env.iter().map(|(key, _)| key).collect::<BTreeSet<_>>().len(), env.len());
+        assert_eq!(env[0], ("TERM_PROGRAM".into(), "ConsensFlow4".into()));
+        assert_eq!(env[1].0, "GROK_CONFIG");
+        assert_eq!(env[2].1, "0");
+        assert_eq!(env[3].1, "0");
+        assert_eq!(env[4], ("EXTRA".into(), "last".into()));
+        assert_eq!(
+            config(&env),
+            Some(json!({
+                "models":{"default":"new","default_reasoning_effort":"high","other":42},
+                "features":{"extra":true}
+            }))
+        );
+        add_environment(&mut env, None, Some("low"), false);
+        let settings = config(&env).unwrap();
+        assert_eq!(settings["models"]["default"], "new");
+        assert_eq!(settings["models"]["default_reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn non_object_config_and_models_are_replaced_without_losing_other_settings() {
+        for bad in ["broken", "null", "[]", "false"] {
+            let mut env = vec![("GROK_CONFIG".into(), bad.to_owned())];
+            add_environment(&mut env, Some("new"), None, false);
+            assert_eq!(config(&env), Some(json!({"models":{"default":"new"}})));
+        }
+        let mut env = vec![
+            ("grok_config".into(), r#"{"models":false,"tools":["Shell"]}"#.into()),
+            ("rex_session".into(), "old".into()),
+        ];
+        add_environment(&mut env, Some("new"), None, true);
+        assert_eq!(config(&env), Some(json!({"models":{"default":"new"},"tools":["Shell"]})));
+        assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("GROK_CONFIG")).count(), 1);
+        assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("REX_SESSION")).count(), 1);
     }
 
     /// On Windows npm starts it through `grok.cmd`: a new session there is asked to read its role.

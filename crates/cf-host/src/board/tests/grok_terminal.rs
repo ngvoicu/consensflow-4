@@ -1,6 +1,7 @@
 //! What the board types into Grok Build's terminal, and when it does not: in an error, where a card may
-//! take the keys for its options, and in a screen the person's command opened. The terminal is one the
-//! board started, on a program that reports what is typed to it and keeps every other line.
+//! take the keys for its options, in a screen the person's command opened, and in the picker it opens
+//! itself where it cannot take its conversation up. The terminal is one the board started, on a program
+//! that reports what is typed to it and keeps every other line.
 
 use cf_harness::record::{Refusal, Refused};
 
@@ -10,10 +11,15 @@ use super::*;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
+const OLD: &str = "4f1c2d3e-0000-4000-8000-000000000001";
+const NEW: &str = "4f1c2d3e-0000-4000-8000-000000000002";
+const PICKED: &str = "4f1c2d3e-0000-4000-8000-000000000003";
+
 /// `as_it` of what the board asks of its adapter; a program of the test's in its terminal.
 struct StandIn {
     as_it: Arc<dyn Harness>,
     kept: PathBuf,
+    conversation: Named,
 }
 
 impl Harness for StandIn {
@@ -33,8 +39,17 @@ impl Harness for StandIn {
         self.as_it.no_screen_commands()
     }
 
+    fn record_at(
+        &self,
+        place: &cf_harness::record::RecordPlace<'_>,
+        name: &str,
+    ) -> Result<cf_harness::record::RecordAt, String> {
+        self.as_it.record_at(place, name)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let script = r#"/bin/stty -echo
+            printf '%s' "$GROK_CONFIG" > "${0%.*}.config"
             printf 'started\n' >> "$0"
             printf '\033]7501;state=idle\007'
             while IFS= read -r line; do
@@ -47,6 +62,8 @@ impl Harness for StandIn {
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned(), self.kept.to_string_lossy().into_owned()],
             status: StatusSource { settle_ms: 0, first_turn_within_ms: 0, passive_permission_block: None },
+            conversation: self.conversation,
+            env: self.as_it.launch(member).env,
             ..MockHarness(self.id()).launch(member)
         }
     }
@@ -63,13 +80,39 @@ struct Terminal {
 
 impl Terminal {
     async fn started(as_it: Arc<dyn Harness>) -> Self {
+        Self::started_after(as_it, Named::NotKept, |_, _| {}).await
+    }
+
+    /// A Chief whose last conversation was `OLD`, of which these are left in Grok's home.
+    async fn started_on_old(transcript: bool, session: bool) -> Self {
+        Self::started_after(Arc::new(cf_harness::Grok), Named::AsAsked, |home, write_down| {
+            let grok = home.join(".grok/agent-host");
+            if transcript {
+                let folder = grok.join("projects/p/agent-transcripts").join(OLD);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(format!("{OLD}.jsonl")), "{}").unwrap();
+            }
+            if session {
+                std::fs::create_dir_all(grok.join("sessions").join(OLD)).unwrap();
+            }
+            write_down(OLD);
+        })
+        .await
+    }
+
+    async fn started_after(
+        as_it: Arc<dyn Harness>,
+        conversation: Named,
+        before: impl FnOnce(&Path, &dyn Fn(&str)),
+    ) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let kept = tmp.path().join("kept.txt");
         let id = as_it.id();
-        let harness = StandIn { as_it, kept: kept.clone() };
+        let harness = StandIn { as_it, kept: kept.clone(), conversation };
         let rt = make_runtime_with(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(harness)]);
         let project = project_of(&rt, tmp.path(), "p");
         let chief = member_on(&rt, &project, "chief", MemberRole::Chief, id, None);
+        before(tmp.path(), &|name| rt.board.ledger().conversation_set(chief.id, None, id, name, 1).unwrap());
         rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
         for waiting in rt.board.ledger().unread_for_member(chief.id).unwrap() {
             rt.board.ledger().mark_read(&[waiting.id], 1).unwrap();
@@ -78,6 +121,30 @@ impl Terminal {
         terminal.until("its prompt", |t| t.live(|live| live.telling.idle_seen())).await;
         terminal.mail();
         terminal
+    }
+
+    /// Its harness's hook names the session it is in.
+    fn hook_names(&self, session: &str) {
+        let grant = self.live(|live| live.grant.clone());
+        self.rt.handle(Some(&grant), None, Some(session), None, BoardCall::Started).unwrap();
+    }
+
+    /// Waits until what woke the board so far is past.
+    async fn nothing_wakes_the_board(&self) {
+        while tokio::time::timeout(Duration::from_millis(200), self.rt.wake.notified()).await.is_ok() {}
+    }
+
+    /// Whether the board was asked to look at its terminals since it last was: `Notify` keeps one.
+    fn woke_the_board(&self) -> bool {
+        std::pin::pin!(self.rt.wake.notified()).as_mut().enable()
+    }
+
+    /// The conversation it would be started on again, and those before it.
+    fn conversations(&self) -> (Option<String>, Vec<String>) {
+        let ledger = self.rt.board.ledger();
+        let now = ledger.conversation_of(self.key.member, None).unwrap().map(|(_, name)| name);
+        let before = ledger.earlier_conversations(self.key.member).unwrap();
+        (now, before.into_iter().filter_map(|one| one.name).collect())
     }
 
     fn mail(&self) {
@@ -316,5 +383,132 @@ async fn a_message_does_not_restart_a_grok_terminal_after_new_in_an_error() {
         t.rt.deliver();
         assert_eq!(t.pane_id(), ran_on, "{command}: terminal should stay open");
         assert_eq!(t.entered(), [2], "{command}: nothing typed in Error");
+    }
+}
+
+/// Its transcript alone is not what `--resume` opens: without the session beside it, a new conversation
+/// is begun and the one before kept for the history.
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_is_resumed_only_where_it_still_has_the_session() {
+    for (transcript, session) in [(true, true), (true, false), (false, true), (false, false)] {
+        let t = Terminal::started_on_old(transcript, session).await;
+        let resumed = transcript && session;
+        let took_up = t.live(|live| live.took_up.as_ref().map(|old| old.name.clone()));
+        assert_eq!(took_up.as_deref(), resumed.then_some(OLD), "{transcript} {session}");
+        assert_eq!(t.live(|live| live.expected_resume_id.clone()), took_up);
+        assert_eq!(t.conversations().0.as_deref() == Some(OLD), resumed, "{transcript} {session}");
+        // One it cannot take up is waited for by nobody: its first message is typed at once.
+        t.passes(t.now(), &[0, 300]);
+        t.is_entered(&[usize::from(!resumed)]).await;
+    }
+}
+
+/// Grok reports idle before it is known whether it took its conversation up. Where the session it then
+/// names is another, a picker is open on it: the conversation stays the one to come back to, and
+/// nothing is typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_typed_into_the_picker_of_a_resume_that_missed() {
+    let t = Terminal::started_on_old(true, true).await;
+    t.passes(t.now(), &[0, 300, 5_000]);
+    assert_eq!(t.held(t.now()), Some(cf_engine::Hold::Starting));
+
+    for _ in 0..2 {
+        t.hook_names(NEW);
+        t.passes(t.now(), &[0, 300, 600_000, 600_300]);
+        assert_eq!(t.held(t.now() + 600_000), Some(cf_engine::Hold::ScreenOpen));
+        assert_eq!((t.conversations(), t.entered()), ((Some(OLD.to_owned()), Vec::new()), vec![0]));
+    }
+
+    // The person closes the picker, and so stays in the new session: it is used, and written down.
+    t.rt.write_person_input(t.pane().pane_id(), b"\x1b").unwrap();
+    t.passes(t.now() + PERSON_QUIET_MS, &[0, 300]);
+    t.is_entered(&[1]).await;
+    assert_eq!(t.conversations().0.as_deref(), Some(OLD));
+    t.reports("working", ProgramState::Working).await;
+    t.hook_names(NEW);
+    assert_eq!(t.conversations(), (Some(NEW.to_owned()), vec![OLD.to_owned()]));
+}
+
+/// A session picked there is the person's choice, and is told what waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_picked_after_a_resume_that_missed_is_the_conversation() {
+    let t = Terminal::started_on_old(true, true).await;
+    t.nothing_wakes_the_board().await;
+    t.hook_names(NEW);
+    assert!(!t.woke_the_board(), "the picker is open");
+    t.hook_names(PICKED);
+    assert!(t.woke_the_board());
+    assert_eq!(t.conversations(), (Some(PICKED.to_owned()), vec![OLD.to_owned()]));
+    t.passes(t.now(), &[0, 300]);
+    t.is_entered(&[1]).await;
+}
+
+/// On a real login Grok reports nothing after it has named the session it took up: that alone has the
+/// board look at the terminal again, long before its wait for the name runs out.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_is_typed_as_soon_as_a_resumed_grok_names_its_session() {
+    let t = Terminal::started_on_old(true, true).await;
+    t.passes(t.now(), &[0, 300]);
+    assert_eq!(t.held(t.now()), Some(cf_engine::Hold::Starting));
+    t.nothing_wakes_the_board().await;
+
+    let named = t.now();
+    t.hook_names(OLD);
+    assert!(t.woke_the_board());
+    t.passes(named, &[0, 300]);
+    t.is_entered(&[1]).await;
+    // Each later call names it too, and changes nothing.
+    t.nothing_wakes_the_board().await;
+    t.hook_names(OLD);
+    assert!(!t.woke_the_board());
+}
+
+/// Its settings of the person's own, which the host was started with, reach it, with the model and the
+/// effort of the member set in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_is_started_with_the_persons_own_settings_and_the_members_model() {
+    let own = r#"{"models":{"default":"theirs","web_search":"theirs-too"},"ui":{"theme":"dark"}}"#;
+    for (model, models) in [
+        (None, serde_json::json!({"default": "theirs", "web_search": "theirs-too"})),
+        (Some("grok-4.7"), serde_json::json!({"default": "grok-4.7", "web_search": "theirs-too"})),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept.txt");
+        let grok = StandIn { as_it: Arc::new(cf_harness::Grok), kept: kept.clone(), conversation: Named::NotKept };
+        let env = Env::from_pairs([("HOME", tmp.path().to_str().unwrap()), ("GROK_CONFIG", own)]);
+        let rt = make_runtime_in(tmp.path(), Arc::new(ManualClock::at(NOW)), vec![Arc::new(grok)], env);
+        let project = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "grok", model);
+        rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        let t = Terminal { rt, project, key: PaneKey::own(chief.id), kept, _tmp: tmp };
+        t.until("its prompt", |t| t.live(|live| live.telling.idle_seen())).await;
+
+        let config = std::fs::read(t.kept.with_extension("config")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        assert_eq!(config, serde_json::json!({"models": models, "ui": {"theme": "dark"}}), "{model:?}");
+    }
+}
+
+/// Once it is heard to be in the conversation it took up it is told, and the session a `/new` begins
+/// then, also before any turn, takes that one's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_after_a_resume_that_worked_is_the_conversation() {
+    for message_first in [true, false] {
+        let t = Terminal::started_on_old(true, true).await;
+        t.hook_names(OLD);
+        assert_eq!(t.conversations(), (Some(OLD.to_owned()), Vec::new()));
+        if message_first {
+            t.passes(t.now(), &[0, 300]);
+            t.is_entered(&[1]).await;
+            t.reports("working", ProgramState::Working).await;
+            t.reports("idle", ProgramState::Idle).await;
+        }
+        t.person_types("/new");
+        t.hook_names(NEW);
+        assert_eq!(t.conversations(), (Some(NEW.to_owned()), vec![OLD.to_owned()]), "{message_first}");
+        let before = 1 + usize::from(message_first);
+        t.is_entered(&[before]).await;
+        t.passes(t.now() + PERSON_QUIET_MS, &[0, 300]);
+        t.is_entered(&[before + 1]).await;
     }
 }

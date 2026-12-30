@@ -12,8 +12,10 @@ once:
     a turn ends, after `/compact` and after `/new`;
   - again: started again, started again and then `/new`, and left by `/quit` with rules owed;
   - long: rules past what Grok takes of a hook (9,500 bytes), pointed to until they are read; and a
-    sub-agent, which is given nothing and is not taken for the Chief;
-  - task: a worker told of a message in the middle of its turn, that keeps its rules, and `/new`;
+    sub-agent, which is given nothing, is not taken for the Chief, and whose shell runs anything but
+    `cf4`;
+  - task: a worker told of a message in the middle of its turn, that keeps its rules, and `/new`; and
+    that it cannot enter the plan mode, whose plan waits for the person;
   - refused: turns the provider refuses. Grok may have a card open there that takes keys, and an Enter
     picked "Switch to Grok 4.7" in it once, which is saved in the person's own settings. The board
     types nothing into a terminal that stands in an error, and knows these for refusals: the member
@@ -369,16 +371,19 @@ def long(at):
     rule, child = word("PARENT"), word("CHILD")
     for whose, text in (("chief", "Be brief."), ("all", rule)):
         at.saves(text, whose)
-    at.stage.script.plans[child] = [ECHO]
+    at.stage.script.plans[child] = [script.shell("cf4 inbox"), ECHO]
     was = at.held("chief")
     before = len(at.requests())
     sent = at.turn("chief", [("Task", {"description": "a child", "prompt": f"{child} go on"})])
     asked = at.requests()[before:]
     childs = [script.whole(one) for one in asked if script.is_sub_agents(one)]
     at.check("a sub-agent that uses a tool is given no rules and no word of the board's",
-             len(childs) == 2 and not any(text in one for one in childs
+             len(childs) == 3 and not any(text in one for one in childs
                                           for text in (rule, script.RULES_NOW, script.READ_ROLE)), counts(childs, rule))
+    at.check("its shell is denied cf4, with the reason", came(childs, 1, script.GUARDED), counts(childs, script.GUARDED))
     of_child = [event for event in at.events(hook_event_name="PostToolUse") if event.get("subagentType")]
+    ran = [event["tool_input"].get("command") for event in of_child]
+    at.check("and runs any other command", ran == ["echo go on"] and not came(childs, 2, script.GUARDED), ran)
     now = at.held("chief")
     at.check("the host does not take its session for the Chief's",
              of_child and all(event["session_id"] != was[0] for event in of_child) and now[0] == was[0], f"{was} {now}")
@@ -418,6 +423,16 @@ def task(at):
              first in sent[0] and came(sent, 1, script.READ_ROLE) and came(sent, 2, first) and changed not in sent[-1],
              counts(sent, first, script.READ_ROLE, changed))
     at.check("the host has the task in the session /new began", at.held("w1")[0] == session, at.held("w1"))
+
+    # `CreatePlan` is offered only once `SwitchMode` has entered the plan mode.
+    to_plan = ("SwitchMode", {"target_mode_id": "plan", "explanation": "to plan"})
+    for name, may in (("w1", False), ("chief", True)):
+        before = len(at.requests())
+        at.turn(name, [to_plan, ECHO])
+        offered = [script.tools(asked) & {"SwitchMode", "CreatePlan"} for asked in at.requests()[before:]]
+        at.check(f"{name} {'may' if may else 'cannot'} enter the plan mode and make a plan",
+                 len(offered) == 3 and offered[-1] == ({"SwitchMode", "CreatePlan"} if may else set())
+                 and (may or not any(offered)), offered)
 
 
 # As Grok's own provider was seen to say them, or as the board's other harnesses' do.

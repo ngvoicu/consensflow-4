@@ -24,4 +24,9 @@ held: string | null,
 /**
  * As [`MemberView::launch_warning`], of this terminal.
  */
-launchWarning?: string, };
+launchWarning?: string, 
+/**
+ * The harness that runs in it, which its member's change to another leaves as it is until it is
+ * started again: what its keys are for. As [`MemberView::harness`], only the person is told.
+ */
+harness?: string, };
