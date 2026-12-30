@@ -123,6 +123,7 @@ const RUNTIME_STATES: Record<BrowserRuntimeState, string> = {
 
 /** The states the host can put right by itself, and what the button that asks it to is called. */
 const RUNTIME_ACTS: Partial<Record<BrowserRuntimeState, string>> = {
+  ready: "Repair runtime",
   missingRuntime: "Install runtime",
   missingBrowser: "Install runtime",
   revisionMismatch: "Repair runtime",
@@ -131,7 +132,8 @@ const RUNTIME_ACTS: Partial<Record<BrowserRuntimeState, string>> = {
 
 /**
  * What would put the runtime right, where the host can do that by itself. Nothing while it is
- * ready or being installed, and nothing while something is to be installed by hand first.
+ * being installed, nothing when it needs no repair, and nothing while something is to be installed
+ * by hand first.
  */
 const runtimeAct = (runtime: BrowserRuntimeStatusView | undefined): string | undefined =>
   runtime?.canAutoProvision && runtime.manualPrerequisite === undefined ? RUNTIME_ACTS[runtime.state] : undefined;
@@ -252,9 +254,12 @@ function BrowserReadiness({
   }
   // The host's own words where they tell what the window cannot: live install step detail once the
   // host reports provisioning (hiding stale pre-install detail before the first poll answers), why
-  // an install failed, or what it found of Node.js.
+  // an install failed, why a ready runtime still offers repair (such as missing Lighthouse), or
+  // what it found of Node.js.
   const means =
-    runtime !== undefined && state === runtime.state && state !== "ready" && (state === "provisioning" || act === undefined || state === "failed")
+    runtime !== undefined &&
+    state === runtime.state &&
+    (state === "ready" ? act !== undefined : state === "provisioning" || act === undefined || state === "failed")
       ? runtime.detail
       : undefined;
   return (

@@ -106,6 +106,50 @@ fn act(session: &dyn OwnedBrowserSession, scope: u64, action: BrowserAction) -> 
 }
 
 #[test]
+fn diagnostic_init_loads_playwright_but_only_the_lighthouse_check_launches_a_browser() {
+    let Some(stub) = Stub::new() else { return };
+    std::fs::write(
+        stub.home.path().join("stub_playwright.mjs"),
+        r#"import fs from "node:fs";
+const log = (event) => fs.appendFileSync(new URL("./stub.log", import.meta.url), event + "\n");
+log("loaded");
+export const chromium = {
+  async launch() {
+    log("launched");
+    return { async close() { log("closed"); } };
+  }
+};"#,
+    )
+    .unwrap();
+    let lighthouse = stub.home.path().join("browser/lighthouse/node_modules/lighthouse");
+    std::fs::create_dir_all(lighthouse.join("core")).unwrap();
+    std::fs::write(stub.home.path().join("browser/lighthouse/.cf4-lighthouse-complete"), "12.8.2").unwrap();
+    std::fs::write(lighthouse.join("package.json"), r#"{"type":"module","version":"12.8.2"}"#).unwrap();
+    std::fs::write(
+        lighthouse.join("core/index.js"),
+        "export default async () => ({ categories: { performance: { score: 0.92 } } });",
+    )
+    .unwrap();
+
+    let session = stub
+        .engine
+        .start(BrowserLaunchRequest {
+            mode: BrowserLaunchMode::Disposable,
+            session_key: "diag-test".to_owned(),
+            profile_dir: None,
+            url: None,
+        })
+        .unwrap();
+    assert_eq!(stub.log(), ["loaded"]);
+    let result =
+        session.diagnose(BrowserDiagnosticKind::LighthousePerformanceSeo, Some("https://example.test/")).unwrap();
+    assert_eq!(result.performance_score, Some(92));
+    assert_eq!(stub.log(), ["loaded", "launched", "closed"]);
+    assert_eq!(session.close(5_000).unwrap(), BrowserShutdownState::Closed);
+    assert_eq!(stub.log(), ["loaded", "launched", "closed"]);
+}
+
+#[test]
 fn when_chromium_dies_every_run_on_it_gets_a_new_one() {
     let Some(stub) = Stub::new() else { return };
     let (env, home) = (stub.env, stub.home);

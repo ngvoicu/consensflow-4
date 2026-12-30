@@ -489,7 +489,14 @@ fn collect_host_scan(
     fp_parts.push(("browser_runtime", runtime_fp));
     // Runtime state, Playwright version, Chromium revisions, and the persistent browser this host
     // signs in with, none of which the runtime files alone show.
-    fp_parts.push(("browser_runtime_status", format!("{browser_runtime:?}")));
+    // On Ready these fields describe optional Lighthouse repair. Changes to them must
+    // neither invalidate nor confer verification of the browser itself.
+    let mut runtime_identity = browser_runtime.clone();
+    if runtime_identity.state == BrowserRuntimeState::Ready {
+        runtime_identity.can_auto_provision = false;
+        runtime_identity.detail = None;
+    }
+    fp_parts.push(("browser_runtime_status", format!("{runtime_identity:?}")));
     // Include Computer Use readiness (session class, binary availability, OS permissions) AND helper
     // binary path/size/mtime/SHA-256 + manifest digest so replacing the binary immediately
     // invalidates cached `Verify` results (`[BCU-09]`, Blocker #14).
@@ -633,7 +640,7 @@ pub(crate) fn handle_request_with_desktop(
 ) -> HostResponse {
     match req {
         HostRequest::HostCapabilitiesGet => match stored_settings(board) {
-            Ok(settings) => current_view(settings, board, browser, desktop, identity, env),
+            Ok(settings) => current_view(settings, board, browser, desktop, identity, env, None),
             Err(err) => board_failed(&err),
         },
         HostRequest::HostCapabilitiesSet { browser_use, computer_use, native_memory_enabled } => {
@@ -644,7 +651,7 @@ pub(crate) fn handle_request_with_desktop(
                 };
             };
             match board.host_capabilities_set(browser_use, computer_use, native_memory_enabled) {
-                Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env),
+                Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env, None),
                 Err(err) => board_failed(&err),
             }
         }
@@ -715,9 +722,10 @@ fn current_view(
     desktop: Option<&crate::desktop::DesktopService>,
     identity: &HostIdentity,
     env: &Env,
+    installed: Option<&ProvisionLockGuard>,
 ) -> HostResponse {
     let scanned_epoch = board.map(|board| board.verified_capabilities_epoch());
-    let snapshot = collect_host_scan(board, browser, desktop, identity, env, None);
+    let snapshot = collect_host_scan(board, browser, desktop, identity, env, installed);
     let holds = |cache: &VerifiedCapabilitiesCache| {
         cache.revision == settings.revision
             && cache.config_fingerprint == snapshot.combined_fingerprint
@@ -774,6 +782,14 @@ fn verified_view(
         Verification::Provisioned(guard) => Some(guard),
     };
     let snapshot = collect_host_scan(board, browser, desktop, identity, env, installed);
+    // A requested Verify can finish while an install holds the lock. Its temporary
+    // Provisioning fingerprint must never replace a valid verification of the browser.
+    if installed.is_none() && snapshot.browser_runtime.state == BrowserRuntimeState::Provisioning {
+        let live_launched = board.map(|b| b.live_launched_capabilities()).unwrap_or_default();
+        return HostResponse::HostCapabilities {
+            view: view_of(settings, identity, env, &snapshot, None, &live_launched),
+        };
+    }
     let computer_self_test_passed = settings.computer_use == CapabilityMode::ConsensFlow
         && snapshot.computer_runtime.engine_available
         && snapshot.computer_runtime.semantic_supported
@@ -800,7 +816,7 @@ fn verified_view(
                 if !board.verified_capabilities_publish_if_epoch(since, verified) {
                     // Something newer was cached or cleared meanwhile: show the host as that says.
                     return match stored_settings(Some(board)) {
-                        Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env),
+                        Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env, None),
                         Err(err) => board_failed(&err),
                     };
                 }
@@ -811,9 +827,8 @@ fn verified_view(
     HostResponse::HostCapabilities { view }
 }
 
-/// Installs ConsensFlow's pinned browser runtime and its Chrome for Testing on this host
-/// (`m-5361` Choice B), then verifies the host as Verify does, with the disposable self-test the
-/// install ends with. A failed install never reports success and drops any earlier verification.
+/// A full browser install verifies the host with the disposable self-test and clears
+/// earlier verification on failure. Optional page checks leave the browser untouched.
 ///
 /// The provisioning lock is held from before the install until its outcome is cached or cleared:
 /// until then a second install is refused as busy and every other view shows `Provisioning`.
@@ -831,9 +846,7 @@ fn provision(
     }
 }
 
-/// What [`provision`] does while it holds the provisioning lock `guard`: installs, then caches the
-/// verification of the host as installed, or clears the cache when the install or reading the
-/// settings fails.
+/// Publish a full install's verification or show the existing verification after a repair.
 fn provision_locked(
     board: Option<&Arc<BoardRuntime>>,
     browser: &BrowserService,
@@ -849,6 +862,10 @@ fn provision_locked(
         Err(err) => Err(provision_refused(err)),
     };
     match installed {
+        // A Ready runtime skipped the self-test. Reuse only a still-valid verification.
+        Ok((settings, _)) if guard.repair_only() => {
+            current_view(settings, board, browser, desktop, identity, env, Some(guard))
+        }
         Ok((settings, self_test)) => verified_view(
             settings,
             HostServices { board, browser, desktop, identity, env },
@@ -3076,6 +3093,7 @@ if [ "$2" = "install" ]; then
   chmod 755 "$target"
   exit 0
 fi
+printf 'init\n' >> "$CF4_BROWSER_ROOT/adapter-starts"
 while IFS= read -r line; do
   id=${{line#*\"id\":}}
   id=${{id%%[!0-9]*}}
@@ -3095,8 +3113,8 @@ done
             )
         }
 
-        /// A stand-in `npm` that records its arguments in `tools/npm-args.txt` and copies a stub
-        /// `playwright-core` under its `--prefix`. With `gate`, it first touches the `started` file
+        /// A stand-in `npm` that records its arguments in `tools/npm-args.txt` and installs each stub
+        /// under its `--prefix`. With `gate`, it first touches the `started` file
         /// and waits (at most 10 s) for the `release` file.
         fn npm(&self, gate: Option<(&Path, &Path)>) -> PathBuf {
             let template = self.path("playwright-core-template");
@@ -3113,13 +3131,19 @@ done
                 "npm",
                 &format!(
                     r##"#!/bin/sh
-printf '%s\n' "$@" > '{log}'
+printf '%s\n' "$@" >> '{log}'
 {wait}prefix=""
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "--prefix" ]; then prefix="$arg"; fi
   prev="$arg"
 done
+if [ "$prev" = "lighthouse@12.8.2" ]; then
+  mkdir -p "$prefix/node_modules/lighthouse/core"
+  printf '{{"version":"12.8.2"}}\n' > "$prefix/node_modules/lighthouse/package.json"
+  printf 'export default async () => ({{}});\n' > "$prefix/node_modules/lighthouse/core/index.js"
+  exit 0
+fi
 mkdir -p "$prefix/node_modules"
 cp -R '{template}' "$prefix/node_modules/playwright-core"
 "##,
@@ -3131,6 +3155,15 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
 
         fn npm_args(&self) -> Vec<String> {
             std::fs::read_to_string(self.path("tools/npm-args.txt")).unwrap().lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_npm_start(started: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the stand-in npm never started");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -3299,7 +3332,7 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         let ready = get(&env);
         let runtime = runtime_of(&ready);
         assert_eq!(runtime.state, BrowserRuntimeState::Ready, "{runtime:?}");
-        assert!(!runtime.can_auto_provision);
+        assert!(runtime.can_auto_provision, "Lighthouse is missing");
         assert!(!runtime.disposable_verified, "Get never runs the disposable self-test");
         assert_eq!(runtime.installed_chromium_revision.as_deref(), Some("1259"));
         assert_eq!(runtime.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
@@ -3345,6 +3378,176 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         assert!(board.verified_capabilities_get().is_none(), "member launches stop using it too");
         assert!(!runtime.disposable_verified);
         assert_eq!(agy_browser(&vendor_view).state, HarnessCapabilityState::Enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_lighthouse_install_never_publishes_partial_dependencies() {
+        let host = OfflineBrowserHost::new();
+        let root = host.browser_root();
+        write_stub_playwright_core(&root.join("runtime/node_modules/playwright-core"));
+        write_fake_cft(&root.join("browsers"), "1259");
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set(
+            "CF4_BROWSER_NPM",
+            write_executable(
+                &host.path("tools"),
+                "npm",
+                r#"#!/bin/sh
+set -eu
+dir="$3/node_modules/lighthouse"
+mkdir -p "$dir/core" "$3/node_modules/axe-core"
+printf '{"version":"12.8.2"}\n' > "$dir/package.json"
+printf 'import "axe-core";\n' > "$dir/core/index.js"
+printf '%s' "$3" > "$CF4_BROWSER_ROOT/partial-prefix"
+exec sleep 30
+"#,
+            ),
+        );
+        let engine = crate::browser::PlaywrightLibraryEngine::with_config(crate::browser::PlaywrightEngineConfig {
+            provision_timeout_override: Some(Duration::from_secs(1)),
+            ..Default::default()
+        });
+        let prefix = root.join("lighthouse");
+        std::fs::create_dir(&prefix).unwrap();
+        std::fs::write(prefix.join("previous"), "keep").unwrap();
+        assert!(engine.provision_in_env(&env).unwrap().available);
+        let status = engine.runtime_status_in_env(&env, false);
+        assert_eq!(status.state, BrowserRuntimeState::Ready);
+        assert!(status.can_auto_provision, "{status:?}");
+        let detail = status.detail.unwrap();
+        assert!(detail.contains("timed out") && detail.ends_with("Repair runtime tries again."), "{detail}");
+        assert!(engine.discover(&env).lighthouse_module.is_none());
+        assert!(prefix.join("previous").exists());
+        assert!(!prefix.join("node_modules").exists());
+        let staging = PathBuf::from(std::fs::read_to_string(root.join("partial-prefix")).unwrap());
+        assert_eq!(staging.parent(), Some(root.as_path()));
+        assert!(!staging.exists(), "staging left behind after timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_during_lighthouse_repair_preserves_the_last_valid_verification() {
+        let host = OfflineBrowserHost::new();
+        let started = host.path("npm-started");
+        let release = host.path("npm-release");
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set("CF4_BROWSER_NPM", host.npm(Some((&started, &release))));
+        write_stub_playwright_core(&host.browser_root().join("runtime/node_modules/playwright-core"));
+        write_fake_cft(&host.browser_root().join("browsers"), "1259");
+        let board = host.board(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let identity = mac_identity();
+        let request = |req| view_from(handle_request(req, Some(&board), board.browser(), &identity, &env));
+        let before = request(HostRequest::HostCapabilitiesVerify);
+        assert!(runtime_of(&before).disposable_verified);
+        let verified_at = before.verified_at_ms.unwrap();
+        let epoch = board.verified_capabilities_epoch();
+        let (during, after) = std::thread::scope(|scope| {
+            let repair = scope.spawn(|| request(HostRequest::HostBrowserProvision));
+            wait_for_npm_start(&started);
+            let during = request(HostRequest::HostCapabilitiesVerify);
+            std::fs::write(&release, "go").unwrap();
+            (during, repair.join().unwrap())
+        });
+        assert_eq!(runtime_of(&during).state, BrowserRuntimeState::Provisioning);
+        assert_eq!(after.verified_at_ms, Some(verified_at));
+        assert_eq!(board.verified_capabilities_epoch(), epoch);
+        assert_eq!(during.verified_at_ms, None);
+        assert_eq!(runtime_of(&after).state, BrowserRuntimeState::Ready);
+        assert!(!runtime_of(&after).can_auto_provision);
+        assert!(runtime_of(&after).disposable_verified);
+        assert_eq!(request(HostRequest::HostCapabilitiesGet).verified_at_ms, Some(verified_at));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lighthouse_repair_keeps_ready_and_preserves_only_real_verification() {
+        let host = OfflineBrowserHost::new();
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        let npm = write_executable(
+            &host.path("tools"),
+            "npm",
+            "#!/bin/sh\necho 'offline https://private.invalid/secret' >&2\nexit 1\n",
+        );
+        env.set("CF4_BROWSER_NPM", npm);
+        write_stub_playwright_core(&host.browser_root().join("runtime/node_modules/playwright-core"));
+        write_fake_cft(&host.browser_root().join("browsers"), "1259");
+        let board = host.board(&env, CapabilityMode::ConsensFlow, CapabilityMode::Native);
+        let identity = mac_identity();
+        let request = |req| view_from(handle_request(req, Some(&board), board.browser(), &identity, &env));
+
+        let failed = request(HostRequest::HostBrowserProvision);
+        assert!(!host.browser_root().join("adapter-starts").exists(), "Ready repair must skip the self-test");
+        let runtime = runtime_of(&failed);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready);
+        assert!(runtime.can_auto_provision);
+        let hint = runtime.detail.as_deref().unwrap();
+        assert!(hint.starts_with("Lighthouse could not be installed: "), "{hint}");
+        assert!(hint.ends_with("offline [redacted-url]. The browser works. Repair runtime tries again."), "{hint}");
+        assert!(!hint.contains("private.invalid"));
+        assert!(!runtime.disposable_verified);
+        assert_eq!(failed.verified_at_ms, None);
+        assert_eq!(row_of(&failed, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Enabled);
+        assert_eq!(runtime_of(&request(HostRequest::HostCapabilitiesGet)), runtime);
+
+        let verified = request(HostRequest::HostCapabilitiesVerify);
+        assert!(runtime_of(&verified).disposable_verified);
+        let failed_again = request(HostRequest::HostBrowserProvision);
+        assert_eq!(failed_again.verified_at_ms, verified.verified_at_ms);
+        assert!(runtime_of(&failed_again).disposable_verified);
+
+        // Successful retry installs only Lighthouse, keeping the previous Verify result.
+        host.npm(None);
+        let repaired = request(HostRequest::HostBrowserProvision);
+        let args = host.npm_args();
+        assert_eq!(args.len(), 8);
+        assert_eq!(args[7], "lighthouse@12.8.2");
+        assert_eq!(std::fs::read_to_string(host.browser_root().join("adapter-starts")).unwrap(), "init\n");
+        assert_eq!(repaired.verified_at_ms, verified.verified_at_ms);
+        let runtime = runtime_of(&repaired);
+        assert!(runtime.disposable_verified);
+        assert_eq!(runtime.state, BrowserRuntimeState::Ready);
+        assert!(!runtime.can_auto_provision);
+        assert_eq!(runtime.detail, None);
+        assert_eq!(runtime_of(&request(HostRequest::HostCapabilitiesGet)), runtime);
+
+        // A later missing package shows the install hint again, without the old failure.
+        std::fs::remove_file(host.browser_root().join("lighthouse/node_modules/lighthouse/core/index.js")).unwrap();
+        let missing = request(HostRequest::HostCapabilitiesGet);
+        assert_eq!(missing.verified_at_ms, verified.verified_at_ms);
+        assert_eq!(
+            runtime_of(&missing).detail.as_deref(),
+            Some("Page checks with Lighthouse are not installed. Repair runtime adds them.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lighthouse_repair_refuses_a_prefix_linked_to_playwright() {
+        let host = OfflineBrowserHost::new();
+        let mut env = host.env(true);
+        env.set("CF4_BROWSER_NODE", host.node("v22.11.0"));
+        env.set("CF4_BROWSER_NPM", host.npm(None));
+        let root = host.browser_root();
+        write_stub_playwright_core(&root.join("runtime/node_modules/playwright-core"));
+        write_fake_cft(&root.join("browsers"), "1259");
+        let browser = BrowserService::new();
+        let before = browser.runtime_fingerprint_in_env(&env);
+        for (link, target) in [("lighthouse", "runtime"), ("lighthouse/node_modules", "runtime/node_modules")] {
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join(target), &link).unwrap();
+            assert!(browser.provision_in_env(&env).unwrap().available);
+            let status = browser.runtime_status_in_env(&env, false);
+            assert_eq!(status.state, BrowserRuntimeState::Ready);
+            assert!(status.detail.unwrap().contains("symlink"));
+            assert!(!host.path("tools/npm-args.txt").exists());
+            assert_eq!(browser.runtime_fingerprint_in_env(&env), before);
+            std::fs::remove_file(link).unwrap();
+        }
     }
 
     /// `m-5361`: provisioning never fakes success. It refuses plainly while Node.js 20+ or npm is
@@ -3445,11 +3648,7 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
                 handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env)
             })
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !started.exists() {
-            assert!(Instant::now() < deadline, "the stand-in npm never started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_npm_start(&started);
 
         let busy = handle_request(HostRequest::HostBrowserProvision, Some(&board), board.browser(), &identity, &env);
         assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");
@@ -3470,8 +3669,9 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
         let provisioned_at = provisioned.verified_at_ms.unwrap();
         assert!(provisioned_at > stale_at);
         assert_eq!(row_of(&provisioned, "agy", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Working);
+        let args = host.npm_args();
         assert_eq!(
-            host.npm_args(),
+            &args[..8],
             [
                 "install".to_owned(),
                 "--prefix".to_owned(),
@@ -3483,6 +3683,9 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
                 format!("playwright-core@{}", crate::browser::PINNED_PLAYWRIGHT_VERSION),
             ]
         );
+        assert_eq!(args[15], "lighthouse@12.8.2");
+        assert!(!runtime.can_auto_provision);
+        assert_eq!(runtime.detail, None);
 
         // The verification was cached for the host as it is after the install.
         let after = get();
@@ -3513,11 +3716,7 @@ cp -R '{template}' "$prefix/node_modules/playwright-core"
                 handle_request(HostRequest::HostBrowserProvision, None, &browser, &identity, &env)
             })
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !started.exists() {
-            assert!(Instant::now() < deadline, "the stand-in npm never started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_npm_start(&started);
 
         let busy = request(HostRequest::HostBrowserProvision);
         assert!(matches!(busy, HostResponse::Error { ref code, .. } if code == "browser-provision-busy"), "{busy:?}");

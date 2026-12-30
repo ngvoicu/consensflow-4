@@ -1260,6 +1260,8 @@ async function handleInit(params) {
   playwrightModulePath = params.playwrightModule || null;
   allowNoSandbox = Boolean(params.allowNoSandbox);
   const pw = await loadPlaywright(playwrightModulePath);
+  // Both diagnostics launch and close their own disposable browser.
+  if (params.sessionKey?.startsWith("diag-")) return { ready: true, mode };
 
   const viewport = parseViewport(params.viewport) || { width: 1280, height: 800 };
   const colorScheme = parseColorScheme(params.colorScheme) || "light";

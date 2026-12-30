@@ -48,8 +48,8 @@ const MISSING_BINDING_METADATA_ERR: &str =
 #[cfg(any(target_os = "macos", windows))]
 const VENDOR_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bounded timeout for lightweight `node --version` checks.
-const NODE_VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout for lightweight Node and Chrome version checks.
+const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Verified vendor-signed production browser identity proven by OS provenance checks (never guessed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +91,8 @@ pub(crate) struct DiscoveredRuntime {
     pub adapter_script_override: Option<PathBuf>,
     pub playwright_module: Option<PathBuf>,
     pub installed_playwright_version: Option<String>,
+    pub lighthouse_module: Option<PathBuf>,
+    pub installed_lighthouse_version: Option<String>,
     pub expected_chromium_revision: Option<String>,
     pub installed_chromium_revision: Option<String>,
     pub revision_mismatch: bool,
@@ -164,8 +166,14 @@ fn node_version_cache() -> &'static Mutex<HashMap<BinaryMetaKey, NodeVersionChec
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn vendor_signature_cache() -> &'static Mutex<HashMap<VendorCacheKey, Option<VerifiedVendorBrowser>>> {
-    static CACHE: OnceLock<Mutex<HashMap<VendorCacheKey, Option<VerifiedVendorBrowser>>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct VendorInfo {
+    browser: VerifiedVendorBrowser,
+    chrome_major: Option<u32>,
+}
+
+fn vendor_signature_cache() -> &'static Mutex<HashMap<VendorCacheKey, Option<VendorInfo>>> {
+    static CACHE: OnceLock<Mutex<HashMap<VendorCacheKey, Option<VendorInfo>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -521,6 +529,15 @@ fn verify_linux_vendor_binary(original_path: &Path, canon: &Path) -> Option<Veri
 /// (Google Chrome, Microsoft Edge, Brave Browser). Proves BOTH signer AND browser product identity;
 /// never trusts unsigned scripts, arbitrary binaries, or non-browser signed apps (e.g. Teams).
 pub(crate) fn verify_vendor_signed_browser(path: &Path) -> Option<VerifiedVendorBrowser> {
+    vendor_info(path).map(|info| info.browser)
+}
+
+/// Version lookup shares the signature cache. A missing version never invalidates a signature.
+pub(crate) fn chrome_major_version(path: &Path) -> Option<u32> {
+    vendor_info(path)?.chrome_major
+}
+
+fn vendor_info(path: &Path) -> Option<VendorInfo> {
     let key = vendor_cache_key(path)?;
     {
         let cache = vendor_signature_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -539,9 +556,44 @@ pub(crate) fn verify_vendor_signed_browser(path: &Path) -> Option<VerifiedVendor
     verified
 }
 
-fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Option<VerifiedVendorBrowser> {
-    #[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn parse_chrome_major(version: &str) -> Option<u32> {
+    let version = version.trim();
+    let version = version.strip_prefix("Google Chrome ").unwrap_or(version);
+    let (major, rest) = version.split_once('.')?;
+    if !major.bytes().all(|b| b.is_ascii_digit())
+        || !rest.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     {
+        return None;
+    }
+    major.parse().ok().filter(|n| *n > 0)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_chrome_major(canon: &Path) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    let program = cf_process::Program::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw"])
+        .arg(canon.parent()?.parent()?.join("Info.plist"));
+    // Only the verified, root-owned Chrome ELF reaches here, never a launcher script.
+    #[cfg(target_os = "linux")]
+    let program = cf_process::Program::new(canon).arg("--version");
+    let output = program.printed_within(VERSION_CHECK_TIMEOUT).ok()??;
+    if !output.success() {
+        return None;
+    }
+    parse_chrome_major(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(any(windows, test))]
+fn windows_chrome_major(stdout: &str) -> Option<u32> {
+    let version = stdout.lines().find_map(|line| line.trim().strip_prefix("ProductVersion="))?;
+    parse_chrome_major(version)
+}
+
+fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Option<VendorInfo> {
+    #[cfg(target_os = "macos")]
+    let browser = {
         let _ = original;
         let verify_ok = matches!(
             cf_process::Program::new("/usr/bin/codesign")
@@ -561,12 +613,19 @@ fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Optio
         let mut combined = String::from_utf8_lossy(&finished.stdout).into_owned();
         combined.push('\n');
         combined.push_str(&String::from_utf8_lossy(&finished.stderr));
-        parse_macos_codesign_output(&combined)
+        parse_macos_codesign_output(&combined)?
+    };
+    #[cfg(target_os = "linux")]
+    let browser = verify_linux_vendor_binary(original, canon)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let chrome_major = if browser.label == "Google Chrome" { read_chrome_major(canon) } else { None };
+        Some(VendorInfo { browser, chrome_major })
     }
     #[cfg(windows)]
     {
         let _ = original;
-        let script = r#"& { $p = $env:CF4_VERIFY_VENDOR_PATH; $s = Get-AuthenticodeSignature -LiteralPath $p; $item = Get-Item -LiteralPath $p -ErrorAction Stop; $vi = $item.VersionInfo; if ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Subject -and $vi -and $vi.OriginalFilename) { [Console]::Out.WriteLine('Status=' + $s.Status); [Console]::Out.WriteLine('Subject=' + $s.SignerCertificate.Subject); [Console]::Out.WriteLine('OriginalFilename=' + $vi.OriginalFilename); [Console]::Out.WriteLine('ProductName=' + $vi.ProductName) } else { exit 1 } }"#;
+        let script = r#"& { $p = $env:CF4_VERIFY_VENDOR_PATH; $s = Get-AuthenticodeSignature -LiteralPath $p; $item = Get-Item -LiteralPath $p -ErrorAction Stop; $vi = $item.VersionInfo; if ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Subject -and $vi -and $vi.OriginalFilename) { [Console]::Out.WriteLine('Status=' + $s.Status); [Console]::Out.WriteLine('Subject=' + $s.SignerCertificate.Subject); [Console]::Out.WriteLine('OriginalFilename=' + $vi.OriginalFilename); [Console]::Out.WriteLine('ProductName=' + $vi.ProductName); [Console]::Out.WriteLine('ProductVersion=' + $vi.ProductVersion) } else { exit 1 } }"#;
         let prog = cf_process::Program::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CF4_VERIFY_VENDOR_PATH", canon);
@@ -575,11 +634,9 @@ fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Optio
             return None;
         }
         let stdout = String::from_utf8_lossy(&finished.stdout);
-        parse_windows_authenticode_output(&stdout)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        verify_linux_vendor_binary(original, canon)
+        let browser = parse_windows_authenticode_output(&stdout)?;
+        let chrome_major = if browser.label == "Google Chrome" { windows_chrome_major(&stdout) } else { None };
+        Some(VendorInfo { browser, chrome_major })
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
@@ -702,7 +759,7 @@ pub(crate) fn check_node_version(path: &Path) -> NodeVersionCheck {
         }
     }
 
-    let result = match cf_process::Program::new(path).arg("--version").printed_within(NODE_VERSION_CHECK_TIMEOUT) {
+    let result = match cf_process::Program::new(path).arg("--version").printed_within(VERSION_CHECK_TIMEOUT) {
         Ok(Some(finished)) if finished.success() => {
             let stdout = String::from_utf8_lossy(&finished.stdout);
             match parse_node_version(&stdout) {
@@ -922,6 +979,28 @@ pub(crate) fn read_adjacent_package_version(entry_file: &Path) -> Option<String>
     let raw = std::fs::read_to_string(pkg_json).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.get("version").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(crate) const LIGHTHOUSE_COMPLETE: &str = ".cf4-lighthouse-complete";
+
+pub(crate) fn lighthouse_package(prefix: &Path) -> Option<(PathBuf, String)> {
+    let core = prefix.join("node_modules/lighthouse/core");
+    let module = core.join("index.js");
+    if !is_nonempty_file(&module) {
+        return None;
+    }
+    // Lighthouse's package.json is one level above core/index.js.
+    Some((module, read_adjacent_package_version(&core)?))
+}
+
+/// npm may unpack the main package before its dependencies. Only the host writes
+/// the completion marker, after npm exits successfully and staging passes validation.
+pub(crate) fn find_lighthouse_module(browser_root: &Path, pinned: &str) -> Option<(PathBuf, String)> {
+    let prefix = browser_root.join("lighthouse");
+    if std::fs::read_to_string(prefix.join(LIGHTHOUSE_COMPLETE)).ok()? != pinned {
+        return None;
+    }
+    lighthouse_package(&prefix).filter(|(_, version)| version == pinned)
 }
 
 /// Reads adjacent `browsers.json` from the discovered `playwright-core` package to determine the
@@ -1359,4 +1438,65 @@ pub(crate) fn build_clean_child_env(
         pairs.push((OsString::from("DISPLAY"), OsString::from(disp)));
     }
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_major_parses_platform_outputs_and_rejects_unknown_versions() {
+        assert_eq!(parse_chrome_major("159.0.8154.113\n"), Some(159));
+        assert_eq!(parse_chrome_major("Google Chrome 144.0.7559.59\n"), Some(144));
+        assert_eq!(windows_chrome_major("Status=Valid\r\nProductVersion=143.0.7499.41\r\n"), Some(143));
+        assert_eq!(windows_chrome_major("ProductName=Google Chrome\r\n"), None);
+        for value in ["", "unknown", "144.", "144.bad", "0.1", "Chrome for Testing 159.0.1.1"] {
+            assert_eq!(parse_chrome_major(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn chrome_version_uses_the_signature_cache_and_expires_with_the_executable() {
+        use crate::browser::{BrowserEngine, PlaywrightEngineConfig, PlaywrightLibraryEngine};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chrome");
+        std::fs::write(&path, "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let browser = VerifiedVendorBrowser { label: "Google Chrome" };
+        let key = vendor_cache_key(&path).unwrap();
+        vendor_signature_cache().lock().unwrap().insert(key, Some(VendorInfo { browser, chrome_major: Some(159) }));
+        assert_eq!(verify_vendor_signed_browser(&path), Some(browser));
+        assert_eq!(chrome_major_version(&path), Some(159));
+        let engine = PlaywrightLibraryEngine::with_config(PlaywrightEngineConfig {
+            vendor_browser_override: Some(path.clone()),
+            browser_root_override: Some(tmp.path().join("browser")),
+            ..PlaywrightEngineConfig::default()
+        });
+        let env = Env::from_pairs([("PATH", "")]);
+        let notice = engine.runtime_status_in_env(&env, false).persistent_browser_notice.unwrap();
+        assert_eq!(notice, format!("Version 159. {VENDOR_SIGNED_NOTICE}"));
+        std::fs::write(&path, "unsigned replacement").unwrap();
+        assert_eq!(chrome_major_version(&path), None);
+        assert_eq!(verify_vendor_signed_browser(&path), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chrome_version_comes_from_the_app_plist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let contents = tmp.path().join("Google Chrome.app/Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        let exe = contents.join("MacOS/Google Chrome");
+        assert_eq!(read_chrome_major(&exe), None);
+        std::fs::write(
+            contents.join("Info.plist"),
+            r#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>159.0.0.0</string></dict></plist>"#,
+        ).unwrap();
+        assert_eq!(read_chrome_major(&exe), Some(159));
+    }
 }

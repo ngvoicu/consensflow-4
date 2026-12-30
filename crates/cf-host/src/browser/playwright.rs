@@ -27,11 +27,12 @@ use sha2::{Digest as _, Sha256};
 use super::auth::HOST_PROFILE_DIR;
 pub(crate) use super::discovery::verify_profile_binding_available;
 use super::discovery::{
-    build_clean_child_env, check_node_version, discover_system_vendor_browser, find_managed_chromium, find_npm_runner,
-    find_playwright_module, hash_file_meta, is_executable_file, is_nonempty_file, node_manual_prerequisite,
-    npm_manual_prerequisite, read_adjacent_package_version, read_expected_chromium_revision,
-    validate_profile_binding_with, write_profile_binding, DiscoveredRuntime, NodeIssue, NodeVersionCheck,
-    PersistentBrowserSelection, VENDOR_SIGNED_NOTICE,
+    build_clean_child_env, check_node_version, chrome_major_version, discover_system_vendor_browser,
+    find_lighthouse_module, find_managed_chromium, find_npm_runner, find_playwright_module, hash_file_meta,
+    is_executable_file, is_nonempty_file, node_manual_prerequisite, npm_manual_prerequisite,
+    read_adjacent_package_version, read_expected_chromium_revision, validate_profile_binding_with,
+    write_profile_binding, DiscoveredRuntime, NodeIssue, NodeVersionCheck, PersistentBrowserSelection,
+    VENDOR_SIGNED_NOTICE,
 };
 #[cfg(test)]
 pub(crate) use super::discovery::{
@@ -50,8 +51,8 @@ use super::process::{
     stop_tracked_child_until, write_private_file_atomic, OwnedProcessKind, SpawnError, SpawnStdio, TrackedChild,
     TrackedSpawn,
 };
-use super::provision::provision_runtime_and_browser;
 pub use super::provision::PINNED_PLAYWRIGHT_VERSION;
+use super::provision::{provision_lighthouse, provision_runtime_and_browser, PINNED_LIGHTHOUSE_VERSION};
 use super::sanitize::{
     sanitize_action_result, sanitize_diagnostic_result, sanitize_error_message, sanitize_text, typed_inputs,
 };
@@ -149,6 +150,8 @@ pub struct PlaywrightLibraryEngine {
     /// so `runtime_status_in_env` accurately reports `BrowserRuntimeState::Failed` until retry or
     /// runtime change clears it.
     last_provision_error: Arc<Mutex<Option<(String, String)>>>,
+    /// Optional diagnostics must never turn a working browser into a failed runtime.
+    last_lighthouse_error: Mutex<Option<String>>,
 }
 
 impl PlaywrightLibraryEngine {
@@ -166,6 +169,10 @@ impl PlaywrightLibraryEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| "Browser runtime installation is currently in progress.".to_owned())
+    }
+
+    fn manages_playwright(&self, env: &Env) -> bool {
+        self.config.playwright_module_override.is_none() && env.path("CF4_PLAYWRIGHT_MODULE").is_none()
     }
 
     /// Discovers local Node.js (`>= 20`), `npm`, CF4-provisioned Playwright library + `browsers.json`
@@ -214,6 +221,8 @@ impl PlaywrightLibraryEngine {
 
         let installed_playwright_version = playwright_module.as_deref().and_then(read_adjacent_package_version);
         let expected_chromium_revision = playwright_module.as_deref().and_then(read_expected_chromium_revision);
+        let (lighthouse_module, installed_lighthouse_version) =
+            find_lighthouse_module(&browser_root, PINNED_LIGHTHOUSE_VERSION).unzip();
 
         #[cfg(test)]
         let skip_revision_check = self.config.skip_revision_check_for_tests;
@@ -239,6 +248,8 @@ impl PlaywrightLibraryEngine {
             adapter_script_override,
             playwright_module,
             installed_playwright_version,
+            lighthouse_module,
+            installed_lighthouse_version,
             expected_chromium_revision,
             installed_chromium_revision: managed.installed_revision,
             revision_mismatch: managed.revision_mismatch,
@@ -296,9 +307,8 @@ impl PlaywrightLibraryEngine {
         let session = match PipeBrowserSession::spawn_with_timeout(
             node_bin,
             &script_path,
-            rt.playwright_module.as_deref(),
+            &rt,
             rt.browser_executable.as_deref(),
-            &rt.browser_root,
             &launch,
             env,
             self.effective_allow_no_sandbox(env),
@@ -473,7 +483,12 @@ impl PlaywrightLibraryEngine {
         ignore_provisioning_flag: bool,
     ) -> BrowserRuntimeStatusView {
         let rt = self.discover(env);
-        let persistent = self.resolve_persistent_browser_for_status(env, &rt);
+        let mut persistent = self.resolve_persistent_browser_for_status(env, &rt);
+        if persistent.kind == PersistentBrowserKind::VendorSigned {
+            if let Some(major) = persistent.executable.as_deref().and_then(chrome_major_version) {
+                persistent.notice = Some(format!("Version {major}. {VENDOR_SIGNED_NOTICE}"));
+            }
+        }
 
         let build = |state: BrowserRuntimeState,
                      can_auto_provision: bool,
@@ -531,6 +546,24 @@ impl PlaywrightLibraryEngine {
         }
 
         if rt.playwright_module.is_some() && rt.browser_executable.is_some() && !rt.revision_mismatch {
+            if self.manages_playwright(env)
+                && rt.installed_lighthouse_version.as_deref() != Some(PINNED_LIGHTHOUSE_VERSION)
+            {
+                let last_error = self.last_lighthouse_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let detail = match last_error.as_deref() {
+                    Some(hint) => format!(
+                        "Lighthouse could not be installed: {hint}. The browser works. Repair runtime tries again."
+                    ),
+                    None => "Page checks with Lighthouse are not installed. Repair runtime adds them.".to_owned(),
+                };
+                return build(
+                    BrowserRuntimeState::Ready,
+                    rt.npm_runner.is_some(),
+                    disposable_verified,
+                    None,
+                    Some(detail),
+                );
+            }
             return build(BrowserRuntimeState::Ready, false, disposable_verified, None, None);
         }
 
@@ -741,35 +774,46 @@ impl BrowserEngine for PlaywrightLibraryEngine {
             &local_guard
         };
 
-        // Clear previous failure before starting a fresh attempt.
-        *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
+        // A failed self-test can leave all files present. Read its status before clearing the error.
+        let ready = self.runtime_status_in_env_inner(env, false, true).state == BrowserRuntimeState::Ready;
         let rt = self.discover(env);
-        if let Err(err) = provision_runtime_and_browser(
-            &rt,
-            self.config.playwright_module_override.as_deref(),
-            env,
-            self.config.provision_timeout_override,
-            Some(&|detail| guard.set_detail(Some(detail))),
-        ) {
-            if let BrowserProvisionError::Failed(ref msg) = err {
-                self.record_provision_failure(env, msg.clone());
-            }
-            return Err(err);
-        }
-
-        // Step 3: Run a real disposable self-test before declaring success, with the cold-start
-        // budget: this is the freshly unpacked browser's first launch.
-        guard.set_detail(Some("Step 3 of 3: Running browser self-test…".to_owned()));
-        let probe = self.self_test_in_env_with_timeout(env, self.provision_self_test_timeout());
-        if probe.available {
-            *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            Ok(probe)
+        let probe = if ready {
+            guard.mark_repair_only();
+            self.probe_in_env(env)
         } else {
-            let msg = probe.detail.unwrap_or_else(|| "browser runtime self-test failed after provisioning".to_owned());
-            self.record_provision_failure(env, msg.clone());
-            Err(BrowserProvisionError::Failed(msg))
+            *self.last_provision_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let Err(err) = provision_runtime_and_browser(
+                &rt,
+                self.config.playwright_module_override.as_deref(),
+                env,
+                self.config.provision_timeout_override,
+                Some(&|detail| guard.set_detail(Some(detail))),
+            ) {
+                if let BrowserProvisionError::Failed(ref msg) = err {
+                    self.record_provision_failure(env, msg.clone());
+                }
+                return Err(err);
+            }
+
+            // The freshly unpacked browser's first launch gets the cold-start budget.
+            guard.set_detail(Some("Step 3 of 4: Running browser self-test…".to_owned()));
+            let probe = self.self_test_in_env_with_timeout(env, self.provision_self_test_timeout());
+            if !probe.available {
+                let msg =
+                    probe.detail.unwrap_or_else(|| "browser runtime self-test failed after provisioning".to_owned());
+                self.record_provision_failure(env, msg.clone());
+                return Err(BrowserProvisionError::Failed(msg));
+            }
+            probe
+        };
+
+        if self.manages_playwright(env) {
+            guard.set_detail(Some(format!("Step 4 of 4: Installing Lighthouse {PINNED_LIGHTHOUSE_VERSION}…")));
+            let result = provision_lighthouse(&rt, env, self.config.provision_timeout_override);
+            *self.last_lighthouse_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                result.err().map(|why| sanitize_error_message(&why));
         }
+        Ok(probe)
     }
 
     /// Runs the disposable self-test with the warm `Verify` budget ([`SELF_TEST_TIMEOUT`]).
@@ -919,9 +963,8 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 let session = PipeBrowserSession::spawn_with_timeout(
                     &node_bin,
                     &script_path,
-                    rt.playwright_module.as_deref(),
+                    &rt,
                     rt.browser_executable.as_deref(),
-                    &rt.browser_root,
                     &launch,
                     env,
                     allow_no_sandbox,
@@ -955,9 +998,8 @@ impl BrowserEngine for PlaywrightLibraryEngine {
                 let session = PipeBrowserSession::spawn_with_timeout(
                     &node_bin,
                     &script_path,
-                    rt.playwright_module.as_deref(),
+                    &rt,
                     persistent_executable.as_deref(),
-                    &rt.browser_root,
                     &launch,
                     env,
                     allow_no_sandbox,
@@ -1053,6 +1095,7 @@ enum RpcOutcome {
 pub struct PipeBrowserSession {
     target: BrowserTarget,
     browser_root: PathBuf,
+    lighthouse_module: Option<PathBuf>,
     /// Private to this session, and removed when it closes.
     temp_dir: PathBuf,
     next_id: AtomicU64,
@@ -1071,7 +1114,7 @@ const MAX_UNIX_SESSION_TMP_LEN: usize = 56;
 
 /// Creates a brand-new `0700` directory atomically (`recursive(false)`), failing with
 /// `AlreadyExists` rather than reusing any pre-existing directory or symlink.
-fn create_new_private_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn create_new_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
@@ -1147,14 +1190,14 @@ impl PipeBrowserSession {
     fn spawn_with_timeout(
         node_bin: &Path,
         script_path: &Path,
-        playwright_module: Option<&Path>,
+        rt: &DiscoveredRuntime,
         executable_path: Option<&Path>,
-        browser_root: &Path,
         launch: &BrowserLaunchRequest,
         env: &Env,
         allow_no_sandbox: bool,
         init_timeout: Duration,
     ) -> Result<Self, BrowserEngineError> {
+        let browser_root = &rt.browser_root;
         prune_downloads(browser_root);
         let temp_dir = create_session_temp_dir(browser_root)
             .map_err(|e| BrowserEngineError::Internal(format!("failed to create session temp directory: {e}")))?;
@@ -1278,6 +1321,7 @@ impl PipeBrowserSession {
         let session = Self {
             target,
             browser_root: browser_root.to_path_buf(),
+            lighthouse_module: rt.lighthouse_module.clone(),
             temp_dir,
             next_id: AtomicU64::new(1),
             closed,
@@ -1296,7 +1340,7 @@ impl PipeBrowserSession {
             "sessionKey": launch.session_key,
             "profileDir": launch.profile_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "executablePath": executable_path.map(|p| p.to_string_lossy().into_owned()),
-            "playwrightModule": playwright_module.map(|p| p.to_string_lossy().into_owned()),
+            "playwrightModule": rt.playwright_module.as_deref().map(Path::to_string_lossy),
             "allowNoSandbox": allow_no_sandbox,
         });
 
@@ -1528,8 +1572,12 @@ impl OwnedBrowserSession for PipeBrowserSession {
         kind: BrowserDiagnosticKind,
         url: Option<&str>,
     ) -> Result<BrowserDiagnosticResult, BrowserEngineError> {
-        let result_val =
-            self.call_rpc("diagnose", serde_json::json!({ "kind": kind, "url": url }), DIAGNOSE_TIMEOUT)?;
+        let params = serde_json::json!({
+            "kind": kind,
+            "url": url,
+            "lighthouseModule": self.lighthouse_module.as_deref().map(Path::to_string_lossy),
+        });
+        let result_val = self.call_rpc("diagnose", params, DIAGNOSE_TIMEOUT)?;
         let parsed: BrowserDiagnosticResult = serde_json::from_value(result_val)
             .map_err(|e| BrowserEngineError::Internal(format!("invalid adapter diagnostic reply: {e}")))?;
         Ok(sanitize_diagnostic_result(parsed))
@@ -2107,6 +2155,12 @@ for a in "$@"; do
   [ "$prev" = "--prefix" ] && prefix="$a"
   prev="$a"
 done
+if [ "$prev" = "lighthouse@12.8.2" ]; then
+  mkdir -p "$prefix/node_modules/lighthouse/core"
+  printf '{"version":"12.8.2"}\n' > "$prefix/node_modules/lighthouse/package.json"
+  printf 'export default async () => ({});\n' > "$prefix/node_modules/lighthouse/core/index.js"
+  exit 0
+fi
 mkdir -p "$prefix/node_modules/playwright-core"
 printf 'exit 0\n' > "$prefix/node_modules/playwright-core/cli.js"
 "#,
@@ -2133,14 +2187,20 @@ printf 'exit 0\n' > "$prefix/node_modules/playwright-core/cli.js"
         assert!(!warm.available, "warm self-test must time out within its bound: {warm:?}");
         assert!(warm.detail.as_deref().is_some_and(|d| d.contains("self-test failed")), "{warm:?}");
 
-        // Provisioning's self-test gets the cold-start budget and succeeds on the same launch.
+        // With a recorded failure even a discoverable adapter must run the full install.
+        engine.record_provision_failure(&env, "previous self-test failed".to_owned());
         let provisioned = engine.provision_in_env(&env).expect("cold-start self-test must pass after provisioning");
         assert!(provisioned.available, "{provisioned:?}");
+        assert!(tmp.path().join("cold-ok/runtime/node_modules/playwright-core/cli.js").is_file());
+        assert!(tmp.path().join("cold-ok/lighthouse/.cf4-lighthouse-complete").is_file());
+        assert!(engine.active_provision_failure(&env).is_none());
 
         // A cold start past its own bound still fails provisioning and is recorded as failed.
         let engine = engine_for("cold-too-short", Duration::from_millis(150));
+        engine.record_provision_failure(&env, "previous self-test failed".to_owned());
         let err = engine.provision_in_env(&env).expect_err("cold-start budget must still be enforced");
         assert!(matches!(err, BrowserProvisionError::Failed(ref msg) if msg.contains("self-test")), "{err:?}");
         assert!(engine.active_provision_failure(&env).is_some());
+        assert!(!tmp.path().join("cold-too-short/lighthouse").exists());
     }
 }

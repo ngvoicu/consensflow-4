@@ -2,7 +2,8 @@
 //!
 //! Installs pinned `playwright-core` into `<browser_root>/runtime` and matching full Chrome for
 //! Testing (`--no-shell`) into `<browser_root>/browsers` via tracked, bounded child processes
-//! with verified process-tree teardown and recovery-manifest cleanup.
+//! with verified process-tree teardown and recovery-manifest cleanup. Optional page checks
+//! install into a separate npm prefix so npm cannot prune Playwright.
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read};
@@ -13,22 +14,27 @@ use std::time::{Duration, Instant};
 use cf_base::env::Env;
 
 use super::discovery::{
-    build_clean_child_env, build_npm_invocation, find_playwright_cli, node_manual_prerequisite,
-    npm_manual_prerequisite, DiscoveredRuntime,
+    build_clean_child_env, build_npm_invocation, find_playwright_cli, is_nonempty_file, lighthouse_package,
+    node_manual_prerequisite, npm_manual_prerequisite, DiscoveredNpm, DiscoveredRuntime, LIGHTHOUSE_COMPLETE,
 };
+use super::playwright::create_new_private_dir;
 use super::process::{
-    ensure_private_dir, spawn_tracked, stop_tracked_child, OwnedProcessKind, SpawnStdio, TrackedSpawn,
+    ensure_private_dir, spawn_tracked, stop_tracked_child, write_private_file_atomic, OwnedProcessKind, SpawnStdio,
+    TrackedSpawn,
 };
-use super::sanitize::{sanitize_error_message, sanitize_installer_stderr};
+use super::sanitize::{sanitize_error_message, sanitize_installer_stderr, verify_path_under_root};
 use super::{BrowserProvisionError, BrowserShutdownState};
 
 /// Pinned `playwright-core` npm package version installed by Choice B provisioning (`m-5361`).
 pub const PINNED_PLAYWRIGHT_VERSION: &str = "1.66.0";
+/// Lighthouse 13 requires a newer Node than the host's supported Node 20.
+pub const PINNED_LIGHTHOUSE_VERSION: &str = "12.8.2";
 
 /// Bounded timeout for Choice B step 1 (`npm install playwright-core@...`).
 const PROVISION_NPM_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bounded timeout for Choice B step 2 (`playwright-core install chromium --no-shell`).
 const PROVISION_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
+const PROVISION_LIGHTHOUSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Maximum stderr bytes buffered privately from a provisioning child for failure diagnostics.
 const MAX_PROVISION_STDERR_BYTES: usize = 2048;
 const MAX_PROGRESS_LINE_BYTES: usize = 512;
@@ -107,34 +113,20 @@ pub(crate) fn provision_runtime_and_browser(
         BrowserProvisionError::Failed(format!("failed to prepare host-private browser directories: {err}"))
     })?;
 
-    let npm_timeout = timeout_override.unwrap_or(PROVISION_NPM_TIMEOUT);
     let browser_timeout = timeout_override.unwrap_or(PROVISION_BROWSER_TIMEOUT);
 
     // Step 1: Install pinned `playwright-core@<PINNED_PLAYWRIGHT_VERSION>` into `<browser_root>/runtime`.
-    let npm_args: Vec<OsString> = vec![
-        OsString::from("install"),
-        OsString::from("--prefix"),
-        runtime_dir.as_os_str().to_os_string(),
-        OsString::from("--no-audit"),
-        OsString::from("--no-fund"),
-        OsString::from("--no-save"),
-        OsString::from("--ignore-scripts"),
-        OsString::from(format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}")),
-    ];
-    let (npm_program, npm_exec_args) = build_npm_invocation(node_bin, npm_runner, npm_args, env);
     if let Some(report) = on_progress {
-        report(format!("Step 1 of 3: Installing browser runtime (playwright-core {PINNED_PLAYWRIGHT_VERSION})…"));
+        report(format!("Step 1 of 4: Installing browser runtime (playwright-core {PINNED_PLAYWRIGHT_VERSION})…"));
     }
-    run_tracked_provisioning_step(
-        "npm runtime install",
-        &npm_program,
-        npm_exec_args,
-        &rt.browser_root,
+    install_npm_package(
+        rt,
+        node_bin,
+        npm_runner,
         env,
-        node_bin.parent(),
-        &[(OsString::from("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), OsString::from("1"))],
-        npm_timeout,
-        None,
+        &runtime_dir,
+        format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}"),
+        timeout_override.unwrap_or(PROVISION_NPM_TIMEOUT),
     )
     .map_err(BrowserProvisionError::Failed)?;
 
@@ -153,7 +145,7 @@ pub(crate) fn provision_runtime_and_browser(
         OsString::from("--no-shell"),
     ];
     if let Some(report) = on_progress {
-        report("Step 2 of 3: Downloading Chrome for Testing…".to_owned());
+        report("Step 2 of 4: Downloading Chrome for Testing…".to_owned());
     }
     run_tracked_provisioning_step(
         "Chrome for Testing install",
@@ -167,6 +159,135 @@ pub(crate) fn provision_runtime_and_browser(
         on_progress,
     )
     .map_err(BrowserProvisionError::Failed)
+}
+
+/// Step 4 uses a separate prefix because a second `npm install --no-save` in the
+/// runtime prefix would remove Playwright, even on an otherwise healthy host.
+pub(crate) fn provision_lighthouse(
+    rt: &DiscoveredRuntime,
+    env: &Env,
+    timeout_override: Option<Duration>,
+) -> Result<(), String> {
+    let (Some(node_bin), Some(npm_runner)) = (&rt.node_bin, &rt.npm_runner) else {
+        return Err(npm_manual_prerequisite());
+    };
+    let prefix = rt.browser_root.join("lighthouse");
+    verify_path_under_root(&rt.browser_root, &prefix)?;
+    verify_path_under_root(&prefix, &prefix.join("node_modules"))?;
+    if !rt.browser_root.exists() {
+        ensure_private_dir(&rt.browser_root).map_err(|err| format!("failed to prepare browser directory: {err}"))?;
+    }
+
+    // npm may leave the correct entry point and version behind on interruption.
+    // Never install into a prefix that can be used by diagnostics.
+    let staging = rt.browser_root.join(format!(".lighthouse-staging-{}", uuid::Uuid::new_v4().simple()));
+    create_new_private_dir(&staging).map_err(|err| format!("failed to stage Lighthouse: {err}"))?;
+    let result = (|| {
+        install_npm_package(
+            rt,
+            node_bin,
+            npm_runner,
+            env,
+            &staging,
+            format!("lighthouse@{PINNED_LIGHTHOUSE_VERSION}"),
+            timeout_override.unwrap_or(PROVISION_LIGHTHOUSE_TIMEOUT),
+        )?;
+        verify_staged_lighthouse(&staging)?;
+        write_private_file_atomic(&staging.join(LIGHTHOUSE_COMPLETE), PINNED_LIGHTHOUSE_VERSION.as_bytes())
+            .map_err(|err| format!("failed to mark Lighthouse complete: {err}"))?;
+        replace_lighthouse(&staging, &prefix)
+    })();
+    if result.is_err() {
+        if let Err(err) = std::fs::remove_dir_all(&staging) {
+            tracing::warn!(error = %err, "failed to clean Lighthouse staging directory");
+        }
+    }
+    result
+}
+
+fn verify_staged_lighthouse(staging: &Path) -> Result<(), String> {
+    let modules = staging.join("node_modules");
+    verify_path_under_root(staging, &modules)?;
+    if !matches!(lighthouse_package(staging), Some((_, version)) if version == PINNED_LIGHTHOUSE_VERSION) {
+        return Err(format!("npm did not install Lighthouse {PINNED_LIGHTHOUSE_VERSION}"));
+    }
+
+    // Some dependencies are loaded only when a check runs. Importing the entry point
+    // alone misses an empty axe-core package. npm can hoist or nest dependencies.
+    let package = modules.join("lighthouse");
+    let manifest = std::fs::read(package.join("package.json")).map_err(|err| err.to_string())?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).map_err(|err| err.to_string())?;
+    if let Some(dependencies) = manifest["dependencies"].as_object() {
+        let nested = package.join("node_modules");
+        for name in dependencies.keys() {
+            let installed = [&nested, &modules].iter().any(|dir| {
+                let dep = dir.join(name);
+                is_nonempty_file(&dep.join("package.json"))
+                    && (name != "axe-core" || is_nonempty_file(&dep.join("axe.min.js")))
+            });
+            if !installed {
+                return Err("npm left an incomplete Lighthouse dependency".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Windows cannot rename over a populated directory. Keep the old tree until
+/// the fully verified sibling is in place, restoring it if publication fails.
+fn replace_lighthouse(staging: &Path, prefix: &Path) -> Result<(), String> {
+    let backup = prefix.with_file_name(format!(".lighthouse-previous-{}", uuid::Uuid::new_v4().simple()));
+    let had_previous = prefix.is_dir();
+    if had_previous {
+        std::fs::rename(prefix, &backup).map_err(|err| format!("failed to move previous Lighthouse aside: {err}"))?;
+    }
+    if let Err(err) = std::fs::rename(staging, prefix) {
+        if had_previous {
+            std::fs::rename(&backup, prefix).map_err(|restore| {
+                format!("failed to publish Lighthouse ({err}) and restore the previous install ({restore})")
+            })?;
+        }
+        return Err(format!("failed to publish Lighthouse: {err}"));
+    }
+    if had_previous {
+        if let Err(err) = std::fs::remove_dir_all(&backup) {
+            tracing::warn!(error = %err, "failed to clean previous Lighthouse directory");
+        }
+    }
+    Ok(())
+}
+
+fn install_npm_package(
+    rt: &DiscoveredRuntime,
+    node_bin: &Path,
+    npm_runner: &DiscoveredNpm,
+    env: &Env,
+    prefix: &Path,
+    package: String,
+    timeout: Duration,
+) -> Result<(), String> {
+    let args = vec![
+        OsString::from("install"),
+        OsString::from("--prefix"),
+        prefix.as_os_str().to_os_string(),
+        OsString::from("--no-audit"),
+        OsString::from("--no-fund"),
+        OsString::from("--no-save"),
+        OsString::from("--ignore-scripts"),
+        OsString::from(package),
+    ];
+    let (program, args) = build_npm_invocation(node_bin, npm_runner, args, env);
+    run_tracked_provisioning_step(
+        "npm runtime install",
+        &program,
+        args,
+        &rt.browser_root,
+        env,
+        node_bin.parent(),
+        &[(OsString::from("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), OsString::from("1"))],
+        timeout,
+        None,
+    )
 }
 
 /// Runs one tracked Choice B provisioning child process with bounded timeout, drained stdio pipes,
@@ -250,7 +371,7 @@ pub(crate) fn run_tracked_provisioning_step(
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let (Some(report), Some(pct)) = (on_download_progress, rx.try_iter().last()) {
-            report(format!("Step 2 of 3: Downloading Chrome for Testing ({pct}%)…"));
+            report(format!("Step 2 of 4: Downloading Chrome for Testing ({pct}%)…"));
         }
         match tracked.child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -312,6 +433,48 @@ pub(crate) fn run_tracked_provisioning_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighthouse_staging_checks_declared_dependencies_in_hoisted_and_nested_layouts() {
+        let staging = tempfile::tempdir().unwrap();
+        let modules = staging.path().join("node_modules");
+        let lighthouse = modules.join("lighthouse");
+        std::fs::create_dir_all(lighthouse.join("core")).unwrap();
+        std::fs::write(lighthouse.join("core/index.js"), "export default async () => ({});").unwrap();
+        std::fs::write(
+            lighthouse.join("package.json"),
+            r#"{"version":"12.8.2","dependencies":{"axe-core":"^4.10.3","other":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let axe = modules.join("axe-core");
+        std::fs::create_dir(&axe).unwrap();
+        std::fs::write(axe.join("package.json"), "{}").unwrap();
+        let other = lighthouse.join("node_modules/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("package.json"), "{}").unwrap();
+        assert!(verify_staged_lighthouse(staging.path()).is_err(), "missing axe.min.js");
+        std::fs::write(axe.join("axe.min.js"), "/* test */").unwrap();
+        verify_staged_lighthouse(staging.path()).unwrap();
+        std::fs::remove_file(other.join("package.json")).unwrap();
+        assert!(verify_staged_lighthouse(staging.path()).is_err(), "missing nested dependency");
+    }
+
+    #[test]
+    fn lighthouse_replacement_restores_on_rename_failure_and_removes_the_backup_on_success() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path().join("lighthouse");
+        std::fs::create_dir(&prefix).unwrap();
+        std::fs::write(prefix.join("old"), "keep until replaced").unwrap();
+        let staging = root.path().join(".lighthouse-staging-test");
+        assert!(replace_lighthouse(&staging, &prefix).is_err());
+        assert!(prefix.join("old").is_file());
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("new"), "new").unwrap();
+        replace_lighthouse(&staging, &prefix).unwrap();
+        assert!(prefix.join("new").is_file());
+        assert!(!prefix.join("old").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn installer_hint_skips_a_url_cut_by_the_stderr_tail_boundary() {

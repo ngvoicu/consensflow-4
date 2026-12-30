@@ -1155,7 +1155,86 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     const page = await openCapabilities(capabilitiesHost({ runtime: READY_RUNTIME, settings: { browserUse: "consensflow" } }));
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(button(page, "Repair runtime")).toBeUndefined();
     expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+  });
+
+  it("keeps Ready quiet with no Repair button when canAutoProvision is false, even if detail is present", async () => {
+    const page = await openCapabilities(
+      capabilitiesHost({
+        runtime: { ...READY_RUNTIME, canAutoProvision: false, detail: "Browser runtime is up to date." },
+        settings: { browserUse: "consensflow" },
+      }),
+    );
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(button(page, "Repair runtime")).toBeUndefined();
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+  });
+
+  it("shows detail and Repair runtime on a Ready runtime with canAutoProvision true, and sends hostBrowserProvision on click", async () => {
+    const missingLighthouse = "Page checks with Lighthouse are not installed. Repair runtime adds them.";
+    const host = capabilitiesHost({
+      runtime: { ...READY_RUNTIME, canAutoProvision: true, detail: missingLighthouse },
+      settings: { browserUse: "consensflow" },
+    });
+    const page = await openCapabilities(host);
+    // Opening Settings only reads capabilities; it does not auto-provision.
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBe(missingLighthouse);
+    expect(buttonsOf(page)).toEqual(["Repair runtime", "Open CF4 browser", "Run checks"]);
+    expect(button(page, "Repair runtime")?.className).toBe("quiet-button");
+
+    const letGo = host.hold("hostBrowserProvision");
+    await press(button(page, "Repair runtime"));
+    expect(host.sent.at(-1)).toEqual({ op: "hostBrowserProvision" });
+    expect(statusOf(page)).toBe(INSTALLING);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Installing");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(button(page, "Repair runtime")).toBeUndefined();
+    letGo();
+    await settle();
+
+    expect(statusOf(page)).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(button(page, "Repair runtime")).toBeUndefined();
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
+  });
+
+  it("keeps Ready with failure-retry detail and Repair runtime when Lighthouse install fails", async () => {
+    const retryHint = "Lighthouse could not be installed: network error. The browser works. Repair runtime tries again.";
+    const host = capabilitiesHost({
+      runtime: { ...READY_RUNTIME, canAutoProvision: true, detail: retryHint },
+      settings: { browserUse: "consensflow" },
+    });
+    const bridge: Bridge = {
+      onEvent: host.bridge.onEvent,
+      request: async (req) => {
+        const answer = await host.bridge.request(req);
+        return req.op === "hostBrowserProvision" && answer.kind === "hostCapabilities"
+          ? { ...answer, view: { ...answer.view, browserRuntime: { ...READY_RUNTIME, canAutoProvision: true, detail: retryHint } } }
+          : answer;
+      },
+    };
+    const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" />);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBe(retryHint);
+    expect(button(page, "Repair runtime")?.disabled).toBe(false);
+
+    await press(button(page, "Repair runtime"));
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBe(retryHint);
+    expect(button(page, "Repair runtime")?.disabled).toBe(false);
   });
 
   it("has the host install the runtime the moment ConsensFlow is picked for Browser Use, says so while it runs, and shows it ready", async () => {

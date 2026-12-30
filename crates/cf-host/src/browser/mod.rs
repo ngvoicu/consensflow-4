@@ -185,17 +185,18 @@ pub enum BrowserProvisionError {
 pub struct ProvisionLockGuard {
     provisioning: Option<Arc<AtomicBool>>,
     provision_detail: Option<Arc<Mutex<Option<String>>>>,
+    repair_only: AtomicBool,
 }
 
 impl ProvisionLockGuard {
     /// Creates an inert unlocked guard for mock or non-provisioning engines.
     pub fn unlocked() -> Self {
-        Self { provisioning: None, provision_detail: None }
+        Self { provisioning: None, provision_detail: None, repair_only: AtomicBool::new(false) }
     }
 
     /// Creates an armed guard that resets `provisioning` back to `false` on `Drop`.
     pub(crate) fn new(provisioning: Arc<AtomicBool>) -> Self {
-        Self { provisioning: Some(provisioning), provision_detail: None }
+        Self { provisioning: Some(provisioning), provision_detail: None, repair_only: AtomicBool::new(false) }
     }
 
     fn with_detail(mut self, detail: Arc<Mutex<Option<String>>>) -> Self {
@@ -207,6 +208,15 @@ impl ProvisionLockGuard {
         if let Some(slot) = &self.provision_detail {
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = detail;
         }
+    }
+
+    /// Only optional diagnostics were installed. The returned probe is not a disposable self-test.
+    fn mark_repair_only(&self) {
+        self.repair_only.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn repair_only(&self) -> bool {
+        self.repair_only.load(Ordering::SeqCst)
     }
 
     /// Returns `true` iff this guard holds the exact `provisioning` flag passed by the engine.
@@ -353,9 +363,8 @@ pub trait BrowserEngine: Send + Sync {
         Ok(ProvisionLockGuard::unlocked())
     }
 
-    /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
-    /// Chrome for Testing binary strictly within `env` while the caller holds `guard`, then runs
-    /// `self_test_in_env` (`m-5361`).
+    /// Installs and self-tests the browser while the caller holds `guard`. An already Ready
+    /// runtime needs only optional diagnostics and returns its existing availability probe.
     fn provision_in_env_locked(
         &self,
         _env: &Env,
@@ -366,8 +375,7 @@ pub trait BrowserEngine: Send + Sync {
         ))
     }
 
-    /// Provisions ConsensFlow's pinned host-private `playwright-core` runtime and revision-matched
-    /// Chrome for Testing binary strictly within `env`, then runs `self_test_in_env` (`m-5361`).
+    /// Acquires the install lock and installs or repairs the host-private browser runtime.
     fn provision_in_env(&self, env: &Env) -> Result<BrowserEngineProbe, BrowserProvisionError> {
         let guard = self.acquire_provision_lock()?;
         self.provision_in_env_locked(env, &guard)
@@ -1301,9 +1309,8 @@ impl BrowserService {
         self.core.engine.acquire_provision_lock()
     }
 
-    /// Provisions ConsensFlow's pinned host-private browser runtime and revision-matched Chrome
-    /// for Testing binary strictly within `env` while the caller holds `guard`, returning the
-    /// verified disposable self-test probe (`m-5361`).
+    /// Returns the disposable self-test after a full install, or the availability probe
+    /// for an already Ready runtime when `guard.repair_only()`.
     pub fn provision_in_env_locked(
         &self,
         env: &Env,
@@ -1325,9 +1332,7 @@ impl BrowserService {
         self.core.engine.runtime_status_after_provision(&effective, disposable_verified, guard)
     }
 
-    /// Provisions ConsensFlow's pinned host-private browser runtime and revision-matched Chrome
-    /// for Testing binary strictly within `env`, returning the verified disposable self-test probe
-    /// (`m-5361`).
+    /// Acquires the install lock and installs or repairs the host-private browser runtime.
     pub fn provision_in_env(&self, env: &Env) -> Result<BrowserEngineProbe, BrowserProvisionError> {
         let guard = self.acquire_provision_lock()?;
         self.provision_in_env_locked(env, &guard)

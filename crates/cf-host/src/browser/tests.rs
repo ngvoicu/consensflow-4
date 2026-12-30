@@ -9531,12 +9531,55 @@ export default {{ chromium }};
         assert_eq!(probe_exact.browser_version.as_deref(), Some("chromium-rev-1259"));
         let st_ready = engine.runtime_status_in_env(&env, true);
         assert_eq!(st_ready.state, BrowserRuntimeState::Ready, "{st_ready:?}");
-        assert!(!st_ready.can_auto_provision);
+        assert!(st_ready.can_auto_provision, "Lighthouse is missing");
+        assert_eq!(
+            st_ready.detail.as_deref(),
+            Some("Page checks with Lighthouse are not installed. Repair runtime adds them.")
+        );
         assert!(st_ready.disposable_verified);
         assert_eq!(st_ready.installed_playwright_version.as_deref(), Some("1.66.0"));
         assert_eq!(st_ready.expected_chromium_revision.as_deref(), Some("1259"));
         assert_eq!(st_ready.installed_chromium_revision.as_deref(), Some("1259"));
         assert_eq!(st_ready.persistent_browser_kind, PersistentBrowserKind::CftTrustedOnly);
+
+        let fingerprint = engine.runtime_fingerprint_in_env(&env);
+        let mut external = env.clone();
+        external.set("CF4_PLAYWRIGHT_MODULE", pw_dir.join("index.mjs"));
+        let overridden = engine.runtime_status_in_env(&external, true);
+        assert_eq!(overridden.state, BrowserRuntimeState::Ready);
+        assert!(!overridden.can_auto_provision);
+        assert_eq!(overridden.detail, None);
+        assert!(engine.provision_in_env(&external).unwrap().available);
+        assert!(!browser_root.join("lighthouse").exists());
+
+        let lighthouse = browser_root.join("lighthouse/node_modules/lighthouse");
+        let marker = browser_root.join("lighthouse/.cf4-lighthouse-complete");
+        std::fs::create_dir_all(lighthouse.join("core")).unwrap();
+        std::fs::write(lighthouse.join("package.json"), r#"{"version":"12.8.2"}"#).unwrap();
+        std::fs::write(&marker, "12.8.2").unwrap();
+        assert_eq!(engine.runtime_status_in_env(&env, true), st_ready, "missing entry point");
+        std::fs::write(lighthouse.join("core/index.js"), "export default async () => ({});").unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(engine.runtime_status_in_env(&env, true), st_ready, "unmarked partial install");
+        assert!(engine.discover(&env).lighthouse_module.is_none());
+        std::fs::write(&marker, "12.8.1").unwrap();
+        assert_eq!(engine.runtime_status_in_env(&env, true), st_ready, "obsolete completion marker");
+        std::fs::write(&marker, "12.8.2").unwrap();
+        std::fs::write(lighthouse.join("package.json"), r#"{"version":"13.0.0"}"#).unwrap();
+        assert_eq!(engine.runtime_status_in_env(&env, true), st_ready, "wrong version");
+        std::fs::remove_file(sibling_npm).unwrap();
+        let no_npm = engine.runtime_status_in_env(&env, true);
+        assert_eq!(no_npm.state, BrowserRuntimeState::Ready);
+        assert!(!no_npm.can_auto_provision);
+        assert_eq!(no_npm.detail, st_ready.detail);
+
+        std::fs::write(lighthouse.join("package.json"), r#"{"version":"12.8.2"}"#).unwrap();
+        let installed = engine.runtime_status_in_env(&env, true);
+        assert_eq!(installed.state, BrowserRuntimeState::Ready);
+        assert!(!installed.can_auto_provision);
+        assert_eq!(installed.detail, None);
+        assert_eq!(engine.runtime_fingerprint_in_env(&env), fingerprint);
+        assert_eq!(engine.probe_in_env(&env), probe_exact);
     }
 
     #[test]
@@ -9983,6 +10026,14 @@ export default {{ chromium }};
         );
     }
 
+    const INSTALL_STUB_LIGHTHOUSE: &str = r#"if [ "$prev" = "lighthouse@12.8.2" ]; then
+  lh_dir="$prefix/node_modules/lighthouse"
+  mkdir -p "$lh_dir/core"
+  printf '{"version":"12.8.2"}\n' > "$lh_dir/package.json"
+  printf 'export default async () => ({});\n' > "$lh_dir/core/index.js"
+  exit 0
+fi"#;
+
     #[test]
     fn choice_b_offline_provisioning_success_busy_refusal_prerequisite_refusal_and_failure_state() {
         use cf_proto::BrowserRuntimeState;
@@ -10041,7 +10092,7 @@ export default {{ chromium }};
             format!(
                 r##"#!/bin/sh
 set -eu
-printf '%s\n' "$@" > '{npm_args_log}'
+printf '%s\n' "$@" >> '{npm_args_log}'
 prefix=""
 prev=""
 for a in "$@"; do
@@ -10050,6 +10101,7 @@ for a in "$@"; do
   fi
   prev="$a"
 done
+{INSTALL_STUB_LIGHTHOUSE}
 pw_dir="$prefix/node_modules/playwright-core"
 mkdir -p "$pw_dir"
 cat > "$pw_dir/package.json" <<'EOF'
@@ -10138,7 +10190,7 @@ EOF
             std::fs::write(cli_args_log.with_extension("txt.release"), "").unwrap();
             let probe = install.join().unwrap().expect("offline provisioning must succeed");
             assert_eq!(progress.state, BrowserRuntimeState::Provisioning, "{progress:?}");
-            assert_eq!(progress.detail.as_deref(), Some("Step 2 of 3: Downloading Chrome for Testing (40%)…"));
+            assert_eq!(progress.detail.as_deref(), Some("Step 2 of 4: Downloading Chrome for Testing (40%)…"));
             probe
         });
         assert!(prov_probe.available, "{prov_probe:?}");
@@ -10146,18 +10198,36 @@ EOF
 
         let npm_args: Vec<String> =
             std::fs::read_to_string(&npm_args_log).unwrap().lines().map(str::to_owned).collect();
-        assert_eq!(
-            npm_args,
-            vec![
+        let install_args = |prefix: &str, package: String| {
+            [
                 "install".to_owned(),
                 "--prefix".to_owned(),
-                browser_root.join("runtime").to_string_lossy().into_owned(),
+                browser_root.join(prefix).to_string_lossy().into_owned(),
                 "--no-audit".to_owned(),
                 "--no-fund".to_owned(),
                 "--no-save".to_owned(),
                 "--ignore-scripts".to_owned(),
-                format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}"),
+                package,
             ]
+        };
+        let staging = Path::new(&npm_args[10]);
+        assert_eq!(staging.parent(), Some(browser_root.as_path()));
+        let name = staging.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".lighthouse-staging-"));
+        assert!(!staging.exists());
+        assert_eq!(
+            npm_args,
+            [
+                install_args("runtime", format!("playwright-core@{PINNED_PLAYWRIGHT_VERSION}")),
+                install_args(name, "lighthouse@12.8.2".to_owned()),
+            ]
+            .concat()
+        );
+        assert!(browser_root.join("runtime/node_modules/playwright-core/index.mjs").is_file());
+        assert!(browser_root.join("lighthouse/node_modules/lighthouse/core/index.js").is_file());
+        assert_eq!(
+            std::fs::read_to_string(browser_root.join("lighthouse/.cf4-lighthouse-complete")).unwrap(),
+            "12.8.2"
         );
         let cli_log: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cli_args_log).unwrap()).unwrap();
@@ -10228,7 +10298,7 @@ EOF
         assert_eq!(mid_status.state, BrowserRuntimeState::Provisioning, "{mid_status:?}");
         assert_eq!(
             mid_status.detail.as_deref(),
-            Some("Step 1 of 3: Installing browser runtime (playwright-core 1.66.0)…")
+            Some("Step 1 of 4: Installing browser runtime (playwright-core 1.66.0)…")
         );
         assert!(!mid_status.can_auto_provision);
         let busy_err = svc_busy.provision_in_env(&env_ok).unwrap_err();
@@ -10277,6 +10347,13 @@ const path = require("node:path");
 const argv = process.argv.slice(2);
 const prefixIdx = argv.indexOf("--prefix");
 if (prefixIdx < 0 || !argv[prefixIdx + 1]) process.exit(2);
+if (argv.includes("lighthouse@12.8.2")) {{
+  const dir = path.join(argv[prefixIdx + 1], "node_modules", "lighthouse");
+  fs.mkdirSync(path.join(dir, "core"), {{ recursive: true }});
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({{version: "12.8.2"}}));
+  fs.writeFileSync(path.join(dir, "core/index.js"), "export default async () => ({{}});");
+  process.exit(0);
+}}
 const pwDir = path.join(argv[prefixIdx + 1], "node_modules", "playwright-core");
 fs.mkdirSync(pwDir, {{ recursive: true }});
 fs.writeFileSync(path.join(pwDir, "package.json"), JSON.stringify({{ name: "playwright-core", version: "1.66.0" }}));
@@ -10347,6 +10424,7 @@ fs.writeFileSync(
         let status = svc.runtime_status_in_env(&win_session0_env, true);
         assert_eq!(status.state, BrowserRuntimeState::Ready, "{status:?}");
         assert!(status.disposable_verified);
+        assert_eq!(status.detail, None);
 
         // 2. Disposable `Isolated` browser automation succeeds cleanly in Windows Session 0!
         let proj = test_project(1, "win-s0");
@@ -10778,6 +10856,7 @@ for a in "$@"; do
   if [ "$prev" = "--prefix" ]; then prefix="$a"; fi
   prev="$a"
 done
+{INSTALL_STUB_LIGHTHOUSE}
 pw_dir="$prefix/node_modules/playwright-core"
 mkdir -p "$pw_dir"
 printf '{{"name":"playwright-core","version":"1.66.0"}}\n' > "$pw_dir/package.json"
@@ -10839,7 +10918,7 @@ EOF
         // holder can inspect settled Ready status via runtime_status_after_provision!
         let active = svc.runtime_status_in_env(&env, false);
         assert_eq!(active.state, BrowserRuntimeState::Provisioning);
-        assert_eq!(active.detail.as_deref(), Some("Step 3 of 3: Running browser self-test…"));
+        assert_eq!(active.detail.as_deref(), Some("Step 4 of 4: Installing Lighthouse 12.8.2…"));
         assert!(matches!(svc.acquire_provision_lock(), Err(BrowserProvisionError::Busy(_))));
         let settled = svc.runtime_status_after_provision(&env, true, &guard);
         assert_eq!(settled.state, BrowserRuntimeState::Ready, "{settled:?}");
