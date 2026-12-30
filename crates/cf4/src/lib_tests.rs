@@ -1929,12 +1929,11 @@ fn the_permission_timeout_hook_denies_main_and_subagent_tools_and_skips_non_tool
 }
 
 /// `ITR-04`: `cf4 session-role --stop`, as agy runs it as a turn ends: the turn goes on, once,
-/// where the model service's 404 ended the terminal's own agent's. Nothing for any other end
-/// and for what cannot be read, never an error. The host is asked nothing, and hears nothing
-/// of the session.
+/// where the model service's 404 ended the terminal's own agent's. Errors, unreadable events
+/// and fully idle turns never report an open prompt to the host.
 #[cfg(unix)]
 #[test]
-fn the_stop_hook_has_agy_go_on_after_a_404_and_asks_the_host_nothing() {
+fn the_stop_hook_has_agy_go_on_after_a_404_without_asking_the_host() {
     let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let host = socket_host_telling(Does::Answers, 1, tell);
     let stop = |event: &str| {
@@ -1968,6 +1967,45 @@ fn the_stop_hook_has_agy_go_on_after_a_404_and_asks_the_host_nothing() {
         assert_eq!(stop(event), nothing, "{event:?}");
     }
     assert!(all(&mut heard).is_empty());
+}
+
+/// agy keeps reporting work after a root turn leaves a command running. Only then does the
+/// hook tell the host the prompt is open, without naming or changing the session.
+#[cfg(unix)]
+#[test]
+fn the_stop_hook_reports_only_an_open_root_prompt_and_is_always_silent_about_it() {
+    const SILENT: (u8, String, String) = (0, String::new(), String::new());
+    let hook = ["session-role", "--stop"];
+    let shell = [("CF4_MEMBER", "rg-w1"), ("CF4_SESSION_FROM", "OWN"), ("OWN", "c-1")];
+    let event = serde_json::json!({
+        "hookEventName": "Stop", "conversationId": "c-1", "rootConversationId": "c-1",
+        "fullyIdle": false, "terminationReason": "NO_TOOL_CALL",
+    });
+    let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let host = socket_host_telling(Does::Answers, 1, tell);
+    for (field, value) in [
+        ("fullyIdle", serde_json::json!(true)),
+        ("terminationReason", serde_json::json!("ERROR")),
+        ("terminationReason", serde_json::Value::Null),
+        ("conversationId", serde_json::json!("child")),
+    ] {
+        let mut other = event.clone();
+        other[field] = value;
+        assert_eq!(cf4_with(&host.socket, &shell, &hook, &other.to_string()), SILENT);
+        assert!(all(&mut heard).is_empty(), "{other}");
+    }
+    let ended = event.to_string();
+    assert_eq!(cf4_with(&host.socket, &shell, &hook, &ended), SILENT);
+    assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::PromptOpen, session: None, .. }]));
+    host.serving.join().unwrap();
+
+    // Older hosts can close the line or refuse the unknown call. The host may also be gone.
+    for does in [Does::Drops, Does::Refuses] {
+        let host = socket_host(does, 1);
+        assert_eq!(cf4_with(&host.socket, &shell, &hook, &ended), SILENT);
+    }
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(cf4_with(&home.path().join("none.sock"), &shell, &hook, &ended), SILENT);
 }
 
 /// `BC-01`: on the command line a call that fails keeps its exit code (1). The person reads

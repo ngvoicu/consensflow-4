@@ -471,6 +471,7 @@ impl BoardRuntime {
             }
         }
         let on = OnProject { caller, pass: request.pass, project: &project, prepared };
+        self.note_turn_by_hook(caller, request.pass, &call);
         let reply = self.in_project(&on, call, changes)?;
         if let Some(name) = &kind.standing_hire {
             changes.hired = Some((project.clone(), name.clone()));
@@ -555,9 +556,11 @@ impl BoardRuntime {
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
             | BoardCall::CounselCopy { .. } => self.message_call(on, call),
-            BoardCall::History { .. } | BoardCall::Screen { .. } | BoardCall::RoleBrief | BoardCall::Started => {
-                self.history_call(on, call, changes)
-            }
+            BoardCall::History { .. }
+            | BoardCall::Screen { .. }
+            | BoardCall::RoleBrief
+            | BoardCall::Started
+            | BoardCall::PromptOpen => self.history_call(on, call, changes),
             BoardCall::SpecsTree | BoardCall::SpecsFile { .. } => self.specs_call(on, call),
             BoardCall::MemorySearch { .. } | BoardCall::MemorySave { .. } | BoardCall::MemoryWithdraw { .. } => {
                 self.memory_call(on, call)

@@ -27,16 +27,42 @@ pub(crate) const fn agent_reads_reply(call: &BoardCall) -> bool {
             | BoardCall::Started
             | BoardCall::TeamNews { .. }
             | BoardCall::MidTurnCheck
+            | BoardCall::PromptOpen
     )
 }
 
 impl BoardRuntime {
+    /// While agy reports `working` for a background job, only its hooks mark the turns in between.
+    pub(super) fn note_turn_by_hook(&self, caller: &Caller, pass: Option<&str>, call: &BoardCall) {
+        let Caller::Member(member) = caller else { return };
+        let opened = match call {
+            BoardCall::PromptOpen => true,
+            // A worker with its own conversation arguments has no start hook. Its mid-turn
+            // check also proves the turn began if the start hook never reached the host.
+            BoardCall::Started | BoardCall::MidTurnCheck | BoardCall::TeamNews { ends: false, told: None, .. } => false,
+            _ => return,
+        };
+        let key = self.key_of_caller(member);
+        let mut slots = self.slots();
+        let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut());
+        let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) else { return };
+        // Preserve read_this_turn across turns agy starts itself. Retry and interruption
+        // recovery use the entire turn reported by the harness.
+        let changed =
+            if opened { live.telling.prompt_opened(self.uptime_ms().as_u64()) } else { live.telling.turn_began() };
+        drop(slots);
+        if changed {
+            self.announce(member.id);
+        }
+    }
+
     /// What [`BoardCall::MidTurnCheck`] gives the hook of `member`'s terminal, run with `pass`.
     pub(super) fn waits_mid_turn(&self, member: &Member, pass: Option<&str>) -> Result<BoardReply, BoardError> {
+        let key = self.key_of_caller(member);
         let mut read_role = false;
         if let Some(live) = self
             .slots()
-            .get_mut(&self.key_of_caller(member))
+            .get_mut(&key)
             .and_then(|slot| slot.live.as_mut())
             .filter(|live| Some(live.grant.as_str()) == pass)
         {

@@ -105,7 +105,7 @@ fn one_message(
 }
 
 impl BoardRuntime {
-    /// `History`, `Screen`, `RoleBrief` and `Started`.
+    /// `History`, `Screen`, `RoleBrief` and the session and prompt notifications.
     pub(super) fn history_call(
         &self,
         on: &OnProject<'_>,
@@ -130,8 +130,14 @@ impl BoardRuntime {
                 }
                 Caller::Person => Err(refused("role brief is for a team member")),
             },
-            // The session it names was heard before it, with the call ([`BoardRuntime::hear_session`]).
+            // Dispatch already heard the session or prompt (`hear_session`, `note_turn_by_hook`).
             BoardCall::Started => Ok(BoardReply::Heard),
+            BoardCall::PromptOpen => match caller {
+                Caller::Member(_) => Ok(BoardReply::Heard),
+                Caller::Person => Err(BoardError::NotAllowed(
+                    "only a team member's own terminal can report an open prompt".to_owned(),
+                )),
+            },
             _ => Err(misrouted("history")),
         }
     }

@@ -134,7 +134,7 @@ impl BoardRuntime {
         let now_ms = self.uptime_ms().as_u64();
         self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
             live.telling.held(now_ms, Some(msg.id)) == Some(cf_engine::Hold::Working)
-                || (live.telling.in_turn() && live.telling.state() == Some(ProgramState::Working))
+                || (live.telling.at_work() && live.telling.state() == Some(ProgramState::Working))
         })
     }
 }

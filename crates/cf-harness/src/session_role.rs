@@ -27,8 +27,9 @@
 //! then goes on in the same turn with what that says, which Grok keeps as if the person had typed it, so
 //! it is marked as the board's ([`stop_takes_an_answer`]).
 //!
-//! An agy terminal has one that runs as each turn ends, `cf4 session-role --stop`
-//! ([`crate::agy::stop_answer`]), which asks no host.
+//! As an agy turn ends, `cf4 session-role --stop` can ask agy to continue after a 404
+//! ([`crate::agy::stop_answer`]) or tell the host the prompt is open while work runs in the
+//! background ([`crate::agy::leaves_work_running`]).
 //!
 //! The board is the team member's alone, not its sub-agents'. Claude Code and Muse Code let the
 //! sub-agents of a terminal call the MCP servers of that terminal, and say whose call each is to a

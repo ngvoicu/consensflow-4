@@ -2209,6 +2209,9 @@ pub enum BoardCall {
         #[ts(type = "number")]
         id: i64,
     },
+    /// A member's hook reports that its prompt can take messages while background work continues.
+    /// Leaves the terminal working and marks nothing read.
+    PromptOpen,
 }
 
 impl BoardCall {
@@ -2367,7 +2370,7 @@ pub enum BoardReply {
     ForYou {
         messages: Vec<MessageView>,
     },
-    /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
+    /// The board heard the session ([`BoardCall::Started`]) or the open prompt ([`BoardCall::PromptOpen`]).
     Heard,
     /// What [`BoardCall::TeamNews`] gives: what the terminal's session lacks of its role brief and
     /// rules, then the news of the team it has not been told, never more than a hook may print, with
@@ -2933,6 +2936,7 @@ pub(crate) mod tests {
             BoardCall::RoutineSetEnabled { id: 1, enabled: true },
             BoardCall::RoutineRemove { id: 1 },
             BoardCall::RoutineRunNow { id: 1 },
+            BoardCall::PromptOpen,
             BoardCall::MembersAdd { members: Vec::new() },
             BoardCall::QuestionDismiss { message_id: s() },
             BoardCall::MessageApprove { message_id: s(), body: None, reviewed: None },
@@ -3338,6 +3342,14 @@ pub(crate) mod tests {
         let read_role = BoardReply::MidTurn { count: 0, read_role: true };
         assert_eq!(serde_json::to_value(&read_role).unwrap(), wire);
         assert_eq!(serde_json::from_value::<BoardReply>(wire).unwrap(), read_role);
+    }
+
+    #[test]
+    fn an_open_prompt_is_reported_as_a_read_only_call() {
+        let wire = serde_json::json!({"call": "promptOpen"});
+        assert_eq!(serde_json::to_value(BoardCall::PromptOpen).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), BoardCall::PromptOpen);
+        assert!(BoardCall::PromptOpen.is_read_only() && !BoardCall::PromptOpen.is_durable_mutation());
     }
 
     /// `BCC-03`: an edit's `needs` absent leaves them as they are, and empty clears them: the two

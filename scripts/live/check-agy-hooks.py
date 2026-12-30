@@ -8,7 +8,9 @@ A throwaway host, built from this repository, starts a Chief and a worker on the
 with agy's model at a stand-in on this machine, and what the stand-in was sent is read:
   - each member's role instructions (the launch's always-on rule);
   - the team news of the turn that starts in the Chief's terminal (`cf4 session-role --turn`);
-  - the notice that a message waits, inside the worker's turn (`cf4 session-role --mid-turn`).
+  - the notice that a message waits, inside the worker's turn (`cf4 session-role --mid-turn`);
+  - in terminal mode, the message itself in the next turn, while a background command from
+    the first turn still runs (`cf4 session-role --stop`). The command must also finish.
 
 `--mode terminal` (the default) is how ConsensFlow runs agy: in a terminal of the host's. `--mode
 print` (macOS) has each launch run `agy -p` instead, through a stand-in `agy` on the host's PATH.
@@ -51,37 +53,53 @@ def print_mode_agy(folder, agy):
     shim.chmod(0o755)
 
 
-def run_command(line):
-    return "run_command", {"CommandLine": line, "WaitMsBeforeAsync": 10000, "toolSummary": "check"}
+def run_command(line, wait_ms=10000):
+    return "run_command", {"CommandLine": line, "WaitMsBeforeAsync": wait_ms, "toolSummary": "check"}
 
 
 class Worker:
     """What the stand-in has the worker do in its turn: read its inbox, then run one more command,
-    with a message posted to it while that is asked for. Every other request is answered in
-    words."""
+    with a message posted to it while that is asked for. In terminal mode leave that command
+    running and read the message when the board sends the next inbox line."""
 
-    def __init__(self, mark, post):
+    def __init__(self, mark, post, work=None):
         self.mark = mark
         self.post = post
+        self.note = f"One more thing. {secrets.token_hex(8)}"
         self.posted_at = None
         self.tried = False
+        self.work = work
+        self.read_while_running = False
 
     def __call__(self, asked):
         if not asked.get("tools") or self.mark not in json.dumps(asked):
             return None
-        run = sum("functionResponse" in part for message in asked.get("contents", [])
-                  for part in message.get("parts", []))
-        if run == 0:
+        contents = asked.get("contents", [])
+        results = [part["functionResponse"] for message in contents
+                   for part in message.get("parts", []) if "functionResponse" in part]
+        if not results:
             return run_command("cf4 inbox")
-        if run == 1 and not self.tried:
+        if len(results) == 1 and not self.tried:
             self.tried = True
             self.posted_at = self.post()
+            if self.work:
+                pause = "Start-Sleep -Seconds 15" if os.name == "nt" else "sleep 15"
+                return run_command(f"echo start > started; {pause}; echo end > finished", wait_ms=200)
             return run_command("echo go on")
+        if self.work and self.posted_at is not None:
+            # End the first turn in words. Only a fresh inbox line should start another read.
+            if len(results) == 2 and "Read your board inbox with" in json.dumps(contents[-1]):
+                return run_command("cf4 inbox")
+            if self.note in json.dumps(results[-1]) and (self.work / "started").exists() and not self.finished():
+                self.read_while_running = True
         return None
+
+    def finished(self):
+        return (self.work / "finished").exists()
 
 
 def check(place, programs, mode):
-    """Runs the team on the box `place` and gives the three checks by name."""
+    """Runs the team on the box `place` and gives the checks by name."""
     cf4_path = programs / ("cf4" + EXE)
 
     def cf4(*args):
@@ -92,14 +110,14 @@ def check(place, programs, mode):
 
     def post():
         try:
-            cf4("say", "w1", "One more thing.")
+            cf4("say", "w1", worker.note)
         except RuntimeError as why:
             print(why, file=sys.stderr)
             return None
         return len(model.asked)
 
     chief_mark, worker_mark = (f"{role}-RULE-{secrets.token_hex(4)}" for role in ("CHIEF", "WORKER"))
-    worker = Worker(worker_mark, post)
+    worker = Worker(worker_mark, post, place.work if mode == "terminal" else None)
     model = provider.Model(worker)
     # A path on every system: the host keeps a lock file beside it, and on Windows it and `cf4`
     # each make the named pipe's name of it (`cf_host::wire::pipe_name`).
@@ -126,10 +144,14 @@ def check(place, programs, mode):
         cf4("task", "new", "Check the hooks", "--brief", "Nothing to change.", "--to", "w1")
 
         def found():
-            return verdict.reached(list(model.asked), (chief_mark, worker_mark), worker.posted_at)
+            results = verdict.reached(list(model.asked), (chief_mark, worker_mark), worker.posted_at)
+            if mode == "terminal":
+                results["--stop inbox read during background command"] = worker.read_while_running
+                results["background command finished"] = worker.finished()
+            return results
 
         try:
-            wait(WAIT_SECONDS, "all three to reach the model", lambda: all(found().values()), host)
+            wait(WAIT_SECONDS, "the hooks and command", lambda: all(found().values()), host)
         except TimeoutError as why:
             print(why, file=sys.stderr)
             for terminal in (["chief"], ["w1", "T-1"]):

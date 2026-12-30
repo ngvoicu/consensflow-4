@@ -1,0 +1,244 @@
+//! agy 1.6.5 reports `working` while a background command, timer or sub-agent runs. Only hooks
+//! mark the turns in between. The board may deliver a message and must keep the terminal alive.
+
+use cf_proto::Osc7501Record;
+
+use super::*;
+
+const CURRENT: &str = "rg-current";
+/// Another run of the same member's, over by now.
+const ENDED: &str = "rg-ended";
+
+struct Terminal {
+    rt: Arc<BoardRuntime>,
+    project: cf_ledger::Project,
+    key: PaneKey,
+    pane_id: String,
+    pane: Arc<PaneHandle>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Terminal {
+    /// A member at work on a real pane that only echoes its input.
+    async fn at_work(role: MemberRole) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let project = project_of(&rt, tmp.path(), "p");
+        let chief = member_on(&rt, &project, "chief", MemberRole::Chief, "mock", None);
+        let key = if role == MemberRole::Chief {
+            PaneKey::own(chief.id)
+        } else {
+            let worker = member_on(&rt, &project, "w1", role, "mock", None);
+            routed_task_on(&rt, &project, &worker)
+        };
+        for grant in [CURRENT, ENDED] {
+            rt.board.ledger().run_grant_issue(grant, key.member, key.task, 1, 10_000).unwrap();
+        }
+        let mut cfg = PaneConfig::new("/bin/cat", tmp.path().to_string_lossy().into_owned());
+        cfg.inherit = Some(Vec::new());
+        let pane_id = rt.panes.spawn(cfg).unwrap();
+        let pane = rt.panes.get(&pane_id).unwrap();
+        let live = dummy_live_pane(&pane_id, CURRENT, Telling::new(Way::Typed { enter_after_ms: 0 }, 0, 0));
+        rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+        let it = Self { rt, project, key, pane_id, pane, _tmp: tmp };
+        it.reports(ProgramState::Idle).await;
+        it.reports(ProgramState::Working).await;
+        it
+    }
+
+    async fn reports(&self, state: ProgramState) {
+        let root = Osc7501Record {
+            state,
+            kind: None,
+            app: Some("antigravity".to_owned()),
+            id: None,
+            progress: None,
+            msg: None,
+            blocked_seq: None,
+        };
+        self.pane.inject_fallback_status(root);
+        let snap = self.pane.snapshot();
+        self.rt.heard(self.key, &self.pane_id, &self.pane, snap.root_status, &snap.sub_statuses).await;
+    }
+
+    fn arrives(&self, body: &str) -> i64 {
+        let note = cf_ledger::NewMessage {
+            project_id: self.project.id,
+            to: Party::Member(self.key.member),
+            from: Party::Person,
+            task_id: self.key.task,
+            kind: cf_proto::MessageKind::Note,
+            body,
+            reply_to: None,
+            subject_member_id: None,
+        };
+        self.rt.board.ledger().message_add(&note, 1).unwrap().id
+    }
+
+    fn calls(&self, grant: &str, call: BoardCall) -> Result<BoardReply, BoardError> {
+        self.rt.handle(Some(grant), Some("p"), None, None, call)
+    }
+
+    /// Its hook before a turn's first model call.
+    fn turn_starts(&self) {
+        self.calls(CURRENT, BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false }).unwrap();
+    }
+
+    fn live<T>(&self, f: impl FnOnce(&LivePane) -> T) -> T {
+        f(self.rt.slots()[&self.key].live.as_ref().unwrap())
+    }
+
+    /// The board looks at it twice: a line and its Enter, where both may go.
+    fn told(&self) -> Option<i64> {
+        self.rt.step(self.key);
+        self.rt.step(self.key);
+        self.live(|live| live.telling.told().0)
+    }
+
+    fn held(&self) -> Option<cf_engine::Hold> {
+        let newest = self.rt.next_unread(self.key);
+        self.live(|live| live.telling.held(self.rt.uptime_ms().as_u64(), newest))
+    }
+
+    /// What its inbox brings, and whether that is what this turn had already.
+    fn reads(&self) -> (Vec<String>, bool) {
+        match self.calls(CURRENT, BoardCall::Inbox).unwrap() {
+            BoardReply::Inbox { messages, again, .. } => (messages.into_iter().map(|m| m.body).collect(), again),
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.pane.kill();
+    }
+}
+
+#[tokio::test]
+async fn messages_reach_an_open_prompt_one_a_turn_while_background_work_goes_on() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    let first = t.arrives("first");
+    assert_eq!((t.told(), t.held()), (None, Some(cf_engine::Hold::Working)));
+
+    // Another run's hook, still on its way, says nothing of this one.
+    assert!(matches!(t.calls(ENDED, BoardCall::PromptOpen), Ok(BoardReply::Heard)));
+    assert_eq!(t.told(), None);
+
+    assert!(matches!(t.calls(CURRENT, BoardCall::PromptOpen), Ok(BoardReply::Heard)));
+    assert_eq!(t.told(), Some(first));
+    t.turn_starts();
+    assert!(t.live(|live| live.telling.about_to_read() && live.telling.at_work()));
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+
+    // In that same turn a second read gives the same, and nothing more is typed.
+    let second = t.arrives("second");
+    assert_eq!(t.reads(), (vec!["first".to_owned()], true));
+    assert_eq!((t.told(), t.held()), (None, Some(cf_engine::Hold::Working)));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert_eq!(t.told(), Some(second));
+    t.turn_starts();
+    assert_eq!(t.reads(), (vec!["second".to_owned()], false));
+
+    // A turn the person began at that prompt is given what the last was; the board's line after it
+    // brings the next message.
+    let third = t.arrives("third");
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.turn_starts();
+    assert_eq!(t.reads(), (vec!["second".to_owned()], true));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert_eq!(t.told(), Some(third));
+    t.turn_starts();
+    assert_eq!(t.reads(), (vec!["third".to_owned()], false));
+    assert_eq!(t.pane.snapshot().root_status.map(|root| root.state), Some(ProgramState::Working));
+}
+
+/// A worker launched with its own conversation arguments has no `--quiet` start hook.
+/// Its first mid-turn check comes after the inbox read that started the turn.
+#[tokio::test]
+async fn a_mid_turn_check_closes_the_prompt_when_no_start_hook_was_heard() {
+    let t = Terminal::at_work(MemberRole::Worker).await;
+    let first = t.arrives("first");
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert_eq!(t.told(), Some(first));
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+
+    t.calls(CURRENT, BoardCall::MidTurnCheck).unwrap();
+    assert!(t.live(|live| live.telling.at_work()));
+    let second = t.arrives("second");
+    assert_eq!((t.told(), t.held()), (None, Some(cf_engine::Hold::Working)));
+    assert_eq!(t.reads(), (vec!["first".to_owned()], true));
+    assert_eq!(t.rt.next_unread(t.key), Some(second));
+
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert_eq!(t.told(), Some(second));
+}
+
+#[tokio::test]
+async fn an_open_prompt_wakes_delivery_and_announces_the_change() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    // Drain the status report's permit before listening for the hook.
+    let _ = std::pin::pin!(t.rt.wake.notified()).as_mut().enable();
+    let mut wake = std::pin::pin!(t.rt.wake.notified());
+    assert!(!wake.as_mut().enable());
+    let mut changes = t.rt.subscribe();
+
+    t.calls(ENDED, BoardCall::PromptOpen).unwrap();
+    assert!(!wake.as_mut().enable() && changes.is_empty());
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert!(wake.as_mut().enable());
+    assert_eq!(changes.try_recv().unwrap().0, t.project.slug);
+    assert!(changes.is_empty());
+}
+
+/// Ending its terminal would end the work (agy 1.6.5 has its commands end with it).
+#[tokio::test]
+async fn background_work_keeps_its_terminal_from_every_end_that_waits_for_rest() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    let now = UptimeMs(t.rt.uptime_ms().as_u64() + 4_800_000);
+    assert!(t.live(|live| live.telling.in_turn() && !live.is_at_rest(now) && !live.ends_with_nothing_cut(now)));
+    assert!(t.rt.slot_rest_blocker(t.key, now).is_some());
+    t.reports(ProgramState::Done).await;
+    assert!(t.live(|live| !live.telling.in_turn() && live.is_at_rest(now)));
+}
+
+#[tokio::test]
+async fn say_reports_a_queue_only_during_the_agents_own_turn() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    let queued = || {
+        let call = BoardCall::Say { to: "chief".to_owned(), body: "hello".to_owned(), task_id: None };
+        let BoardReply::Message { queued_while_working, .. } = t.rt.handle(None, Some("p"), None, None, call).unwrap()
+        else {
+            panic!("expected Message");
+        };
+        queued_while_working
+    };
+    assert!(queued());
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert!(!queued());
+    t.turn_starts();
+    assert!(queued());
+}
+
+/// A report with no live pass cannot open a prompt or restart a different seat (`M-302`).
+#[tokio::test]
+async fn an_open_prompt_does_not_rearm_failed_starts_or_start_a_stopped_seat() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    let rt = &t.rt;
+    let counsel = member_on(rt, &t.project, "counsel", MemberRole::Counsel, "mock", None);
+    rt.board.ledger().member_set_stopped(counsel.id, true).unwrap();
+    let worker = member_on(rt, &t.project, "w1", MemberRole::Worker, "mock", None);
+    let held = routed_task_on(rt, &t.project, &worker);
+    rt.slots().entry(held).or_default().failed_starts = START_TRIES;
+    super::recovery::message_in(rt, &t.project, held, Party::Person, held.task, cf_proto::MessageKind::Note);
+    let refused = rt.handle(None, Some("p"), None, None, BoardCall::PromptOpen);
+    assert!(matches!(refused, Err(BoardError::NotAllowed(_))), "{refused:?}");
+    assert!(t.live(|live| live.telling.at_work()));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    rt.deliver();
+    assert_eq!(rt.slots()[&held].failed_starts, START_TRIES);
+    assert!(rt.slots()[&held].live.is_none());
+    assert!(rt.slots().get(&PaneKey::own(counsel.id)).is_none_or(|slot| slot.live.is_none()));
+    assert!(rt.board.ledger().member(counsel.id).unwrap().unwrap().stopped);
+}

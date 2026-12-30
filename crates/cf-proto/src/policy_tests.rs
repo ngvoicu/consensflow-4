@@ -36,7 +36,7 @@ fn a_call_only_looks_or_changes_the_board_never_both() {
         neither,
         ["memberSwitchNow", "memberStop", "memberStart", "browserRun", "browserDiagnose", "desktopRun", "desktopDone",]
     );
-    assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 31);
+    assert_eq!(calls.iter().filter(|call| call.is_read_only()).count(), 32);
 }
 
 /// Every other change to the board saves its receipt in the transaction that makes it.

@@ -6,6 +6,7 @@
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -131,6 +132,43 @@ class ScriptedWorker(unittest.TestCase):
         worker = check.Worker("WORKER", self.fail)
         self.assertIsNone(worker(self.request("CHIEF", 0)))
         self.assertIsNone(worker(self.request("WORKER", 0, tools=False)))
+
+    def test_terminal_requires_the_new_inbox_result_before_the_command_finishes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            worker = check.Worker("WORKER", lambda: 5, work)
+            _, command = worker(self.request("WORKER", 1))
+            self.assertLess(command["WaitMsBeforeAsync"], 15000)
+            self.assertIn("started", command["CommandLine"])
+            self.assertIn("finished", command["CommandLine"])
+            ended = self.request("WORKER", 2)
+            self.assertIsNone(worker(ended))
+            (work / "started").touch()
+            ended["contents"].append({"parts": [{"text": "Read your board inbox with cf4 inbox."}]})
+            self.assertEqual(worker(ended)[1]["CommandLine"], "cf4 inbox")
+            self.assertFalse(worker.read_while_running)
+            read = self.request("WORKER", 3)
+            self.assertIsNone(worker(read))
+            self.assertFalse(worker.read_while_running)
+            read["contents"][0]["parts"][-1]["functionResponse"] = {"output": worker.note}
+            self.assertIsNone(worker(read))
+            self.assertTrue(worker.read_while_running)
+            self.assertFalse(worker.finished())
+            (work / "finished").touch()
+            self.assertTrue(worker.finished())
+            self.assertTrue(worker.read_while_running)
+
+    def test_a_read_after_the_command_finished_cannot_pass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            worker = check.Worker("WORKER", lambda: 5, work)
+            worker(self.request("WORKER", 1))
+            (work / "started").touch()
+            (work / "finished").touch()
+            late = self.request("WORKER", 3)
+            late["contents"][0]["parts"][-1]["functionResponse"] = {"output": worker.note}
+            self.assertIsNone(worker(late))
+            self.assertFalse(worker.read_while_running)
 
 
 if __name__ == "__main__":

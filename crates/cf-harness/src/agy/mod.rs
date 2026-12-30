@@ -13,7 +13,7 @@ mod record;
 mod stop;
 pub mod usage;
 
-pub use stop::stop_answer;
+pub use stop::{leaves_work_running, stop_answer};
 
 use crate::hook::{self, Asked, Syntax};
 use crate::{
@@ -43,7 +43,10 @@ const FLAGS: &[Flag] = &[
               session-role --stop`, which has agy go on with it, once, where the model service \
               answered the terminal's own agent with an HTTP 404 (agy tries none again by itself) \
               and no sub-agent or command of the turn's is still at work: nothing is typed or run \
-              again, and any other error ends the turn as it did. When keeping a conversation or \
+              again, and any other error ends the turn as it did. When the main turn ends without \
+              an error but leaves a command, timer, cron job or sub-agent running, the hook tells \
+              the board the prompt is open. Messages can reach it while that work runs, and a \
+              Switch still waits for the work to finish. When keeping a conversation or \
               for the Chief or Counsel, the hooks also tell the board agy's conversation \
               as a session starts (`SessionStart`) and at each turn's first model call \
               (`PreInvocation`). For the Chief or Counsel, that `PreInvocation` hook runs \
@@ -812,8 +815,9 @@ try {
 exit 0
 "#;
 
-/// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch's runs `cf4 session-role
-/// --stop` on `Stop` ([`stop_answer`], `ITR-04`). A standing seat's or a kept conversation's runs it
+/// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch runs `cf4 session-role --stop`
+/// on `Stop` to retry a model service 404 once ([`stop_answer`], `ITR-04`) or report an open
+/// prompt with background work ([`leaves_work_running`]). A standing seat or kept conversation runs it
 /// with `--quiet` on `SessionStart` and at each turn's first `PreInvocation`, so the board learns
 /// agy's `conversation_id` as soon as the window opens (and again on `/new`), before any board
 /// command is called. `PreInvocation`, which comes before each model call of a turn, is where agy

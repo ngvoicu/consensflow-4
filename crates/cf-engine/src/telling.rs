@@ -208,6 +208,9 @@ pub struct Telling {
     turn_to_read: bool,
     state: Option<ProgramState>,
     changed_at_ms: u64,
+    /// When the prompt opened during background work. The pane may receive messages while
+    /// `in_turn` still protects that work from a Switch or reassignment.
+    prompt_open_since: Option<u64>,
     draft: UnsentInput,
     keys_at_ms: Option<u64>,
     session: Option<String>,
@@ -285,6 +288,7 @@ impl Telling {
             turn_to_read: false,
             state: None,
             changed_at_ms: now_ms,
+            prompt_open_since: None,
             draft: UnsentInput::default(),
             keys_at_ms: None,
             session: None,
@@ -355,6 +359,7 @@ impl Telling {
         if before != state {
             self.state = state;
             self.changed_at_ms = now_ms;
+            self.prompt_open_since = None;
             // The harness is doing something else now: no screen is up. Its first word that it is at
             // rest says no such thing of one it opened by itself.
             let comes_up = before.is_none() && state == Some(ProgramState::Idle);
@@ -380,8 +385,10 @@ impl Telling {
                 // itself (a background task that ended, a hook, Codex's moment of work as it
                 // starts), and the line is in the prompt still, owed its Enter.
                 // A report during a file write can belong to the previous turn.
-                if !self.line_waits_for_enter() && !matches!(self.phase, DeliveryPhase::WritingFile { .. }) {
-                    self.phase = DeliveryPhase::Idle;
+                // While the prompt is open a repeated Working report can be just a title update.
+                // Only the next turn's hook can then say the line was taken.
+                if self.prompt_open_since.is_none() {
+                    self.sent_went_with_the_turn();
                 }
             }
             Some(ProgramState::Blocked | ProgramState::Error) | None => {}
@@ -403,9 +410,44 @@ impl Telling {
         state.is_some_and(|now| turn_ended(was_in_turn, now))
     }
 
+    fn sent_went_with_the_turn(&mut self) {
+        if !self.line_waits_for_enter() && !matches!(self.phase, DeliveryPhase::WritingFile { .. }) {
+            self.phase = DeliveryPhase::Idle;
+        }
+    }
+
+    /// The agent's turn ended while its harness still reports background work. Ignore a late
+    /// hook if the harness has already moved on.
+    pub fn prompt_opened(&mut self, now_ms: u64) -> bool {
+        if !self.is_working() {
+            return false;
+        }
+        self.sent_went_with_the_turn();
+        self.prompt_open_since = Some(now_ms);
+        true
+    }
+
+    /// Whether a hook began a new turn at the open prompt, without a change of harness status.
+    pub fn turn_began(&mut self) -> bool {
+        if self.prompt_open_since.take().is_none() {
+            return false;
+        }
+        // A new turn also closes any screen the person opened.
+        self.screen_open = false;
+        self.turn_took_telling = self.told_not_taken();
+        self.turn_to_read = self.turn_took_telling;
+        self.sent_went_with_the_turn();
+        true
+    }
+
     /// Whether a turn of the agent's is under way: see the field.
     pub fn in_turn(&self) -> bool {
         self.in_turn
+    }
+
+    /// Whether the agent itself is busy, excluding work its last turn left running.
+    pub fn at_work(&self) -> bool {
+        self.in_turn && self.prompt_open_since.is_none()
     }
 
     /// Something of the board's was entered or handed in, and no turn has taken it yet.
@@ -417,7 +459,7 @@ impl Telling {
     /// about to, and needs no other word of what waits. What is handed in during a turn is for the
     /// next one.
     pub fn about_to_read(&self) -> bool {
-        if self.in_turn {
+        if self.at_work() {
             self.turn_to_read
         } else {
             self.told_not_taken()
@@ -904,6 +946,11 @@ impl Telling {
         if facts.state == Some(ProgramState::Error) && allow_stood_error {
             facts.state = Some(ProgramState::Done);
         }
+        // Apply the usual prompt safeguards to typing alone. The terminal stays Working.
+        if let Some(since) = self.prompt_open_since {
+            facts.state = Some(ProgramState::Done);
+            facts.unchanged_for_ms = now_ms.saturating_sub(since);
+        }
         if let Err(hold) = may_point(&facts) {
             return Err(if hold == Hold::UnsentInput && self.draft.unsure() { Hold::DraftUnsure } else { hold });
         }
@@ -1247,7 +1294,7 @@ impl Telling {
             // `Way::Command`.
             if !matches!(self.way, Way::Command { .. })
                 && self.told_again >= TOLD_AGAIN
-                && !(self.in_turn && self.turn_took_telling)
+                && !(self.at_work() && self.turn_took_telling)
             {
                 return Some(Hold::ToldNotRead);
             }
@@ -1266,7 +1313,7 @@ impl Telling {
             if self.phase == DeliveryPhase::Idle
                 && self.owed(newest).is_none()
                 && self.state != Some(ProgramState::Error)
-                && !(self.in_turn && self.turn_took_telling)
+                && !(self.at_work() && self.turn_took_telling)
             {
                 return Some(Hold::ReminderUnresolved);
             }
@@ -1346,6 +1393,9 @@ impl Telling {
         {
             consider(self.changed_at_ms.saturating_add(self.settle_ms));
         }
+        if let Some(since) = self.prompt_open_since {
+            consider(since.saturating_add(self.settle_ms));
+        }
         if let Some(at) = self.keys_at_ms {
             consider(at.saturating_add(PERSON_QUIET_MS));
         }
@@ -1363,6 +1413,155 @@ impl Telling {
 mod tests {
     use super::*;
     use ProgramState::{Blocked, Done, Idle, Working};
+
+    /// agy 1.6.5's own order, as recorded (2026-12-29): `working` stays while a background command
+    /// runs, and only its hooks tell of the turns that end and begin meanwhile.
+    fn agy_waiting_on_its_background() -> Telling {
+        let mut t = Telling::new(Way::Typed { enter_after_ms: 300 }, 1_500, 0);
+        t.status(0, Some(Idle));
+        t.status(2_000, Some(Working));
+        assert!(!t.turn_began(), "the harness's own report began this one");
+        t
+    }
+
+    #[test]
+    fn a_pane_is_told_at_its_open_prompt_while_background_work_goes_on() {
+        let mut t = agy_waiting_on_its_background();
+        // Its turn is under way, or no hook said it is over: held as ever, however long.
+        assert_eq!((t.next(60_000, Some(7), false), t.held(60_000, Some(7))), (Step::Nothing, Some(Hold::Working)));
+        t.prompt_opened(60_000);
+        assert_eq!((t.next(61_000, Some(7), false), t.held(61_000, Some(7))), (Step::Nothing, Some(Hold::Settling)));
+        assert_eq!(t.next_deadline_ms(61_000), Some(61_500));
+        assert_eq!((t.next(61_500, Some(7), false), t.held(61_500, Some(7))), (Step::TypeLine { upto: 7 }, None));
+        t.line_typed(61_500, 7);
+        assert_eq!(t.next(61_800, Some(7), false), Step::PressEnter);
+        t.enter_pressed(61_800);
+        t.status(61_820, Some(Working)); // a title update before the next hook
+        assert!(t.about_to_read());
+        // The turn that line began, by its hook alone: not pressed or typed again in it.
+        assert!(t.turn_began() && t.about_to_read() && t.at_work());
+        for now in [66_000, 90_000] {
+            assert_eq!((t.next(now, Some(7), false), t.held(now, Some(7))), (Step::Nothing, Some(Hold::Working)));
+        }
+        t.read();
+        // The next message is told as that turn is over too, the background still at work.
+        assert_eq!(t.next(91_000, Some(8), false), Step::Nothing);
+        t.prompt_opened(92_000);
+        assert_eq!(t.next(93_500, Some(8), false), Step::TypeLine { upto: 8 });
+    }
+
+    #[test]
+    fn background_work_keeps_a_pane_from_rest_and_from_being_given_up() {
+        let mut t = agy_waiting_on_its_background();
+        t.prompt_opened(10_000);
+        for now in [10_000, 60_000, 4_800_000] {
+            assert_eq!(t.rest_blocker(now), Some(RestBlocker::Hold(Hold::Working)));
+            assert!(t.in_turn() && !t.at_rest(now) && t.calm_for_reassignment(now).is_err());
+            assert_eq!(t.exhausted_unread(now, Some(7)), None);
+        }
+        // The background is over: agy has a turn of its own, then says so. That is the turn's end.
+        assert!(t.turn_began());
+        assert!(t.status(4_900_000, Some(Done)));
+        assert!(t.at_rest(4_901_500));
+    }
+
+    #[test]
+    fn the_person_at_an_open_prompt_holds_the_board_as_at_any_other() {
+        let mut t = agy_waiting_on_its_background();
+        t.prompt_opened(10_000);
+        t.keys(12_000, b"a draft");
+        assert_eq!(t.held(60_000, Some(7)), Some(Hold::UnsentInput));
+        t.keys(60_000, b"\r");
+        assert_eq!(t.held(60_500, Some(7)), Some(Hold::PersonAtIt));
+        // A command of theirs may have opened a screen, until its turn begins.
+        t.keys(61_000, b"/plan the rest");
+        t.keys(61_000, b"\r");
+        assert_eq!(t.held(90_000, Some(7)), Some(Hold::ScreenOpen));
+        // Their message began a turn: at work, and none of the board's telling.
+        assert!(t.turn_began() && !t.about_to_read());
+        assert_eq!(t.held(90_000, Some(7)), Some(Hold::Working));
+        t.prompt_opened(95_000);
+        assert_eq!(t.next(96_500, Some(7), false), Step::TypeLine { upto: 7 });
+    }
+
+    #[test]
+    fn a_turn_agy_begins_by_itself_leaves_a_typed_line_its_enter() {
+        let mut t = agy_waiting_on_its_background();
+        t.prompt_opened(10_000);
+        t.line_typed(11_500, 7);
+        // The background ended between the line and its Enter.
+        assert!(t.turn_began() && !t.about_to_read() && t.line_waits_for_enter());
+        assert_eq!(t.next(11_800, Some(7), false), Step::Nothing);
+        t.status(12_000, Some(Done));
+        assert_eq!(t.next(13_500, Some(7), false), Step::PressEnter);
+        // The same where other work still runs, and only the hook says that turn is over.
+        let mut t = agy_waiting_on_its_background();
+        t.prompt_opened(10_000);
+        t.line_typed(11_500, 7);
+        t.turn_began();
+        t.prompt_opened(12_000);
+        assert_eq!(t.next(13_500, Some(7), false), Step::PressEnter);
+    }
+
+    #[test]
+    fn a_missed_hook_costs_no_message() {
+        // The start's: Enter alone is pressed again, never the line, until the read.
+        let mut t = agy_waiting_on_its_background();
+        t.prompt_opened(10_000);
+        t.line_typed(11_500, 7);
+        let mut now = 11_800;
+        for _ in 0..=ENTER_AGAIN {
+            assert_eq!(t.next(now, Some(7), false), Step::PressEnter);
+            t.enter_pressed(now);
+            now += TYPED_GRACE_MS;
+        }
+        assert_eq!((t.next(now, Some(7), false), t.held(now, Some(7))), (Step::Nothing, Some(Hold::ToldNotStarted)));
+        t.read();
+        assert_eq!(t.next(now, Some(8), false), Step::TypeLine { upto: 8 });
+        // The end's: held until the harness itself reports done.
+        let mut t = agy_waiting_on_its_background();
+        assert_eq!(t.held(4_800_000, Some(7)), Some(Hold::Working));
+        t.status(4_900_000, Some(Done));
+        assert_eq!(t.next(4_901_500, Some(7), false), Step::TypeLine { upto: 7 });
+    }
+
+    #[test]
+    fn told_twice_at_an_open_prompt_and_not_read_is_said() {
+        let mut t = agy_waiting_on_its_background();
+        let mut now = 10_000;
+        for _ in 0..2 {
+            t.prompt_opened(now);
+            now += 1_500;
+            assert_eq!(t.next(now, Some(7), false), Step::TypeLine { upto: 7 });
+            t.line_typed(now, 7);
+            t.enter_pressed(now + 300);
+            assert!(t.turn_began());
+            now += 10_000;
+        }
+        t.prompt_opened(now);
+        now += 1_500;
+        assert_eq!((t.next(now, Some(7), false), t.held(now, Some(7))), (Step::Nothing, Some(Hold::ToldNotRead)));
+        t.more_arrived();
+        assert_eq!(t.next(now, Some(7), false), Step::TypeLine { upto: 7 });
+    }
+
+    #[test]
+    fn an_open_prompt_is_only_said_of_a_harness_at_work_and_any_other_report_ends_it() {
+        let mut t = Telling::new(Way::Typed { enter_after_ms: 300 }, 1_500, 0);
+        t.prompt_opened(0);
+        assert!(!t.turn_began(), "it reported nothing yet");
+        for state in [Idle, Done, Blocked, ProgramState::Error] {
+            let mut t = agy_waiting_on_its_background();
+            t.prompt_opened(10_000);
+            // The same report heard again (a title, a lagged read) says nothing new.
+            t.status(10_300, Some(Working));
+            assert!(!t.at_work());
+            t.status(11_000, Some(state));
+            assert!(!t.turn_began(), "{state:?}");
+            t.prompt_opened(12_000);
+            assert!(!t.turn_began(), "{state:?}");
+        }
+    }
 
     #[test]
     fn held_prompt_requires_an_actual_enter_or_clear() {

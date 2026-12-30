@@ -905,7 +905,14 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         SessionRoleMode::Guard => {
             return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
         }
-        SessionRoleMode::Stop => return print_answer(out, cf_harness::agy::stop_answer(&event)),
+        SessionRoleMode::Stop => {
+            let answer = cf_harness::agy::stop_answer(&event);
+            // Only turn starts name the session. Older hosts may ignore this call or close the line.
+            if answer.is_none() && cf_harness::agy::leaves_work_running(&event) {
+                on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::PromptOpen).await.ok());
+            }
+            return print_answer(out, answer);
+        }
         // Grok Build's, in a task: that it runs is all it is for (its adapter's `hooks`). The host is
         // not told the session, which may be one left.
         SessionRoleMode::Quiet if cf_harness::session_role::is_stop(&event) => return,

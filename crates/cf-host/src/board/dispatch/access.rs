@@ -122,6 +122,7 @@ impl BoardRuntime {
             BoardCall::Inbox
             | BoardCall::Started
             | BoardCall::MidTurnCheck
+            | BoardCall::PromptOpen
             | BoardCall::RoleBrief
             // Its own role brief, and never a team: that is a standing member's.
             | BoardCall::TeamNews { .. }

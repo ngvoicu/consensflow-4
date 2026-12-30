@@ -786,6 +786,32 @@ mod runs {
     }
 
     #[tokio::test]
+    async fn a_retry_that_read_its_work_recovers_though_background_work_had_it_go_on() {
+        let e = Ends::new(MemberRole::Worker);
+        let ledger = e.rt.board.ledger();
+        let original = e.pane(e.key);
+        e.queue(e.key, "resume from here");
+        fail(&e, &original);
+        original.assert_ended();
+        let pane = retry(&e);
+        let (caller, _link) = e.connect(&pane);
+        let status = |state| e.rt.record_report(e.key, &pane.id, Some((state, None)));
+        let hook = |call| e.rt.handle_member(&caller, Some(&pane.pass), None, None, None, call).unwrap();
+        status(ProgramState::Idle);
+        status(ProgramState::Working);
+        hook(BoardCall::Inbox);
+        hook(BoardCall::PromptOpen);
+        assert!(e.live(e.key, |live| !live.telling.at_work() && live.telling.in_turn()));
+        // The work is over: its harness begins a turn by itself, then reports the end.
+        hook(BoardCall::Started);
+        assert!(e.live(e.key, |live| live.telling.at_work()));
+        let end = status(ProgramState::Done).unwrap();
+        e.rt.turn_ended_as_known(end, None, Some("resumed"), None);
+        assert!(ledger.member_block(e.seat).unwrap().is_none());
+        pane.assert_runs();
+    }
+
+    #[tokio::test]
     async fn failed_retries_keep_one_incident_and_allow_no_automatic_relaunch() {
         let e = Ends::new(MemberRole::Worker);
         let ledger = e.rt.board.ledger();

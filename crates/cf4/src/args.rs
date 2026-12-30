@@ -31,7 +31,7 @@ pub enum SessionRoleMode {
     /// sub-agent makes it, and nothing where the terminal's own agent does. Asks no host.
     Guard,
     /// `--stop`: as an agy turn ends, print that it goes on where the model service's 404 ended
-    /// it, and nothing otherwise (`ITR-04`). Asks no host.
+    /// it (`ITR-04`), or tell the host when the prompt opens with work still running.
     Stop,
     /// `--permission-timeout`: Claude Code `PermissionRequest` hook (`m-5570`); skips non-tool
     /// interactive prompts immediately, otherwise waits up to 120s (or test override in `1..=120s`)

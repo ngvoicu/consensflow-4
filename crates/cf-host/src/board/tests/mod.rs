@@ -57,6 +57,8 @@ mod own_args;
 mod passive_block;
 mod projects;
 #[cfg(unix)]
+mod prompt_open;
+#[cfg(unix)]
 mod quota_records;
 mod recovery;
 #[cfg(unix)]

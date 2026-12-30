@@ -10,6 +10,9 @@
 //! Not while a sub-agent or a command of the turn's is still at work (`fullyIdle`): agy goes on by
 //! itself as that ends, and where it ended during the call made again, and that call failed too,
 //! agy 1.5.31 stayed `working` and never reported the error.
+//!
+//! A successful turn can also leave background work running. In agy 1.6.5 the prompt is then
+//! open for the board's next message, even while the terminal still reports `working`.
 
 use serde_json::Value;
 
@@ -23,24 +26,37 @@ const CONTINUE: &str = r#"{"decision":"continue"}"#;
 /// status it came with.
 const NOT_FOUND: &str = "NOT_FOUND (code 404): ";
 
-/// What the hook prints for `event`: that the turn goes on, where the terminal's own agent ended
-/// it on the model service's 404, with nothing of it still at work, and no hook has kept this turn
-/// going yet. Nothing for anything else, or for an event that does not say all of it: the turn ends
-/// as it did.
-pub fn stop_answer(event: &[u8]) -> Option<&'static str> {
+/// Only the terminal's own agent can ask to continue or open the terminal's prompt.
+fn root_stop(event: &[u8]) -> Option<Value> {
     if event.len() as u64 > EVENT_MOST {
         return None;
     }
     let event: Value = serde_json::from_slice(event).ok()?;
     let text = |key| text_of(Some(&event), key).filter(|text| !text.is_empty());
-    let own_agents = text("conversationId").is_some_and(|id| text("rootConversationId") == Some(id));
-    let goes_on = text("hookEventName") == Some("Stop")
-        && own_agents
-        && text("terminationReason") == Some("ERROR")
+    if text("hookEventName") != Some("Stop") || text("conversationId")? != text("rootConversationId")? {
+        return None;
+    }
+    Some(event)
+}
+
+/// What the hook prints for `event`: that the turn goes on, where the terminal's own agent ended
+/// it on the model service's 404, with nothing of it still at work, and no hook has kept this turn
+/// going yet. Nothing for anything else, or for an event that does not say all of it: the turn ends
+/// as it did.
+pub fn stop_answer(event: &[u8]) -> Option<&'static str> {
+    let event = root_stop(event)?;
+    let goes_on = text_of(Some(&event), "terminationReason") == Some("ERROR")
         && event.get("continuationActive") == Some(&Value::Bool(false))
         && event.get("fullyIdle") == Some(&Value::Bool(true))
-        && text("error").is_some_and(is_model_service_404);
+        && text_of(Some(&event), "error").is_some_and(is_model_service_404);
     goes_on.then_some(CONTINUE)
+}
+
+/// A failed turn might fail again, spending the board's delivery attempts.
+pub fn leaves_work_running(event: &[u8]) -> bool {
+    let Some(event) = root_stop(event) else { return false };
+    event.get("fullyIdle") == Some(&Value::Bool(false))
+        && text_of(Some(&event), "terminationReason").is_some_and(|why| !why.is_empty() && why != "ERROR")
 }
 
 /// Whether `error`, as agy 1.5.31 words the one a turn ended in, is the model service's HTTP 404
@@ -88,6 +104,34 @@ mod tests {
 
     fn answer(event: &Value) -> Option<&'static str> {
         stop_answer(event.to_string().as_bytes())
+    }
+
+    #[test]
+    fn only_its_own_turn_that_ended_well_with_work_running_leaves_the_prompt_open() {
+        let ended = |changed: &[(&str, Value)]| {
+            let mut event = event("");
+            event["fullyIdle"] = json!(false);
+            event["terminationReason"] = json!("NO_TOOL_CALL");
+            for (key, value) in changed {
+                event[*key] = value.clone();
+            }
+            leaves_work_running(event.to_string().as_bytes())
+        };
+        assert!(ended(&[]));
+        for changed in [
+            ("fullyIdle", json!(true)),
+            ("fullyIdle", json!("false")),
+            ("fullyIdle", Value::Null),
+            ("conversationId", json!("child")),
+            ("rootConversationId", Value::Null),
+            ("terminationReason", json!("ERROR")),
+            ("terminationReason", json!("")),
+            ("terminationReason", Value::Null),
+            ("hookEventName", json!("PostInvocation")),
+        ] {
+            assert!(!ended(std::slice::from_ref(&changed)), "{changed:?}");
+        }
+        assert!(!leaves_work_running(b"not json"));
     }
 
     #[test]

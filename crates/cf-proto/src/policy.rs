@@ -286,7 +286,7 @@ rules_by_kind! {
     MemberStop | MemberStart => R::LIVE_TERMINAL,
 
     // Tasks and messages.
-    Show | TaskShow | ForYou | Started | TeamNews | MidTurnCheck => R::LOOKS,
+    Show | TaskShow | ForYou | Started | TeamNews | MidTurnCheck | PromptOpen => R::LOOKS,
     LogPage | History | RoleBrief | Screen => R::LOOKS,
     TaskNew => R::LEDGER.when(&[
         (Assignee, Only(Person, "only the person may assign a task by name. Use role and tier")),

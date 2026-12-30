@@ -40,6 +40,8 @@ impl Rearms {
             | BoardCall::MemoryWithdraw { .. }
             // Reading what waits for the person is no act on the team either.
             | BoardCall::Inbox
+            // A hook only reports on its own running terminal.
+            | BoardCall::PromptOpen
             // A thread's rules change what its members read, not what runs.
             | BoardCall::ThreadRulesSet { .. }
             // A rule set is no thread's: none reads or runs anything new for it.
@@ -80,7 +82,9 @@ impl Announces {
             BoardCall::QuestionDismiss { .. } | BoardCall::MessageRevise { .. } | BoardCall::ThreadRulesSet { .. } => {
                 Self::OnceSaved
             }
-            BoardCall::MemorySave { .. }
+            // Only the terminal whose hook was heard is announced, in `note_turn_by_hook`.
+            BoardCall::PromptOpen
+            | BoardCall::MemorySave { .. }
             | BoardCall::MemoryWithdraw { .. }
             | BoardCall::RuleSetsList
             | BoardCall::RuleSetSave { .. }
@@ -152,6 +156,14 @@ impl CallKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_prompt_neither_rearms_terminals_nor_announces_a_project_change() {
+        let kind = CallKind::of(&BoardCall::PromptOpen);
+        assert!(kind.looks);
+        assert!(matches!(kind.rearms, Rearms::Never));
+        assert!(matches!(kind.announces, Announces::Never));
+    }
 
     /// Every other call that changes something rearms and announces, a new one too: those on the rule
     /// sets are named among the ones that do neither (`M-302`).

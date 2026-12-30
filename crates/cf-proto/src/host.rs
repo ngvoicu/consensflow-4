@@ -150,6 +150,7 @@ use crate::quota::QuotaStatusView;
 // `TerminalView::harness`, which says what the terminal's keys are for.
 // 34 also adds native_memory_enabled to HostCapabilitiesSet and HostCapabilitiesView,
 // plus HostCapabilitiesChanged for subscribed person connections.
+// 34 also adds `BoardCall::PromptOpen` for agy's Stop hook. The hook tolerates an older host.
 pub const PROTOCOL_VERSION: u32 = 34;
 pub const MIN_PROTOCOL_VERSION: u32 = 34;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
