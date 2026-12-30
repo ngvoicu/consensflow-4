@@ -2269,7 +2269,11 @@ mod unix_tests {
             ledger_path: tmp.path().join("board.sqlite3"),
             launches_root: tmp.path().join("launches"),
             cf4: "/usr/bin/true".into(),
-            env: Env::from_pairs([("HOME", tmp.path().to_string_lossy().as_ref()), ("TERM_PROGRAM", "iTerm.app")]),
+            env: Env::from_pairs([
+                ("HOME", tmp.path().to_string_lossy().as_ref()),
+                ("TERM_PROGRAM", "iTerm.app"),
+                ("DISPLAY", ":99"),
+            ]),
             harnesses: Vec::new(),
             leftovers: crate::Leftovers::default(),
             #[cfg(feature = "fault-inject")]

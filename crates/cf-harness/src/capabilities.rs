@@ -5329,11 +5329,17 @@ disabled = ["blocked"]
         write("custom/plugins/folder/.mcp.json", "invalid");
         let changed = scan_harness_config("grok", &env, Some(&project));
         assert_ne!(scan.config_fingerprint, changed.config_fingerprint);
-        assert_eq!(changed.unreadable_configs, [home.join("custom/plugins/folder/.mcp.json").display().to_string()]);
+        assert_eq!(
+            changed.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+            [home.join("custom/plugins/folder/.mcp.json").as_path()]
+        );
         write("custom/plugins/folder/plugin.json", r#"{"name":"renamed","mcpServers":"../outside.json"}"#);
         write("custom/plugins/outside.json", r#"{"mcpServers":{"outside":{"command":"agent-browser"}}}"#);
         let escaped = scan_harness_config("grok", &env, Some(&project));
-        assert_eq!(escaped.unreadable_configs, [home.join("custom/plugins/folder/plugin.json").display().to_string()]);
+        assert_eq!(
+            escaped.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+            [home.join("custom/plugins/folder/plugin.json").as_path()]
+        );
         assert!(!escaped.native_browser_paths.iter().any(|name| name == "outside"));
     }
 
@@ -5584,12 +5590,18 @@ enabled = ["driver", "gone"]"#,
         for invalid in ["{", "[]", "{}", r#"{"repos":[]}"#, r#"{"repos":{"repo":{"plugins":false}}}"#] {
             write(registry, invalid);
             let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
-            assert_eq!(scan.unreadable_configs, [home.join(registry).display().to_string()]);
+            assert_eq!(
+                scan.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+                [home.join(registry).as_path()]
+            );
             assert_eq!(grok_consensflow_plan(&scan).computer_row.state, HarnessCapabilityState::Unavailable);
         }
         write(registry, &" ".repeat(MAX_SCAN_FILE_BYTES as usize + 1));
         let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
-        assert_eq!(scan.unreadable_oversized, [home.join(registry).display().to_string()]);
+        assert_eq!(
+            scan.unreadable_oversized.iter().map(Path::new).collect::<Vec<_>>(),
+            [home.join(registry).as_path()]
+        );
     }
 
     #[test]
@@ -5619,7 +5631,10 @@ enabled = ["outside", "link"]"#,
                 serde_json::json!({"version":1,"repos":{"repo":{"path":root,"plugins":{"outside":{"subdir":subdir}}}}});
             write(registry, &doc.to_string());
             let scan = scan_harness_config("grok", &HostEnv::empty(home), None);
-            assert_eq!(scan.unreadable_configs, [home.join(registry).display().to_string()]);
+            assert_eq!(
+                scan.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+                [home.join(registry).as_path()]
+            );
             assert!(scan.native_computer_paths.is_empty());
         }
     }
@@ -5714,7 +5729,10 @@ paths = ["{path}"]"#
                 ),
             );
             let invalid = scan_harness_config("grok", &HostEnv::empty(home), Some(&project));
-            assert_eq!(invalid.unreadable_configs, [home.join("repo/.grok/config.toml").display().to_string()]);
+            assert_eq!(
+                invalid.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+                [home.join("repo/.grok/config.toml").as_path()]
+            );
             assert!(invalid.native_computer_paths.is_empty());
             assert_eq!(grok_consensflow_plan(&invalid).computer_row.state, HarnessCapabilityState::Unavailable);
         }
@@ -5868,7 +5886,10 @@ disabled = ["desk@store", "playwright"]"#,
         write("one/.claude-plugin/plugin.json", r#"{"mcpServers":"../outside.json"}"#);
         write("outside.json", r#"{"mcpServers":{"escape":{"command":"agent-browser"}}}"#);
         let unsafe_path = scan_harness_config("grok", &env, None);
-        assert_eq!(unsafe_path.unreadable_configs, [home.join("one/.claude-plugin/plugin.json").display().to_string()]);
+        assert_eq!(
+            unsafe_path.unreadable_configs.iter().map(Path::new).collect::<Vec<_>>(),
+            [home.join("one/.claude-plugin/plugin.json").as_path()]
+        );
         assert!(unsafe_path.native_browser_paths.is_empty());
     }
 
