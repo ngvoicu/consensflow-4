@@ -263,6 +263,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
                     conversation: Some(Conversation::New { name: "conv-1" }),
                     via_batch_shim,
                     pre_turn: role.outlives_tasks(),
+                    native_memory_enabled: false,
                     role_boot: None,
                 };
                 let spec = harness.launch(&req);

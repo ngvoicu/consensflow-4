@@ -9,4 +9,4 @@ import type { HostCapabilitiesSettings } from "./HostCapabilitiesSettings";
  * `HostRequest::HostCapabilitiesGet`, `HostCapabilitiesSet`, `HostCapabilitiesVerify`, and
  * `HostBrowserProvision`.
  */
-export type HostCapabilitiesView = { settings: HostCapabilitiesSettings, rows: Array<HarnessCapabilityRow>, verifiedAtMs?: number, hostPlatform: string, isHeadless: boolean, authBrowserSupported: boolean, browserRuntime?: BrowserRuntimeStatusView, computerRuntime?: DesktopReadinessView, };
+export type HostCapabilitiesView = { settings: HostCapabilitiesSettings, nativeMemoryEnabled: boolean, rows: Array<HarnessCapabilityRow>, verifiedAtMs?: number, hostPlatform: string, isHeadless: boolean, authBrowserSupported: boolean, browserRuntime?: BrowserRuntimeStatusView, computerRuntime?: DesktopReadinessView, };

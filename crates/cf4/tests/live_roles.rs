@@ -293,7 +293,10 @@ fn run_chief_and_worker_browser_and_computer_use(harness: Arc<dyn Harness>, mode
     let scene =
         Scene::make(worktree_for(id).as_deref(), |root| Host::start_with(root, harness, live_capability_env(root)));
     let mode = Some(CapabilityMode::ConsensFlow);
-    let set = from_the_window(&scene, HostRequest::HostCapabilitiesSet { browser_use: mode, computer_use: mode });
+    let set = from_the_window(
+        &scene,
+        HostRequest::HostCapabilitiesSet { browser_use: mode, computer_use: mode, native_memory_enabled: None },
+    );
     assert!(matches!(set, HostResponse::HostCapabilities { .. }), "{set:?}");
     let url = serve_codeword_page();
     let checks = |page: &str| {

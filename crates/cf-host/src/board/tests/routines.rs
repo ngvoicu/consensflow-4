@@ -708,7 +708,7 @@ async fn a_woken_counsel_may_use_the_computer_and_hears_of_its_sign_in() {
     let (pane, grant) = office.terminal("c1");
     let run_gen = rt.lookup_run_grant(&grant).unwrap().unwrap().run_gen;
     let program = rt.live_pane_pid_for_test(c1, None).unwrap();
-    rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
+    rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow), None).unwrap();
     rt.set_launched_computer_for_test(c1, None, HarnessEffectiveIntegration::ConsensFlow);
     let uses_the_computer = || {
         rt.verify_desktop_peer_and_live_turn(

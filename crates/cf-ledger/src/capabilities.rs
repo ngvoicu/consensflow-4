@@ -16,6 +16,7 @@ use crate::{Ledger, LedgerError};
 const KEY: &str = "host_capabilities";
 const QUOTA_THRESHOLDS_KEY: &str = "quota_thresholds";
 const DESKTOP_CONTROL_ENABLED_KEY: &str = "desktop_control_enabled";
+const NATIVE_MEMORY_ENABLED_KEY: &str = "native_memory_enabled";
 
 enum StoredRow {
     Missing,
@@ -217,24 +218,35 @@ impl Ledger {
     /// `app_settings['desktop_control_enabled']` (`m-6098`). Fails closed to `false` when the row
     /// is missing, non-text, or malformed so host startup never fails or grants implicit access.
     pub fn desktop_control_enabled(&self) -> Result<bool, LedgerError> {
-        let conn = self.conn();
-        match read_raw_row_for(&conn, DESKTOP_CONTROL_ENABLED_KEY)? {
-            StoredRow::Text(raw) => Ok(raw.trim() == "true"),
-            StoredRow::Missing | StoredRow::NonText => Ok(false),
-        }
+        self.enabled_setting(DESKTOP_CONTROL_ENABLED_KEY)
     }
 
     /// Persists the per-host Computer Use enable/disable choice in
     /// `app_settings['desktop_control_enabled']` (`m-6098`). Always overwrites cleanly (including
     /// any malformed prior value) so explicit Disable/Stop can never be blocked by a corrupt row.
     pub fn desktop_control_enabled_set(&self, enabled: bool) -> Result<(), LedgerError> {
-        let value = if enabled { "true" } else { "false" };
-        self.conn()
-            .prepare_cached(
-                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )?
-            .execute(params![DESKTOP_CONTROL_ENABLED_KEY, value])?;
-        Ok(())
+        self.set_enabled_setting(DESKTOP_CONTROL_ENABLED_KEY, enabled)
+    }
+
+    /// Native harness memory is off unless this host explicitly opted in.
+    pub fn native_memory_enabled(&self) -> Result<bool, LedgerError> {
+        self.enabled_setting(NATIVE_MEMORY_ENABLED_KEY)
+    }
+
+    /// Independent of browser and computer modes and their verification revision.
+    pub fn native_memory_enabled_set(&self, enabled: bool) -> Result<(), LedgerError> {
+        self.set_enabled_setting(NATIVE_MEMORY_ENABLED_KEY, enabled)
+    }
+
+    fn enabled_setting(&self, key: &str) -> Result<bool, LedgerError> {
+        Ok(matches!(read_raw_row_for(&self.conn(), key)?, StoredRow::Text(raw) if raw.trim() == "true"))
+    }
+
+    fn set_enabled_setting(&self, key: &str, enabled: bool) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, if enabled { "true" } else { "false" }],
+        )
     }
 }

@@ -452,6 +452,7 @@ async fn handle_proxy_client(
                         match events_rx.recv().await {
                             Ok(
                                 ev @ (HostEvent::BoardChanged { .. }
+                                | HostEvent::HostCapabilitiesChanged
                                 | HostEvent::DesktopLeaseChanged { .. }
                                 | HostEvent::QuotaChanged { .. }
                                 | HostEvent::BrowserAuthChanged { .. }),
@@ -811,6 +812,7 @@ mod tests {
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
 
         let emit = || {
+            let _ = push_tx.send(HostEvent::HostCapabilitiesChanged);
             let _ = push_tx.send(HostEvent::BoardChanged { project: "privatebeta".into(), change: 1, listed: true });
             let _ = push_tx.send(HostEvent::QuotaChanged {
                 view: cf_proto::QuotaStatusView { sources: vec![], capabilities: vec![], updated_at_ms: 42 },
@@ -887,10 +889,11 @@ mod tests {
         let (person, _) = c_task.await.unwrap().unwrap();
         let mut rx_person = person.subscribe();
         emit();
-        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
-        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
-        let ev3 = tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap();
-        let events = [ev1, ev2, ev3];
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            events.push(tokio::time::timeout(Duration::from_secs(2), rx_person.recv()).await.unwrap().unwrap());
+        }
+        assert!(events.contains(&HostEvent::HostCapabilitiesChanged));
         assert!(events.iter().any(|ev| matches!(ev, HostEvent::QuotaChanged {view} if view.updated_at_ms == 42)));
         assert!(
             events.iter().any(

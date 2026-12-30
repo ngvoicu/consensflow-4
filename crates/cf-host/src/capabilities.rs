@@ -403,6 +403,7 @@ struct ScannedHarness {
 }
 
 struct HostScanSnapshot {
+    native_memory_enabled: bool,
     desktop: DesktopSessionKind,
     launch_dir_has_percent: bool,
     browser_probe: BrowserEngineProbe,
@@ -512,6 +513,7 @@ fn collect_host_scan(
     let combined_fingerprint = combined_fingerprint(&refs);
 
     HostScanSnapshot {
+        native_memory_enabled: board.is_some_and(|b| b.native_memory_enabled()),
         desktop,
         launch_dir_has_percent,
         browser_probe,
@@ -577,6 +579,7 @@ fn view_of(
 
     HostCapabilitiesView {
         settings,
+        native_memory_enabled: snapshot.native_memory_enabled,
         rows,
         verified_at_ms: verified.map(|v| v.verified_at_ms),
         host_platform,
@@ -633,14 +636,14 @@ pub(crate) fn handle_request_with_desktop(
             Ok(settings) => current_view(settings, board, browser, desktop, identity, env),
             Err(err) => board_failed(&err),
         },
-        HostRequest::HostCapabilitiesSet { browser_use, computer_use } => {
+        HostRequest::HostCapabilitiesSet { browser_use, computer_use, native_memory_enabled } => {
             let Some(board) = board else {
                 return HostResponse::Error {
                     code: HostErrorCode::NoBoard.as_str().to_owned(),
                     message: "this host runs no board store for host capability settings".to_owned(),
                 };
             };
-            match board.host_capabilities_set(browser_use, computer_use) {
+            match board.host_capabilities_set(browser_use, computer_use, native_memory_enabled) {
                 Ok(settings) => current_view(settings, Some(board), browser, desktop, identity, env),
                 Err(err) => board_failed(&err),
             }
@@ -1920,6 +1923,7 @@ exit 99
             HostRequest::HostCapabilitiesSet {
                 browser_use: Some(CapabilityMode::ConsensFlow),
                 computer_use: Some(CapabilityMode::ConsensFlow),
+                native_memory_enabled: None,
             },
             Some(&board),
             board.browser(),
@@ -2196,7 +2200,11 @@ exec /bin/sleep 60
 
         // Bump settings back to Native (revision 2): live codex terminal launched at rev 1 -> needs_relaunch == true.
         let HostResponse::HostCapabilities { view: rev2 } = handle_request(
-            HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::Native), computer_use: None },
+            HostRequest::HostCapabilitiesSet {
+                browser_use: Some(CapabilityMode::Native),
+                computer_use: None,
+                native_memory_enabled: None,
+            },
             Some(&board),
             board.browser(),
             &identity,
@@ -2380,7 +2388,11 @@ esac
             },
             HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: None },
             HostRequest::HostCapabilitiesGet,
-            HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
+            HostRequest::HostCapabilitiesSet {
+                browser_use: Some(CapabilityMode::ConsensFlow),
+                computer_use: None,
+                native_memory_enabled: None,
+            },
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
@@ -2432,14 +2444,32 @@ esac
             panic!("expected HostCapabilities");
         };
         assert_eq!(view.settings, HostCapabilitiesSettings::default());
+        assert!(!view.native_memory_enabled);
         assert_eq!(view.rows.len(), 14);
         assert_eq!(view.verified_at_ms, None);
         assert!(view.computer_runtime.is_some(), "capabilities view carries computer_runtime");
+
+        let memory_only = |enabled| HostRequest::HostCapabilitiesSet {
+            browser_use: None,
+            computer_use: None,
+            native_memory_enabled: Some(enabled),
+        };
+        let mut events = client.subscribe();
+        let changed = view_from(client.request(memory_only(true)).await.unwrap());
+        assert!(changed.native_memory_enabled);
+        assert_eq!(changed.settings, view.settings);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events.recv().await.unwrap() != cf_proto::HostEvent::HostCapabilitiesChanged {}
+        })
+        .await
+        .expect("person notified of memory change");
+        assert!(view_from(client.request(HostRequest::HostCapabilitiesGet).await.unwrap()).native_memory_enabled);
 
         let HostResponse::HostCapabilities { view } = client
             .request(HostRequest::HostCapabilitiesSet {
                 browser_use: Some(CapabilityMode::ConsensFlow),
                 computer_use: None,
+                native_memory_enabled: None,
             })
             .await
             .unwrap()
@@ -2449,6 +2479,7 @@ esac
         assert_eq!(view.settings.browser_use, CapabilityMode::ConsensFlow);
         assert_eq!(view.settings.computer_use, CapabilityMode::Native);
         assert_eq!(view.settings.revision, 1);
+        assert!(view.native_memory_enabled, "a browser-only patch must preserve the memory choice");
 
         let HostResponse::HostCapabilities { view } =
             client.request(HostRequest::HostCapabilitiesVerify).await.unwrap()
@@ -2458,6 +2489,11 @@ esac
         assert!(view.verified_at_ms.is_some());
         assert_eq!(view.rows.len(), 14);
         assert!(view.browser_runtime.is_some(), "every capabilities view carries the browser runtime");
+        assert!(view.native_memory_enabled);
+        let disabled = view_from(client.request(memory_only(false)).await.unwrap());
+        assert!(!disabled.native_memory_enabled);
+        assert_eq!(disabled.settings, view.settings);
+        assert_eq!(disabled.verified_at_ms, view.verified_at_ms);
 
         // Provisioning reaches the capabilities handler; this host has no Node.js, so it is refused
         // plainly and nothing is installed.
@@ -2477,7 +2513,11 @@ esac
             .unwrap();
         }
         let malformed_res = client
-            .request(HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::Native), computer_use: None })
+            .request(HostRequest::HostCapabilitiesSet {
+                browser_use: Some(CapabilityMode::Native),
+                computer_use: None,
+                native_memory_enabled: Some(true),
+            })
             .await
             .unwrap();
         match malformed_res {
@@ -2487,6 +2527,13 @@ esac
             }
             other => panic!("expected HostResponse::Error on malformed mode, got {other:?}"),
         }
+        assert!(!view_from(client.request(HostRequest::HostCapabilitiesGet).await.unwrap()).native_memory_enabled);
+        assert!(view_from(client.request(memory_only(true)).await.unwrap()).native_memory_enabled);
+        let conn = rusqlite::Connection::open(tmp.path().join("board.sqlite3")).unwrap();
+        let stored: String = conn
+            .query_row("SELECT value FROM app_settings WHERE key = 'host_capabilities'", [], |row| row.get(0))
+            .unwrap();
+        assert!(stored.contains("SECRET_MODE_CANARY"), "memory-only writes must leave the damaged row alone");
 
         let _ = shutdown.send(true);
         let _ = task.await;
@@ -4005,7 +4052,9 @@ done
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        board.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::ConsensFlow)).unwrap();
+        board
+            .host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::ConsensFlow), None)
+            .unwrap();
         let identity = mac_identity();
 
         // 1. Static HostCapabilitiesGet NEVER executes `agent-desktop` and NEVER reaches `Working`!

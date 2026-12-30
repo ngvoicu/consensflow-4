@@ -12580,7 +12580,7 @@ mod login_handover_tests {
                     tokio::runtime::Handle::current(),
                 )
                 .unwrap();
-                rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), None).unwrap();
+                rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), None, None).unwrap();
 
                 // Resume projects and start member terminals so every agent holds a real run grant
                 // with `effective_browser == ConsensFlow`.

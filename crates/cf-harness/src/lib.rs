@@ -287,6 +287,8 @@ pub struct MemberLaunch<'a> {
     /// Whether this member must ask its delegator on the board. Where the harness supports
     /// it, withhold native question tools for this launch.
     pub board_only_ask: bool,
+    /// Leave native memory to the harness only on opted-in hosts and never on blind tasks.
+    pub native_memory_enabled: bool,
     /// The person's own settings the launch carries along, for an adapter that names a file
     /// ([`Harness::own_settings`]).
     pub own_settings: OwnSettings<'a>,
@@ -635,14 +637,15 @@ pub trait Harness: Send + Sync {
     /// [`Harness::launch_with_capabilities`] for the version installed here, where an adapter's
     /// launch uses what only some versions have. `version` runs the program the launch will start
     /// and gives what it prints for `--version`, or none: only an adapter that needs it asks, and
-    /// takes a version it cannot read for one that has none of it.
+    /// takes a version it cannot read for one that has none of it. `accepts` checks whether a
+    /// help command succeeds on that same executable, without starting a session.
     fn launch_on_installed(
         &self,
         member: &MemberLaunch<'_>,
         caps: &capabilities::LaunchCapabilities,
-        version: &dyn Fn() -> Option<String>,
+        _version: &dyn Fn() -> Option<String>,
+        _accepts: &dyn Fn(&[&str]) -> bool,
     ) -> LaunchSpec {
-        let _ = version;
         self.launch_with_capabilities(member, caps)
     }
     /// Whether the board's MCP server is started in member mode for this harness, so that the
@@ -875,7 +878,65 @@ mod tests {
             global_settings: OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
+        }
+    }
+
+    #[test]
+    fn memory_overrides_for_muse_and_grok_leave_resume_unchanged_and_pi_and_devin_are_neutral() {
+        for (harness, key) in [
+            (&Muse as &dyn Harness, Some("MUSE_EXPERIMENTAL_MEMORY")),
+            (&Grok, Some("GROK_MEMORY")),
+            (&Pi, None),
+            (&Devin, None),
+        ] {
+            for conversation in [Conversation::New { name: "fresh" }, Conversation::TakeUp { name: "kept" }] {
+                let mut member = member_launch(&[], false);
+                member.conversation = Some(conversation);
+                let mut off = harness.launch(&member);
+                if let Some(key) = key {
+                    let at = off.env.iter().position(|(name, _)| name == key).unwrap();
+                    assert_eq!(off.env.remove(at).1, "0");
+                    assert!(!off.env.iter().any(|(name, _)| name == key));
+                }
+                if harness.id() == "grok" {
+                    assert_eq!(off.args.pop().unwrap(), "--no-memory");
+                }
+                assert!(!off.args.iter().any(|arg| arg == "--no-context-files"));
+                member.native_memory_enabled = true;
+                assert_eq!(harness.launch(&member), off, "{}", harness.id());
+            }
+        }
+    }
+
+    #[test]
+    fn agy_only_probes_and_disables_memory_for_supported_local_launches() {
+        let launch = |args: &[String], native_memory_enabled, supported: Option<bool>| {
+            let mut member = member_launch(args, false);
+            member.native_memory_enabled = native_memory_enabled;
+            member.conversation = Some(Conversation::TakeUp { name: "kept" });
+            Agy.launch_on_installed(&member, &Default::default(), &|| None, &|args| {
+                assert_eq!(args, ["--disable-memory", "help"]);
+                supported.expect("must skip the probe")
+            })
+        };
+        let native = launch(&[], true, None);
+        assert_eq!(launch(&[], false, Some(false)), native);
+        let mut off = launch(&[], false, Some(true));
+        assert_eq!(off.args.pop().unwrap(), "--disable-memory");
+        assert_eq!(off, native);
+        for flag in ["--remote-agent", "-remote-agent"] {
+            for value in ["", "=true", "=host"] {
+                let args = [format!("{flag}{value}")];
+                assert_eq!(launch(&args, false, None), launch(&args, true, None));
+            }
+            for args in [vec![format!("{flag}=false")], vec!["--".to_owned(), flag.to_owned()]] {
+                let mut off = launch(&args, false, Some(true));
+                let at = off.args.len() - args.len() - 1;
+                assert_eq!(off.args.remove(at), "--disable-memory");
+                assert_eq!(off, launch(&args, true, None));
+            }
         }
     }
 
@@ -1001,6 +1062,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
         };
@@ -1214,7 +1276,7 @@ mod tests {
             let mut caps = capabilities::LaunchCapabilities::default();
             caps.grok.deny_servers.push("browser".to_owned());
             for (conversation, pre_turn) in cases.into_iter().flat_map(|case| [(case, true), (case, false)]) {
-                let spec = harness.launch_with_capabilities(
+                let spec = harness.launch_on_installed(
                     &MemberLaunch {
                         conversation: Some(conversation),
                         model: Some("m"),
@@ -1231,9 +1293,12 @@ mod tests {
                         global_settings: crate::OwnSettings::None,
                         via_batch_shim: false,
                         pre_turn,
+                        native_memory_enabled: false,
                         role_boot: Some("Read your role."),
                     },
                     &caps,
+                    &|| None,
+                    &|_| true,
                 );
                 // Only Codex's first turn may take minutes to begin (`T-417`).
                 let first_turn = if harness.id() == "codex" { 180_000 } else { 0 };
@@ -1357,6 +1422,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;

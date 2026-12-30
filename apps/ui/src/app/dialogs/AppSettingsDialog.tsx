@@ -37,6 +37,7 @@ export function AppSettingsDialog({
   hostLabel,
   isRemote = false,
   connected = true,
+  since,
   browserReach,
   browserAuth,
   onBrowserAuth,
@@ -53,6 +54,8 @@ export function AppSettingsDialog({
   isRemote?: boolean | undefined;
   /** Whether the host is reached right now. */
   connected?: boolean | undefined;
+  /** Advances on reconnect and when host events were missed. */
+  since?: number | null | undefined;
   browserReach?: number | null | undefined;
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
@@ -194,6 +197,7 @@ export function AppSettingsDialog({
           <CapabilitiesSection
             bridge={bridge}
             connected={connected}
+            since={since}
             browserReach={browserReach}
             browserAuth={browserAuth}
             onBrowserAuth={onBrowserAuth}

@@ -15,7 +15,13 @@ use crate::{
     MemberLaunch, Named, StatusSource,
 };
 
+const DISABLE_AUTO_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
 const FLAGS: &[Flag] = &[
+    Flag {
+        flag: "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1",
+        why: "disable auto memory in both the process and settings environments alongside autoMemoryEnabled=false",
+    },
     Flag {
         flag: "--mcp-config <launch folder>/mcp.json",
         why: "the board's MCP server, beside the person's own",
@@ -316,6 +322,16 @@ fn settings_json(
     deny_prompts: bool,
 ) -> serde_json::Value {
     let mut settings = theirs;
+    if !member.native_memory_enabled {
+        settings.insert("autoMemoryEnabled".to_owned(), false.into());
+        // Settings can override the inherited environment, including an explicit opt-in of "0".
+        let mut env = match settings.remove("env") {
+            Some(serde_json::Value::Object(env)) => env,
+            _ => serde_json::Map::new(),
+        };
+        env.insert(DISABLE_AUTO_MEMORY.to_owned(), "1".into());
+        settings.insert("env".to_owned(), env.into());
+    }
     let mut permissions = match settings.remove("permissions") {
         Some(serde_json::Value::Object(permissions)) => permissions,
         _ => serde_json::Map::new(),
@@ -513,7 +529,7 @@ impl Harness for Claude {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
-        self.launch_on_installed(member, caps, &|| None)
+        self.launch_on_installed(member, caps, &|| None, &|_| false)
     }
 
     /// A task's terminal has nobody to answer a prompt: Claude Code denies it, where its version
@@ -523,6 +539,7 @@ impl Harness for Claude {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
         version: &dyn Fn() -> Option<String>,
+        _accepts: &dyn Fn(&[&str]) -> bool,
     ) -> LaunchSpec {
         let deny_prompts = is_task(member) && version().is_some_and(|said| denies_prompts(&said));
         let mut args = Vec::new();
@@ -582,6 +599,10 @@ impl Harness for Claude {
             args.push("--no-chrome".to_owned());
         }
         let mut env = member.agent_env.to_vec();
+        if !member.native_memory_enabled {
+            env.retain(|(key, _)| key != DISABLE_AUTO_MEMORY);
+            env.push((DISABLE_AUTO_MEMORY.to_owned(), "1".to_owned()));
+        }
         let (theirs, own_args) = crate::own_settings_arg(&self.pick_flags(), member.args);
         {
             let own = theirs.as_ref().and_then(|value| crate::own_settings_object(value, member.own_settings));
@@ -661,6 +682,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -695,6 +717,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         });
         // Only the file's path is on the command line, which `cmd.exe` reads as it is.
@@ -723,6 +746,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         });
         assert!(!spec.briefed);
@@ -755,6 +779,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
         };
@@ -786,6 +811,8 @@ mod tests {
             serde_json::json!([{ "matcher": matcher, "hooks": [hook] }])
         };
         serde_json::json!({
+            "autoMemoryEnabled": false,
+            "env": { "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" },
             "permissions": { "defaultMode": "bypassPermissions" },
             "skipDangerousModePermissionPrompt": true,
             "hooks": {
@@ -820,6 +847,42 @@ mod tests {
     fn settings_of(spec: &LaunchSpec) -> serde_json::Value {
         let file = spec.files.iter().find(|f| f.path == Path::new(&settings_path())).expect("a settings file");
         serde_json::from_str(&file.contents).unwrap()
+    }
+
+    #[test]
+    fn auto_memory_is_overridden_only_in_the_launch_settings_when_disabled() {
+        let own = [
+            "--settings".to_owned(),
+            r#"{"autoMemoryEnabled":true,"theme":"dark","env":{"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0","KEEP":"yes"}}"#
+                .to_owned(),
+        ];
+        for args in [&[][..], &own[..]] {
+            let mut member = crate::tests::member_launch(args, false);
+            member.conversation = Some(Conversation::TakeUp { name: "kept" });
+            let off = Claude.launch(&member);
+            member.native_memory_enabled = true;
+            let native = Claude.launch(&member);
+            let mut settings = settings_of(&native);
+            if args.is_empty() {
+                assert!(settings.get("autoMemoryEnabled").is_none());
+                assert!(settings.get("env").is_none());
+            } else {
+                assert_eq!(settings["autoMemoryEnabled"], true);
+                assert_eq!(settings["theme"], "dark");
+                assert_eq!(settings["env"], serde_json::json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY":"0","KEEP":"yes"}));
+            }
+            settings["autoMemoryEnabled"] = false.into();
+            settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1".into();
+            assert_eq!(settings_of(&off), settings);
+            assert_eq!(off.env, [memory_off()]);
+            assert!(native.env.is_empty());
+            assert_eq!(off.args, native.args);
+            assert!(native.args.windows(2).any(|pair| pair == ["--resume", "kept"]));
+        }
+    }
+
+    fn memory_off() -> (String, String) {
+        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned())
     }
 
     #[test]
@@ -1041,7 +1104,7 @@ mod tests {
         );
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
-        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned()), memory_off()]);
     }
 
     #[test]
@@ -1063,7 +1126,7 @@ mod tests {
             member.agent_env = &env;
             settings["autoContinueAtUsageLimit"] = serde_json::json!(false);
             expected.files[0].contents = settings.to_string();
-            expected.env = env.to_vec();
+            expected.env.insert(1, env[1].clone());
             assert_eq!(Claude.launch(&member), expected, "{conversation:?}");
         }
     }
@@ -1074,7 +1137,7 @@ mod tests {
         member.agent_env = env;
         member.role_brief = "You are a worker.";
         let version = version.map(str::to_owned);
-        Claude.launch_on_installed(&member, &Default::default(), &|| version.clone())
+        Claude.launch_on_installed(&member, &Default::default(), &|| version.clone(), &|_| false)
     }
 
     #[test]
@@ -1136,7 +1199,10 @@ mod tests {
             member.agent_env = &[];
             member.pre_turn = pre_turn;
             let asked = || -> Option<String> { panic!("no task: its version is not asked") };
-            assert_eq!(Claude.launch_on_installed(&member, &Default::default(), &asked), Claude.launch(&member));
+            assert_eq!(
+                Claude.launch_on_installed(&member, &Default::default(), &asked, &|_| false),
+                Claude.launch(&member)
+            );
         }
     }
 
@@ -1194,6 +1260,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
         };
@@ -1247,7 +1314,7 @@ mod tests {
             let mut member = crate::tests::member_launch(args, false);
             member.global_settings = crate::OwnSettings::Read(global);
             let spec = Claude.launch(&member);
-            assert_eq!(spec.env, [(USER_STATUSLINE_CMD.to_owned(), expected.to_owned())]);
+            assert_eq!(spec.env, [memory_off(), (USER_STATUSLINE_CMD.to_owned(), expected.to_owned())]);
             let settings = settings_of(&spec);
             assert!(!settings.to_string().contains("secret"));
             assert!(!settings.to_string().contains(expected));
@@ -1268,7 +1335,7 @@ mod tests {
             member.global_settings = global;
             let spec = Claude.launch(&member);
             assert!(settings_of(&spec).get("statusLine").is_none());
-            assert!(spec.env.is_empty());
+            assert_eq!(spec.env, [memory_off()]);
         }
         let own = r#"{"statusLine":{"type":"command","command":"original","args":["arg"]}}"#;
         let spec = launch(None, &["--settings".to_owned(), own.to_owned()], None);

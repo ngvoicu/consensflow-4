@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Settings → Capabilities: two choices for a host, Browser Use and Computer Use, each Native or
+// Settings → Capabilities: native harness memory, plus Browser Use and Computer Use, each Native or
 // ConsensFlow, saved the moment one is picked. Under a choice set to ConsensFlow, what that needs
 // on this host and no more: the browser runtime's state with the one button that puts it right
 // (the host installs it when the choice is made, m-5361 Choice B) and the way to the host's CF4
@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserRuntimeState } from "../bindings/BrowserRuntimeState";
@@ -137,8 +137,8 @@ const VENDOR_NOTICE = "Using Google Chrome with ConsensFlow's isolated host prof
 const CFT_NOTICE = "Using Chrome for Testing (trusted content only; no vendor auto-updates). Install a signed production browser (Chrome, Edge, or Brave) on this host for general real-account browsing.";
 
 /**
- * A host that keeps the two choices as the real one does (a save changes the one it names and
- * counts a revision) and answers each of its requests with the whole view. `rows` says what its
+ * A host that counts revisions for integration choices and keeps native memory separately.
+ * It answers each of its requests with the whole view. `rows` says what its
  * table holds for the choices it has; `verified` is what a run of checks finds. Given a `runtime`, it
  * tells of ConsensFlow's browser runtime too, as a host that knows of one does: an install makes
  * it ready, and a run of checks on a ready one passes its disposable sessions. Given a `computer`, it
@@ -152,6 +152,7 @@ function capabilitiesHost(
     verified?: (settings: HostCapabilitiesView["settings"]) => HarnessCapabilityRow[];
     facts?: Partial<Pick<HostCapabilitiesView, "hostPlatform" | "isHeadless" | "authBrowserSupported">>;
     settings?: Partial<HostCapabilitiesView["settings"]>;
+    nativeMemoryEnabled?: boolean;
     runtime?: BrowserRuntimeStatusView;
     computer?: DesktopReadinessView;
   } = {},
@@ -159,6 +160,7 @@ function capabilitiesHost(
   const sent: CapabilitiesRequest[] = [];
   const others: string[] = [];
   let settings: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0, ...opts.settings };
+  let nativeMemoryEnabled = opts.nativeMemoryEnabled ?? false;
   let runtime = opts.runtime;
   let verifiedAtMs: number | undefined;
   const plain = (now: HostCapabilitiesView["settings"]) =>
@@ -167,6 +169,7 @@ function capabilitiesHost(
   const refusals = new Map<CapabilitiesRequest["op"], string>();
   const view = (): HostCapabilitiesView => ({
     settings,
+    nativeMemoryEnabled,
     rows: (verifiedAtMs !== undefined && opts.verified ? opts.verified : (opts.rows ?? plain))(settings),
     ...(verifiedAtMs !== undefined ? { verifiedAtMs } : {}),
     hostPlatform: "macos/aarch64",
@@ -197,9 +200,11 @@ function capabilitiesHost(
       return { kind: "error", code: "refused", message: why };
     }
     if (req.op === "hostCapabilitiesSet") {
-      settings = { browserUse: req.browser_use ?? settings.browserUse, computerUse: req.computer_use ?? settings.computerUse, revision: settings.revision + 1 };
-      // What the checks found is of the choices they were run for.
-      verifiedAtMs = undefined;
+      nativeMemoryEnabled = req.native_memory_enabled ?? nativeMemoryEnabled;
+      if (req.browser_use !== undefined || req.computer_use !== undefined) {
+        settings = { browserUse: req.browser_use ?? settings.browserUse, computerUse: req.computer_use ?? settings.computerUse, revision: settings.revision + 1 };
+        verifiedAtMs = undefined;
+      }
     }
     if (req.op === "hostCapabilitiesVerify") {
       verifiedAtMs = Date.UTC(2026, 11, 17, 12, 53, 7);
@@ -299,6 +304,8 @@ const button = (page: ParentNode, words: string) => [...page.querySelectorAll<HT
 const buttonsOf = (page: ParentNode) => [...(panel(page)?.querySelectorAll("button") ?? [])].map((one) => one.textContent);
 const option = (page: ParentNode, kind: CapabilityKind, mode: "native" | "consensflow") =>
   page.querySelector<HTMLInputElement>(`.capability-choice[data-capability="${kind}"] input[value="${mode}"]`);
+const memoryCard = (page: ParentNode) => page.querySelector<HTMLFieldSetElement>('fieldset[data-capability="nativeMemory"]');
+const memoryOption = (page: ParentNode, mode: "off" | "native") => memoryCard(page)?.querySelector<HTMLInputElement>(`input[value="${mode}"]`);
 /** Whether a choice says it takes no pick now. It stays in reach of the keyboard all the same. */
 const locked = (input: HTMLInputElement | null | undefined) => input?.getAttribute("aria-disabled") === "true";
 /** The harnesses the table has a row for, as the host named them. */
@@ -392,16 +399,17 @@ describe("Settings → Capabilities", () => {
     // A pick made all the same is not sent to a host that is not there, and is not shown as made.
     await press(option(page, "browserUse", "consensflow"));
     expect(option(page, "browserUse", "native")?.checked).toBe(true);
+    expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }]);
     await show(<AppSettingsDialog bridge={host.bridge} hostLabel="Local" connected onClose={() => undefined} />);
     expect(locked(option(page, "browserUse", "consensflow"))).toBe(false);
     expect(button(page, "Run checks")?.disabled).toBe(false);
-    expect(host.sent).toEqual([{ op: "hostCapabilitiesGet" }]);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet"]);
   });
 
-  it("offers two choices, each Native or ConsensFlow, and nothing else to set", async () => {
+  it("offers Native or ConsensFlow for each of the two integrations", async () => {
     const host = capabilitiesHost();
     const page = await openCapabilities(host);
-    const choices = [...page.querySelectorAll<HTMLFieldSetElement>(".capability-choice")];
+    const choices = [...page.querySelectorAll<HTMLFieldSetElement>(".capability-choices .capability-choice")];
     expect(choices.map((one) => one.querySelector("legend")?.textContent)).toEqual(["Browser Use", "Computer Use"]);
     for (const choice of choices) {
       expect([...choice.querySelectorAll(".capability-option")].map((one) => one.textContent)).toEqual(["Native", "ConsensFlow"]);
@@ -415,7 +423,7 @@ describe("Settings → Capabilities", () => {
     expect(choices.map((one) => one.querySelector(".capability-meaning")?.textContent)).toEqual(["Each harness keeps its own browser tools.", "Each harness keeps its own desktop control."]);
     // No engine, transport or test-framework picker, no key to type, nothing per project or agent.
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
-    expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
+    expect(panel(page)?.querySelectorAll("input")).toHaveLength(6);
     expect(panel(page)?.querySelectorAll('input:not([type="radio"])')).toHaveLength(0);
     expect(buttonsOf(page)).toEqual(["Run checks"]);
     expect(panel(page)?.textContent).not.toMatch(/api key|engine picker|transport/i);
@@ -841,14 +849,186 @@ describe("Settings → Capabilities: what each harness uses", () => {
     expect(button(page, "Run checks")?.disabled).toBe(false);
   });
 
-  it("draws no table for a host that names no harness, and still offers the two choices", async () => {
+  it("draws no table for a host that names no harness, and still offers all three choices", async () => {
     const host = capabilitiesHost({ rows: () => [] });
     const page = await openCapabilities(host);
     expect(page.querySelector(".capability-table")).toBeNull();
     expect(page.querySelector(".capabilities > .dialog-note")?.textContent).toBe("The host reported no harnesses.");
-    expect(page.querySelectorAll(".capability-choice")).toHaveLength(2);
+    expect(page.querySelectorAll(".capability-choice")).toHaveLength(3);
     await press(button(page, "Run checks"));
     expect(statusOf(page)).toBe("Checks complete. Nothing needs attention.");
+  });
+});
+
+describe("Settings → Capabilities: Native Harness Memory", () => {
+  /** Delay the next answer to the UI while another window can still change this host. */
+  function delayNextRead(link: Bridge) {
+    const external = link.request.bind(link);
+    let release!: () => void;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    const asked = vi.spyOn(link, "request").mockImplementationOnce(async (request) => {
+      const answer = await external(request);
+      await held;
+      return answer;
+    });
+    return { external, release, asked };
+  }
+
+  it("defaults to Off in ConsensFlow in a separate card with the launch limits and file protections", async () => {
+    const page = await openCapabilities(capabilitiesHost());
+    const card = memoryCard(page)!;
+    expect(card.querySelector("legend")?.textContent).toBe("Native Harness Memory");
+    expect(card.closest(".capability-choices, .capability-table")).toBeNull();
+    expect([...card.querySelectorAll("label")].map((label) => [label.textContent, label.querySelector("input")?.checked])).toEqual([
+      ["Off in ConsensFlow", true],
+      ["Native", false],
+    ]);
+    expect([...card.querySelectorAll("dt")].map((group) => [group.textContent, group.nextElementSibling?.textContent])).toEqual([
+      ["Controlled per launch", "Claude Code, Codex, Muse Code, Grok Build and Antigravity (local launches when the CLI supports --disable-memory)."],
+      ["No native harness memory", "Pi"],
+      ["No local per-launch switch", "Devin CLI"],
+    ]);
+    expect(card.textContent).toContain("next terminal start");
+    expect(card.textContent).toContain("--blind tasks always keep native memory off where supported");
+    expect(card.textContent).toContain("never edits your CLAUDE.md, AGENTS.md or personal config files");
+  });
+
+  it("saves true and false alone, independently of the integration revision and verification", async () => {
+    const host = capabilitiesHost({ settings: { computerUse: "consensflow", revision: 7 } });
+    const page = await openCapabilities(host);
+    await press(button(page, "Run checks"));
+    const checks = diagnostic(page, "checks")?.textContent;
+    for (const enabled of [true, false]) {
+      const mode = enabled ? "native" : "off";
+      await press(memoryOption(page, mode));
+      expect(host.sent.at(-1)).toStrictEqual({ op: "hostCapabilitiesSet", native_memory_enabled: enabled });
+      expect(memoryOption(page, mode)?.checked).toBe(true);
+      expect(statusOf(page)).toBe(`Saved. Native Harness Memory on Local is now ${enabled ? "Native" : "Off in ConsensFlow"}.`);
+      expect(host.settings()).toEqual({ browserUse: "native", computerUse: "consensflow", revision: 7 });
+      expect(diagnostic(page, "checks")?.textContent).toBe(checks);
+    }
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesVerify", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
+  });
+
+  it("preserves focus, locks all choices while saving Off and restores Native when refused", async () => {
+    const host = capabilitiesHost({ nativeMemoryEnabled: true });
+    const page = await openCapabilities(host);
+    const release = host.hold("hostCapabilitiesSet");
+    host.refuseNext("hostCapabilitiesSet", "the ledger is read-only");
+    const off = memoryOption(page, "off");
+    off?.focus();
+    await press(off);
+    expect(off?.checked).toBe(true);
+    expect(memoryCard(page)?.getAttribute("aria-busy")).toBe("true");
+    expect(memoryCard(page)?.textContent).toContain("Saving…");
+    expect([...page.querySelectorAll<HTMLInputElement>(".capability-option input")].every(locked)).toBe(true);
+    await press(option(page, "computerUse", "consensflow"));
+    expect(document.activeElement).toBe(off);
+    release();
+    await settle();
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect(alertOf(page)).toBe("Not saved: the ledger is read-only");
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    expect(locked(off)).toBe(false);
+  });
+
+  it("refetches on a hostCapabilitiesChanged event even at the same mode revision", async () => {
+    const link = fixtureLink({ ready: true });
+    const sent = vi.spyOn(link, "request");
+    const page = await mount(<AppSettingsDialog bridge={link} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
+    const checks = diagnostic(page, "checks")?.textContent;
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+    // A different window changes only memory. The event has no view of its own.
+    await act(async () => {
+      await link.request({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    });
+    expect(sent.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesGet"]);
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    expect(diagnostic(page, "host")?.textContent).toContain("settings revision 0");
+    expect(diagnostic(page, "checks")?.textContent).toBe(checks);
+    await press(memoryOption(page, "off"));
+    expect(statusOf(page)).toContain("Off in ConsensFlow");
+    await act(async () => {
+      await link.request({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    });
+    expect(statusOf(page)).toBe("");
+  });
+
+  it("keeps the last known choice on a failed refresh and retries without writing", async () => {
+    const link = fixtureLink();
+    const external = link.request.bind(link);
+    const page = await mount(<AppSettingsDialog bridge={link} hostLabel="Local" initialSection="capabilities" onClose={() => undefined} />);
+    const asked = vi.spyOn(link, "request").mockRejectedValueOnce(new Error("host unavailable"));
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    });
+    expect(alertOf(page)).toContain("host unavailable");
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+    await press(button(page, "Try again"));
+    expect(alertOf(page)).toBeNull();
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    expect(asked.mock.calls.map(([req]) => req.op)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet"]);
+  });
+
+  it("ignores an older read that arrives after a newer memory event on the same host", async () => {
+    const link = fixtureLink();
+    const page = await mount(<CapabilitiesSection bridge={link} hostLabel="Local" />);
+    const { external, release, asked } = delayNextRead(link);
+    await act(async () => {
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+      await external({ op: "hostCapabilitiesSet", native_memory_enabled: false });
+    });
+    expect(asked).toHaveBeenCalledTimes(2);
+    release();
+    await settle();
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+  });
+
+  it("reads once on mount and ignores a late answer from before the host reported missed events", async () => {
+    const host = capabilitiesHost();
+    const { external, release, asked } = delayNextRead(host.bridge);
+    const section = (since: number) => (
+      <StrictMode>
+        <CapabilitiesSection bridge={host.bridge} hostLabel="Local" since={since} />
+      </StrictMode>
+    );
+    const page = await mount(section(1));
+    expect(asked.mock.calls).toEqual([[{ op: "hostCapabilitiesGet" }]]);
+    // The first read captured Off. Only memory changes, with no event or revision bump.
+    await external({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+    await show(section(2));
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    release();
+    await settle();
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    expect(asked.mock.calls).toEqual([[{ op: "hostCapabilitiesGet" }], [{ op: "hostCapabilitiesGet" }]]);
+  });
+
+  it("keeps memory on its own machine and ignores a late answer from the previous host", async () => {
+    const local = fixtureLink();
+    const remote = fixtureLink({ nativeMemoryEnabled: true });
+    const settings = (label: string, bridge: Bridge) => (
+      <AppSettingsDialog key={label} hostLabel={label} isRemote={label !== "Local"} bridge={bridge} initialSection="capabilities" onClose={() => undefined} />
+    );
+    const page = await mount(settings("Local", local));
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+    await show(settings("Build Mac", remote));
+    expect(memoryOption(page, "native")?.checked).toBe(true);
+    const { external, release, asked } = delayNextRead(remote);
+    await external({ op: "hostCapabilitiesSet", computer_use: "consensflow" });
+    expect(asked.mock.calls).toEqual([[{ op: "hostCapabilitiesGet" }]]);
+    await show(settings("Local", local));
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+    release();
+    await settle();
+    expect(memoryOption(page, "off")?.checked).toBe(true);
+    await external({ op: "hostCapabilitiesSet", native_memory_enabled: false });
+    await settle();
+    expect(asked).toHaveBeenCalledTimes(1);
+    await show(settings("Build Mac", remote));
+    expect(memoryOption(page, "off")?.checked).toBe(true);
   });
 });
 
@@ -1578,9 +1758,9 @@ describe("Settings → Capabilities: Details", () => {
     await press(button(page, "Run checks"));
     expect(linesOf(diagnostic(page, "browser"))[1]).toBe("Disposable sessions, which Run checks tests: passed.");
     expect(signedIn(page)?.textContent).toBe(vendor);
-    // Still two choices and one Run checks: no engine or browser to pick.
+    // Details has no engine or browser to pick.
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
-    expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
+    expect(panel(page)?.querySelectorAll("input")).toHaveLength(6);
     expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
   });
 
@@ -1885,15 +2065,15 @@ describe("Settings → Capabilities: ConsensFlow's desktop control", () => {
     expect(fixesOf(other, "computerUse")).toEqual(["Relaunch needed. Quit and reopen ConsensFlow on this host for the change to take effect."]);
   });
 
-  it("is no third choice: still two choices, no engine to pick, and nothing to press in it", async () => {
+  it("offers no engine to pick and nothing to press in desktop readiness", async () => {
     const host = capabilitiesHost({ ...chosen, runtime: READY_RUNTIME, computer: MAC_DENIED });
     const page = await openCapabilities(host);
-    expect([...page.querySelectorAll(".capability-choice legend")].map((one) => one.textContent)).toEqual(["Browser Use", "Computer Use"]);
-    for (const choice of page.querySelectorAll(".capability-choice")) {
+    expect([...page.querySelectorAll(".capability-choices .capability-choice legend")].map((one) => one.textContent)).toEqual(["Browser Use", "Computer Use"]);
+    for (const choice of page.querySelectorAll(".capability-choices .capability-choice")) {
       expect([...choice.querySelectorAll(".capability-option")].map((one) => one.textContent)).toEqual(["Native", "ConsensFlow"]);
     }
     expect(panel(page)?.querySelectorAll("select, textarea")).toHaveLength(0);
-    expect(panel(page)?.querySelectorAll("input")).toHaveLength(4);
+    expect(panel(page)?.querySelectorAll("input")).toHaveLength(6);
     expect(panel(page)?.querySelectorAll('input:not([type="radio"])')).toHaveLength(0);
     expect(buttonsOf(page)).toEqual(["Run checks"]);
     // Read-only: it shows what a probe found, and asks the OS for nothing.

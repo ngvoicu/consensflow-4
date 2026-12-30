@@ -321,9 +321,8 @@ async fn oe07_cli_memory_and_non_blocking_checks_end_to_end() {
     assert!(help_flat.contains("--spec <slug[,slug...]>"), "{help_out}");
     assert!(help_flat.contains("--blind"), "{help_out}");
     assert!(
-        help_flat.contains(
-            "shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary"
-        ),
+        help_flat.contains("always keeps native harness memory off where supported, regardless of the host setting")
+            && help_flat.contains("Shared workspace files, external tools and memory without a launch switch remain outside CF4's control"),
         "help must honestly document blind isolation boundary: {help_out}"
     );
 
@@ -1212,14 +1211,23 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
     // no lag can drop it). Nothing runs, so no browser is touched; its root is under this test's home.
     let stopped = person.request(HostRequest::BrowserAuthStop).await.unwrap();
     assert!(matches!(stopped, HostResponse::BrowserAuth { .. }), "{stopped:?}");
+    let set = person
+        .request(HostRequest::HostCapabilitiesSet {
+            browser_use: None,
+            computer_use: None,
+            native_memory_enabled: Some(true),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(set, HostResponse::HostCapabilities { view } if view.native_memory_enabled));
 
-    // Verified Person receives `"privatebeta"` `BoardChanged`, `DesktopLeaseChanged`, and
-    // `BrowserAuthChanged`.
+    // Only the verified Person receives these project and host-wide changes.
     let mut saw_privatebeta = false;
     let mut saw_lease = false;
     let mut saw_auth = false;
+    let mut saw_capabilities = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && !(saw_privatebeta && saw_lease && saw_auth) {
+    while tokio::time::Instant::now() < deadline && !(saw_privatebeta && saw_lease && saw_auth && saw_capabilities) {
         match tokio::time::timeout_at(deadline, person_sub.recv()).await {
             Ok(Ok(cf_proto::HostEvent::BoardChanged { project, listed, .. })) if project == b && listed => {
                 saw_privatebeta = true;
@@ -1230,6 +1238,9 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
             Ok(Ok(cf_proto::HostEvent::BrowserAuthChanged { .. })) => {
                 saw_auth = true;
             }
+            Ok(Ok(cf_proto::HostEvent::HostCapabilitiesChanged)) => {
+                saw_capabilities = true;
+            }
             Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
             _ => break,
         }
@@ -1237,9 +1248,9 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
     assert!(saw_privatebeta, "verified Person must receive BoardChanged for privatebeta");
     assert!(saw_lease, "verified Person must receive DesktopLeaseChanged");
     assert!(saw_auth, "verified Person must receive BrowserAuthChanged");
+    assert!(saw_capabilities, "verified Person must receive HostCapabilitiesChanged");
 
-    // No member or Counsel CLI connection receives ANY `BoardChanged`, `DesktopLeaseChanged`, or
-    // `BrowserAuthChanged` frame!
+    // Member and Counsel CLI connections must not receive any of the changes.
     for (name, sub) in [("cli", &mut cli_sub), ("cli_optin", &mut optin_sub), ("counsel_optin", &mut counsel_sub)] {
         let mut leaked = Vec::new();
         let until = tokio::time::Instant::now() + Duration::from_millis(400);
@@ -1247,6 +1258,7 @@ async fn global_host_events_never_leak_to_blind_cli_or_member_sessions_including
             if matches!(
                 ev,
                 cf_proto::HostEvent::BoardChanged { .. }
+                    | cf_proto::HostEvent::HostCapabilitiesChanged
                     | cf_proto::HostEvent::DesktopLeaseChanged { .. }
                     | cf_proto::HostEvent::BrowserAuthChanged { .. }
             ) {

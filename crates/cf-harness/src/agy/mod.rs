@@ -21,6 +21,7 @@ use crate::{
 };
 
 const FLAGS: &[Flag] = &[
+    Flag { flag: "--disable-memory", why: "when native memory is off, on supported local launches only" },
     Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
         flag: "--effort <effort>",
@@ -148,6 +149,14 @@ pub(crate) fn models_listed(text: &str, at: i64) -> Result<cf_proto::ModelListin
         return Err("agy lists no model".to_owned());
     }
     Ok(cf_proto::ModelListing::read(models, at, MODELS_HOW))
+}
+
+/// agy accepts both spellings of its boolean flag. A bare flag means true.
+fn remote_agent(args: &[String]) -> bool {
+    args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+        let (name, value) = arg.split_once('=').unwrap_or((arg, "true"));
+        matches!(name, "-remote-agent" | "--remote-agent") && value != "false"
+    })
 }
 
 pub struct Agy;
@@ -286,6 +295,16 @@ impl Harness for Agy {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
+        self.launch_on_installed(member, caps, &|| None, &|_| false)
+    }
+
+    fn launch_on_installed(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+        _version: &dyn Fn() -> Option<String>,
+        accepts: &dyn Fn(&[&str]) -> bool,
+    ) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
             args.push("--model".to_owned());
@@ -344,6 +363,9 @@ impl Harness for Agy {
         };
         let settings = member.launch_dir.join("settings.json");
         args.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
+        if !member.native_memory_enabled && !remote_agent(&own_args) && accepts(&["--disable-memory", "help"]) {
+            args.push("--disable-memory".to_owned());
+        }
         args.extend(own_args);
 
         let mut files = vec![
@@ -1097,6 +1119,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -1132,6 +1155,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -1370,6 +1394,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }

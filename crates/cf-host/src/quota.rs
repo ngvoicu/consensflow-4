@@ -3132,6 +3132,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             global_settings: layers.status.as_own(),
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         });
         let profile = rt.configure_claude_quota(&mut spec, &dir, layers);

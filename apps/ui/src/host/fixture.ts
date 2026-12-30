@@ -124,7 +124,7 @@ class FixtureLink implements Link {
 
   constructor(seed: FixtureSeed) {
     const tell = (event: HostEvent) => this.tell(event);
-    this.capabilities = new FixtureCapabilities(seed);
+    this.capabilities = new FixtureCapabilities(seed, tell);
     this.browser = new FixtureBrowser(seed, tell);
     this.desktop = new FixtureDesktop(seed, tell);
     this.quota = new FixtureQuota(tell);

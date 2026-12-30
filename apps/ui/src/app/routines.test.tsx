@@ -79,7 +79,7 @@ function host(given: { routines?: RoutineView[]; runs?: RoutineRunView[]; rounds
     },
     async request(req) {
       if (req.op === "hostCapabilitiesGet") {
-        return { kind: "hostCapabilities", view: { settings: { browserUse: "consensflow", computerUse: "native", revision: 1 }, rows: [], hostPlatform: "macos", isHeadless: false, authBrowserSupported: true } };
+        return { kind: "hostCapabilities", view: { settings: { browserUse: "consensflow", computerUse: "native", revision: 1 }, nativeMemoryEnabled: false, rows: [], hostPlatform: "macos", isHeadless: false, authBrowserSupported: true } };
       }
       if (req.op !== "board") return { kind: "ok" };
       const { call } = req;

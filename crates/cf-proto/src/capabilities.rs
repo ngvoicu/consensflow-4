@@ -252,6 +252,9 @@ pub struct BrowserRuntimeStatusView {
 #[ts(export)]
 pub struct HostCapabilitiesView {
     pub settings: HostCapabilitiesSettings,
+    // Per-host launch preference, independent of the browser and computer settings revision.
+    #[serde(default)]
+    pub native_memory_enabled: bool,
     pub rows: Vec<HarnessCapabilityRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]

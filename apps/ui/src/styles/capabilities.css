@@ -31,8 +31,7 @@
   text-overflow: ellipsis;
 }
 
-/* Settings → Capabilities: the two choices, what each needs on this host, then a row for each
-   harness. It is laid out for the room the dialog gives it, not for the window's. */
+/* Settings → Capabilities. The layout follows the room the dialog gives it. */
 .capabilities { container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 18px 24px 22px; }
 
 .capability-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; }
@@ -96,6 +95,32 @@
 .capability-option:not([data-selected="true"]):has(input[aria-disabled="true"]) { opacity: .5; }
 .capability-option:not([data-selected="true"]):has(input[aria-disabled="true"]):hover { color: var(--muted); }
 .capability-meaning { margin: 0; font-size: 12px; line-height: 1.48; color: var(--muted); }
+
+/* Memory is independent of the two integrations in the table. */
+.capability-choice[data-capability="nativeMemory"] { grid-template-columns: minmax(270px, 32%) minmax(0, 1fr); column-gap: 22px; }
+.capability-choice[data-capability="nativeMemory"] .capability-switch { grid-template-columns: 1.8fr 1fr; align-self: start; }
+.capability-memory-groups {
+  display: grid;
+  grid-area: 1 / 2 / 3 / 3;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+.capability-memory-groups dt { font-weight: 500; color: var(--text); }
+.capability-memory-groups dd { margin: 0; overflow-wrap: anywhere; }
+.capability-memory-note { grid-column: 1 / -1; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.capability-choice code { font: 11.5px var(--mono); color: var(--text); white-space: nowrap; }
+@container (max-width: 720px) {
+  .capability-choice[data-capability="nativeMemory"] { grid-template-columns: minmax(0, 1fr); }
+  .capability-memory-groups { grid-area: auto; }
+}
+@container (max-width: 420px) {
+  .capability-memory-groups { grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+  .capability-memory-groups dt:not(:first-child) { margin-top: 5px; }
+}
 
 /* What a choice set to ConsensFlow needs on this host: a state in a word, what the host says of
    it, and what there is to press. Under the choice, and not there at all while nothing is to be said. */

@@ -1615,6 +1615,8 @@ pub struct BoardRuntime {
     /// (cleared on settings change, config/binary fingerprint drift, engine readiness change, a
     /// failed provisioning, or host restart).
     verified_capabilities: Mutex<VerifiedCapabilities>,
+    /// Settings invalidations for subscribed person clients. A single refresh covers a burst.
+    capabilities_changed: tokio::sync::watch::Sender<()>,
     /// Monotonic in-memory incarnation token counter for live projects.
     /// SQLite `projects.id` and `projects.slug` can both be reused after deletion and recreation;
     /// this strictly monotonic token gives every project incarnation a unique runtime identity
@@ -2015,6 +2017,7 @@ impl BoardRuntime {
             last_inbox_for_you: Mutex::new(HashMap::new()),
             launched_capabilities: Mutex::new(HashMap::new()),
             verified_capabilities: Mutex::new(VerifiedCapabilities::default()),
+            capabilities_changed: tokio::sync::watch::channel(()).0,
             next_project_incarnation: std::sync::atomic::AtomicU64::new(next_incarnation),
             project_incarnations,
             closing,
@@ -2139,24 +2142,49 @@ impl BoardRuntime {
         Ok(self.board.ledger().host_capabilities()?)
     }
 
-    /// Atomically updates persisted per-host Browser Use / Computer Use settings, invalidating any
-    /// cached `HostCapabilitiesVerify` result when settings change.
+    pub(crate) fn native_memory_enabled(&self) -> bool {
+        self.board.ledger().native_memory_enabled().unwrap_or(false)
+    }
+
+    pub(crate) fn subscribe_capabilities(&self) -> tokio::sync::watch::Receiver<()> {
+        self.capabilities_changed.subscribe()
+    }
+
+    /// Commit a mixed patch together. Memory-only writes bypass strict mode validation and
+    /// leave the verification cache and live desktop consent intact.
     pub(crate) fn host_capabilities_set(
         &self,
         browser_use: Option<cf_proto::CapabilityMode>,
         computer_use: Option<cf_proto::CapabilityMode>,
+        native_memory_enabled: Option<bool>,
     ) -> Result<cf_proto::HostCapabilitiesSettings, BoardError> {
-        let before = self.board.ledger().host_capabilities().ok();
-        let updated = self.board.ledger().host_capabilities_set(browser_use, computer_use)?;
-        if before.as_ref() != Some(&updated) {
+        let ledger = self.board.ledger();
+        let (before, updated, memory_changed) = ledger.atomic(|| -> Result<_, cf_ledger::LedgerError> {
+            let before = ledger.host_capabilities()?;
+            let updated = if browser_use.is_some() || computer_use.is_some() {
+                ledger.host_capabilities_set(browser_use, computer_use)?
+            } else {
+                before
+            };
+            let mut memory_changed = false;
+            if let Some(enabled) = native_memory_enabled {
+                memory_changed = ledger.native_memory_enabled()? != enabled;
+                ledger.native_memory_enabled_set(enabled)?;
+            }
+            Ok((before, updated, memory_changed))
+        })?;
+        if before != updated {
             self.verified_capabilities_bump_and_set(None);
-            if before.as_ref().map(|b| b.computer_use) != Some(updated.computer_use)
+            if before.computer_use != updated.computer_use
                 && updated.computer_use != cf_proto::CapabilityMode::ConsensFlow
             {
                 let _ = self
                     .desktop
                     .revoke_capability_change_sync(Some(&self.rt), "host computer_use switched away from ConsensFlow");
             }
+        }
+        if before != updated || memory_changed {
+            self.capabilities_changed.send_replace(());
         }
         Ok(updated)
     }

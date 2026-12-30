@@ -10,13 +10,13 @@ import type { HarnessCapabilityState } from "../../bindings/HarnessCapabilitySta
 import type { HarnessEffectiveIntegration } from "../../bindings/HarnessEffectiveIntegration";
 import type { HarnessNativeSource } from "../../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../../bindings/HostCapabilitiesView";
-import type { HostRequest } from "../../bindings/HostRequest";
 import type { NativeConfigSource } from "../../bindings/NativeConfigSource";
 import type { Bridge } from "../../host/bridge";
+import { requestCapabilities, watchCapabilities } from "../../host/capabilities";
 import { insideTheShell, openDesktopControlSettings, openScreenRecordingSettings } from "../../host/tauriShell";
 import { BrowserAuthDialog } from "../browser/BrowserAuthDialog";
 import { PersistentBrowserNotice } from "../browser/BrowserAuthPanel";
-import { useReadOnReconnect } from "../hooks";
+import { useLatest } from "../hooks";
 import { listed } from "../projectForms";
 import { harnessName } from "../words";
 import "../../styles/capabilities.css";
@@ -24,7 +24,7 @@ import "../../styles/capabilities.css";
 /** A settings section's save state, told to the dialog so closing waits for a save in flight. */
 export type SaveState = "idle" | "saving" | "refused";
 
-/** The two capabilities a host is set for: what each is called, its column in the table, and what each of its two choices means. */
+/** The two integrations in the harness table. Native memory is set separately. */
 export const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; column: string; means: Record<CapabilityMode, string> }> = [
   {
     kind: "browserUse",
@@ -45,8 +45,23 @@ export const CAPABILITIES: ReadonlyArray<{ kind: CapabilityKind; title: string; 
     },
   },
 ];
-const MODES: readonly CapabilityMode[] = ["native", "consensflow"];
 export const INTEGRATIONS: Record<HarnessEffectiveIntegration, string> = { native: "Native", consensflow: "ConsensFlow", none: "—" };
+const MODES = [
+  { value: "native", label: INTEGRATIONS.native },
+  { value: "consensflow", label: INTEGRATIONS.consensflow },
+] as const;
+const MEMORY = {
+  kind: "nativeMemory",
+  title: "Native Harness Memory",
+  means: {
+    off: "ConsensFlow turns off native memory on supported launches.",
+    native: "Each harness uses its own memory settings.",
+  },
+};
+const MEMORY_OFF = { value: "off", label: "Off in ConsensFlow" } as const;
+const MEMORY_NATIVE = { value: "native", label: "Native" } as const;
+const MEMORY_MODES = [MEMORY_OFF, MEMORY_NATIVE];
+const memoryMode = (enabled: boolean) => enabled ? MEMORY_NATIVE : MEMORY_OFF;
 /** A word of a newer host, which this window has no name for, is shown as the host wrote it. */
 const integrationName = (word: HarnessEffectiveIntegration) => (INTEGRATIONS as Record<string, string | undefined>)[word] ?? word;
 const otherTitle = (kind: CapabilityKind) => CAPABILITIES.find((one) => one.kind !== kind)?.title ?? "";
@@ -128,22 +143,8 @@ const INSTALL_REREAD_MS = 3000;
 /** While this window waits for an install it started, it reads step progress from the host this often. */
 const INSTALL_ACTIVE_REREAD_MS = 1000;
 
-type Busy = { act: "save"; change: Partial<Record<CapabilityKind, CapabilityMode>> } | { act: "check" } | { act: "install" };
-
-type CapabilitiesRequest = Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" | "hostBrowserProvision" }>;
-
-/** One capability request: the view the host answers all four with, or why there is none. */
-export async function tell(bridge: Bridge, request: CapabilitiesRequest): Promise<{ ok: true; view: HostCapabilitiesView } | { ok: false; why: string }> {
-  try {
-    const answer = await bridge.request(request);
-    if (answer.kind === "hostCapabilities") {
-      return { ok: true, view: answer.view };
-    }
-    return { ok: false, why: answer.kind === "error" ? answer.message : `the host answered ${answer.kind}` };
-  } catch (error) {
-    return { ok: false, why: error instanceof Error ? error.message : String(error) };
-  }
-}
+type Change = Partial<Record<CapabilityKind, CapabilityMode>> & { nativeMemoryEnabled?: boolean };
+type Busy = { act: "save"; change: Change } | { act: "check" } | { act: "install" };
 
 /** A harness and its rows, one for each capability the host told of. */
 type Harness = [id: string, rows: HarnessCapabilityRow[]];
@@ -165,37 +166,59 @@ function byHarness(rows: readonly HarnessCapabilityRow[]): Harness[] {
 const namesOf = (rows: readonly HarnessCapabilityRow[]) => [...new Set(rows.map((row) => harnessName(row.harness)))];
 
 /** One capability's two choices, side by side, and under them what the choice made needs on this host. Picking one saves it. */
-function CapabilityChoice({
+function CapabilityChoice<Mode extends string>({
   capability,
+  modes,
   value,
   saving,
   locked,
   onChoose,
   children,
 }: {
-  capability: (typeof CAPABILITIES)[number];
-  value: CapabilityMode;
+  capability: { kind: string; title: string; means: Record<Mode, string> };
+  modes: readonly { value: Mode; label: string }[];
+  value: Mode;
   /** This choice is sent and not answered. */
   saving: boolean;
   /** No pick is taken now. Said, not enforced by the inputs: one made unusable would drop the keyboard. */
   locked: boolean;
-  onChoose: (mode: CapabilityMode) => void;
+  onChoose: (mode: Mode) => void;
   children?: React.ReactNode;
 }) {
+  const meaningId = useId();
   return (
-    <fieldset className="capability-choice" data-capability={capability.kind} aria-busy={saving ? "true" : undefined}>
+    <fieldset className="capability-choice" data-capability={capability.kind} aria-busy={saving ? "true" : undefined} aria-describedby={meaningId}>
       <legend>{capability.title}</legend>
       <div className="capability-switch">
-        {MODES.map((mode) => (
+        {modes.map(({ value: mode, label }) => (
           <label key={mode} className="capability-option" data-selected={value === mode ? "true" : undefined}>
             <input type="radio" name={`capability-${capability.kind}`} value={mode} checked={value === mode} aria-disabled={locked ? "true" : undefined} onChange={() => onChoose(mode)} />
-            <span>{INTEGRATIONS[mode]}</span>
+            <span>{label}</span>
           </label>
         ))}
       </div>
-      <p className="capability-meaning">{saving ? "Saving…" : capability.means[value]}</p>
+      <p className="capability-meaning" id={meaningId}>{saving ? "Saving…" : capability.means[value]}</p>
       {children}
     </fieldset>
+  );
+}
+
+function MemoryNotes() {
+  return (
+    <>
+      <dl className="capability-memory-groups">
+        <dt>Controlled per launch</dt>
+        <dd>Claude Code, Codex, Muse Code, Grok Build and Antigravity (local launches when the CLI supports <code>--disable-memory</code>).</dd>
+        <dt>No native harness memory</dt>
+        <dd>Pi</dd>
+        <dt>No local per-launch switch</dt>
+        <dd>Devin CLI</dd>
+      </dl>
+      <p className="capability-meaning capability-memory-note">
+        Changes apply on the next terminal start. <code>--blind</code> tasks always keep native memory off where supported.
+        This setting never edits your <code>CLAUDE.md</code>, <code>AGENTS.md</code> or personal config files.
+      </p>
+    </>
   );
 }
 
@@ -1080,9 +1103,8 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
 }
 
 /**
- * Settings → Capabilities: how the agents of one host get Browser Use and Computer Use. Two
- * choices and no more, each Native or ConsensFlow, kept on the host for every project and every
- * harness. Picking one saves it: the save carries that one choice, and the host answers
+ * Settings → Capabilities: Browser Use, Computer Use and Native Harness Memory for this host.
+ * Picking one saves it: the save carries that one choice, and the host answers
  * with what each harness now gets, so the choice shown and the table under it never disagree.
  *
  * Under a choice set to ConsensFlow, what that needs on this host, and only that. For Browser
@@ -1096,6 +1118,7 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
  * what to do. A harness that keeps both of its own because the two come as one is said once over
  * the table, with Switch both where that is all it takes.
  *
+ * Native memory has its own card and takes effect on the next launch.
  * Everything else the host found is under Details. Run checks runs the host's local probes and
  * brings it all up to date; what they covered, which differs by harness, is said there too and
  * never as a mark on the table.
@@ -1105,6 +1128,7 @@ function Diagnostics({ view, harnesses, hostLabel, probesId }: { view: HostCapab
 export function CapabilitiesSection({
   bridge,
   connected = true,
+  since,
   browserReach,
   browserAuth,
   onBrowserAuth,
@@ -1119,6 +1143,8 @@ export function CapabilitiesSection({
   bridge: Bridge;
   /** Whether the host is reached right now. */
   connected?: boolean | undefined;
+  /** Advances on reconnect and when host events were missed. */
+  since?: number | null | undefined;
   browserReach?: number | null | undefined;
   browserAuth?: BrowserAuthSessionView | null | undefined;
   onBrowserAuth?: ((reach: number, session: BrowserAuthSessionView) => void) | undefined;
@@ -1172,10 +1198,17 @@ export function CapabilitiesSection({
     return tips;
   }, [installed, nativeTipPrefix]);
   const { triggerPropsFor, tipPropsFor } = useNativeTooltips(nativeTips, browserOpen);
-  const onCapabilitiesViewRef = useRef(onCapabilitiesView);
-  onCapabilitiesViewRef.current = onCapabilitiesView;
+  const onCapabilitiesViewRef = useLatest(onCapabilitiesView);
+  const lastView = useRef<HostCapabilitiesView | null>(null);
   /** Shows what the host answered, and tells whoever else goes by it. */
   const took = (answered: HostCapabilitiesView) => {
+    // A save confirmation can become misleading when another window changes the choice.
+    const previous = lastView.current;
+    if (previous && (previous.settings.revision !== answered.settings.revision || previous.nativeMemoryEnabled !== answered.nativeMemoryEnabled)) {
+      setOutcome((was) => was?.ok ? null : was);
+    }
+    lastView.current = answered;
+    setProblem(null);
     setView(answered);
     onCapabilitiesViewRef.current?.(answered);
   };
@@ -1188,24 +1221,19 @@ export function CapabilitiesSection({
   }, []);
 
   useEffect(() => {
-    let alive = true;
+    // Keep the last view during a drop. On the next connection or after missed events,
+    // watchCapabilities starts with a fresh read even if we already have a view.
+    if (!connected && lastView.current !== null) return;
     setProblem(null);
-    void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
-      if (!alive) {
-        return;
-      }
+    return watchCapabilities(bridge, (answer) => {
       if (answer.ok) {
         took(answer.view);
       } else {
         setProblem(answer.why);
       }
     });
-    return () => {
-      alive = false;
-    };
-  }, [bridge, asked]);
+  }, [bridge, connected, since, asked]);
   const readAgain = () => setAsked((n) => n + 1);
-  useReadOnReconnect(connected, view !== null, readAgain);
 
   // An install this window is not waiting for: read again until the host says what it came to.
   const hostInstalling = view?.browserRuntime?.state === "provisioning";
@@ -1232,7 +1260,7 @@ export function CapabilitiesSection({
         return;
       }
       inFlight = true;
-      void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
+      void requestCapabilities(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
         inFlight = false;
         if (!alive || !here.current || busyRef.current?.act !== "install" || installTokenRef.current !== token) {
           return;
@@ -1246,7 +1274,7 @@ export function CapabilitiesSection({
       alive = false;
       clearInterval(timer);
     };
-  }, [activeInstalling, connected, bridge]);
+  }, [activeInstalling, connected, bridge, since]);
 
   // The keyboard goes back to what opened the CF4 browser, once its dialog is gone.
   const browserWasOpen = useRef(false);
@@ -1284,7 +1312,7 @@ export function CapabilitiesSection({
     const token = ++installTokenRef.current;
     updateBusy({ act: "install" });
     setOutcome(null);
-    const answer = await tell(bridge, { op: "hostBrowserProvision" });
+    const answer = await requestCapabilities(bridge, { op: "hostBrowserProvision" });
     if (installTokenRef.current === token) {
       installTokenRef.current += 1;
     }
@@ -1293,7 +1321,7 @@ export function CapabilitiesSection({
     }
     // Refused, or not answered: the host is read for what it now holds. The install may have got
     // part of the way, have ended all the same, or go on without this window.
-    const now = answer.ok ? answer : await tell(bridge, { op: "hostCapabilitiesGet" });
+    const now = answer.ok ? answer : await requestCapabilities(bridge, { op: "hostCapabilitiesGet" });
     if (!here.current) {
       return;
     }
@@ -1313,19 +1341,21 @@ export function CapabilitiesSection({
   };
 
   /** Saves the choices named: the one that was picked, or both for a harness that keeps the two together. */
-  const save = async (change: Partial<Record<CapabilityKind, CapabilityMode>>) => {
+  const save = async (change: Change) => {
     const changed = CAPABILITIES.filter(({ kind }) => change[kind] !== undefined && change[kind] !== view.settings[kind]);
-    if (busy !== null || !connected || changed.length === 0) {
+    const memoryChanged = change.nativeMemoryEnabled !== undefined && change.nativeMemoryEnabled !== view.nativeMemoryEnabled;
+    if (busy !== null || !connected || (!memoryChanged && changed.length === 0)) {
       return;
     }
     updateBusy({ act: "save", change });
     setOutcome(null);
     onSaveState?.("saving");
     // Only what is named: a choice left out stays as the host holds it, whoever set it last.
-    const answer = await tell(bridge, {
+    const answer = await requestCapabilities(bridge, {
       op: "hostCapabilitiesSet",
       ...(change.browserUse === undefined ? {} : { browser_use: change.browserUse }),
       ...(change.computerUse === undefined ? {} : { computer_use: change.computerUse }),
+      ...(change.nativeMemoryEnabled === undefined ? {} : { native_memory_enabled: change.nativeMemoryEnabled }),
     });
     if (!here.current) {
       return;
@@ -1338,7 +1368,9 @@ export function CapabilitiesSection({
     }
     took(answer.view);
     onSaveState?.("idle");
-    const words = changed.map(({ kind, title }) => `${title} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[kind]]}.`).join(" ");
+    const words = memoryChanged
+      ? `${MEMORY.title} on ${hostLabel} is now ${memoryMode(answer.view.nativeMemoryEnabled).label}.`
+      : changed.map(({ kind, title }) => `${title} on ${hostLabel} is now ${INTEGRATIONS[answer.view.settings[kind]]}.`).join(" ");
     setOutcome({ ok: true, words: `Saved. ${words}` });
     onSaid?.(words);
     // The choice is saved, and Settings may be closed: the runtime it needs is installed by the host meanwhile.
@@ -1354,7 +1386,7 @@ export function CapabilitiesSection({
     }
     updateBusy({ act: "check" });
     setOutcome(null);
-    const answer = await tell(bridge, { op: "hostCapabilitiesVerify" });
+    const answer = await requestCapabilities(bridge, { op: "hostCapabilitiesVerify" });
     if (!here.current) {
       return;
     }
@@ -1369,6 +1401,7 @@ export function CapabilitiesSection({
   };
 
   const idle = busy === null && connected;
+  const savingMemory = busy?.act === "save" ? busy.change.nativeMemoryEnabled : undefined;
   const installing = busy?.act === "install" || hostInstalling;
   const absent = harnesses.filter((harness) => !installed.includes(harness)).map(([harness]) => harnessName(harness));
 
@@ -1396,7 +1429,7 @@ export function CapabilitiesSection({
         <div className="capabilities">
           <div className="dialog-header">
             <h3 className="settings-panel-title">Capabilities</h3>
-            <p className="dialog-help">How agents on this host get Browser Use and Computer Use. A choice is saved the moment you pick it, for every project.</p>
+            <p className="dialog-help">Your choices save immediately and apply to every project on this host.</p>
           </div>
 
           <div className="capability-choices">
@@ -1407,6 +1440,7 @@ export function CapabilitiesSection({
                 <CapabilityChoice
                   key={capability.kind}
                   capability={capability}
+                  modes={MODES}
                   value={saving ?? view.settings[capability.kind]}
                   saving={saving !== null}
                   locked={!idle}
@@ -1443,12 +1477,28 @@ export function CapabilitiesSection({
           {installed.length > 0 ? <HarnessTable harnesses={installed} triggerPropsFor={triggerPropsFor} /> : <p className="dialog-note">{view.rows.length > 0 ? "No harness is installed on this host." : "The host reported no harnesses."}</p>}
           {absent.length > 0 ? <p className="capability-absent">Not installed: {absent.join(", ")}</p> : null}
 
+          <CapabilityChoice
+            capability={MEMORY}
+            modes={MEMORY_MODES}
+            value={memoryMode(savingMemory ?? view.nativeMemoryEnabled).value}
+            saving={savingMemory !== undefined}
+            locked={!idle}
+            onChoose={(mode) => void save({ nativeMemoryEnabled: mode === "native" })}
+          >
+            <MemoryNotes />
+          </CapabilityChoice>
+
           <Diagnostics view={view} harnesses={installed} hostLabel={hostLabel} probesId={probesId} />
         </div>
       </div>
 
       <footer className="settings-foot">
         <div className="settings-foot-status">
+          {problem !== null ? (
+            <p className="dialog-refusal" role="alert">
+              Could not refresh capabilities. {problem} <button type="button" className="link-button" onClick={readAgain}>Try again</button>
+            </p>
+          ) : null}
           {outcome !== null && !outcome.ok ? (
             <p className="dialog-refusal" role="alert">
               {outcome.words}

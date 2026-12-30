@@ -171,6 +171,7 @@ mod tests {
             global_settings: OwnSettings::None,
             via_batch_shim: false,
             pre_turn,
+            native_memory_enabled: false,
             role_boot: None,
         }
     }

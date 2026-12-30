@@ -281,6 +281,7 @@ async fn member_mcp_desktop_call_reaches_real_host_desktop_dispatch() {
         .request(HostRequest::HostCapabilitiesSet {
             browser_use: None,
             computer_use: Some(CapabilityMode::ConsensFlow),
+            native_memory_enabled: None,
         })
         .await
         .unwrap();

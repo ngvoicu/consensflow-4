@@ -93,11 +93,13 @@ function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; refuseRea
   let house: RuleSetView = { id: HOUSE, name: "House", builtIn: false, revision: "r1", rules: start };
   const told = () => ({ sets: [...OFFERED_SETS, house], block_max_bytes: opts.blockMaxBytes ?? 2500, ...(opts.builtIn ? { built_in: opts.builtIn } : {}) });
   let capabilities: HostCapabilitiesView["settings"] = { browserUse: "native", computerUse: "native", revision: 0 };
+  let nativeMemoryEnabled = false;
   const capabilitiesView = (): HostCapabilitiesView => ({
     settings: capabilities,
     rows: [],
     hostPlatform: "macos/aarch64",
     isHeadless: false,
+    nativeMemoryEnabled,
     authBrowserSupported: true,
   });
   let refuseReads = opts.refuseReads ?? 0;
@@ -115,11 +117,14 @@ function rulesHost(start: GlobalRules, opts: { blockMaxBytes?: number; refuseRea
         refusals.delete("hostCapabilitiesSet");
         return { kind: "error", code: "refused", message: why };
       }
-      capabilities = {
-        browserUse: req.browser_use ?? capabilities.browserUse,
-        computerUse: req.computer_use ?? capabilities.computerUse,
-        revision: capabilities.revision + 1,
-      };
+      nativeMemoryEnabled = req.native_memory_enabled ?? nativeMemoryEnabled;
+      if (req.browser_use !== undefined || req.computer_use !== undefined) {
+        capabilities = {
+          browserUse: req.browser_use ?? capabilities.browserUse,
+          computerUse: req.computer_use ?? capabilities.computerUse,
+          revision: capabilities.revision + 1,
+        };
+      }
       return { kind: "hostCapabilities", view: capabilitiesView() };
     }
     if (req.op !== "board") return { kind: "ok" };

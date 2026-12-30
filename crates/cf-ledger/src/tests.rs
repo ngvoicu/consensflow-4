@@ -5176,6 +5176,36 @@ fn host_capabilities_defaults_atomic_patch_unknown_keys_reopen_and_malformed() {
     }
 }
 
+#[test]
+fn native_memory_enabled_fails_closed_survives_reopen_and_never_changes_capability_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("memory-enabled.sqlite3");
+    let store = Ledger::open(&path).unwrap();
+    assert!(!store.native_memory_enabled().unwrap());
+    store.native_memory_enabled_set(true).unwrap();
+    assert_eq!(store.host_capabilities().unwrap(), cf_proto::HostCapabilitiesSettings::default());
+    let modes = store.host_capabilities_set(Some(cf_proto::CapabilityMode::ConsensFlow), None).unwrap();
+    drop(store);
+
+    let store = Ledger::open(&path).unwrap();
+    assert!(store.native_memory_enabled().unwrap());
+    assert!(!store.desktop_control_enabled().unwrap());
+    for damaged in ["'yes'", "'TRUE'", "'1'", "X'74727565'", "CAST(X'FF00' AS TEXT)"] {
+        store
+            .conn()
+            .execute(&format!("UPDATE app_settings SET value = {damaged} WHERE key = 'native_memory_enabled'"), [])
+            .unwrap();
+        assert!(!store.native_memory_enabled().unwrap(), "{damaged}");
+        store.native_memory_enabled_set(true).unwrap();
+        assert!(store.native_memory_enabled().unwrap());
+    }
+    store.native_memory_enabled_set(false).unwrap();
+    drop(store);
+    let store = Ledger::open(&path).unwrap();
+    assert!(!store.native_memory_enabled().unwrap());
+    assert_eq!(store.host_capabilities().unwrap(), modes);
+}
+
 /// Per-host `app_settings['desktop_control_enabled']` (`m-6098`): defaults to `false`, never
 /// implicitly enabled by `host_capabilities_set(ConsensFlow)`, persists across reopen, fails
 /// closed on malformed/non-text rows, and always allows explicit `false`/`true` writes.

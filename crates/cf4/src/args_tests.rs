@@ -1555,7 +1555,8 @@ fn inspection_tools_flags_parse_and_validate() {
         "--supersedes <M-n>",
         "--checks",
         "--blind",
-        "shared workspace files, external tools, and personal harness memory lie outside CF4's host boundary",
+        "always keeps native harness memory off where supported, regardless of the host setting",
+        "Shared workspace files, external tools and memory without a launch switch remain outside CF4's control",
     ] {
         assert!(usage_flat.contains(snippet), "USAGE missing {snippet:?}");
     }

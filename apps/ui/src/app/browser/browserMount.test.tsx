@@ -299,6 +299,7 @@ function windowHost(
             rows: [],
             hostPlatform: isHeadless ? "linux/x86_64" : "macos/aarch64",
             isHeadless,
+            nativeMemoryEnabled: false,
             authBrowserSupported: true,
           },
         };

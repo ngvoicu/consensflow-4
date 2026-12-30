@@ -19,6 +19,7 @@ use crate::{
 const FLAGS: &[Flag] = &[
     Flag { flag: "--no-auto-update", why: "keep the installed version for this launch" },
     Flag { flag: "--no-leader", why: "run this member in its own terminal" },
+    Flag { flag: "--no-memory", why: "disable cross-session memory when native memory is off or the task is blind" },
     Flag { flag: "--plugin-dir <folder>", why: "the project's hooks for standing or task terminals" },
     Flag { flag: "--permission-mode bypassPermissions", why: "prevent unattended permission prompts" },
     Flag { flag: "--session-id <id>", why: "start on the name the board assigned" },
@@ -35,7 +36,7 @@ const FLAGS: &[Flag] = &[
     Flag { flag: "GROK_FOLDER_TRUST=0", why: "enable hooks without saving folder trust" },
     Flag { flag: "GROK_CLAUDE_<feature>_ENABLED=0", why: "leave Claude Code integrations out of Grok" },
     Flag { flag: "GROK_CURSOR_<feature>_ENABLED=0", why: "leave Cursor integrations out of Grok" },
-    Flag { flag: "GROK_MEMORY=0", why: "keep one session's memory out of the next" },
+    Flag { flag: "GROK_MEMORY=0", why: "disable memory when native memory is off or the task is blind" },
     Flag { flag: "GROK_PROMPT_SUGGESTIONS=0", why: "skip the extra model call for prompt suggestions" },
     Flag { flag: "GROK_CONFIG=<json>", why: "set model and effort for this launch without writing config.toml" },
     #[cfg(windows)]
@@ -208,12 +209,15 @@ impl Harness for Grok {
         let (their_rules, mut own_args) = pick::take_out(&flags, &flags.merged, &self.drop_fixed(&own.rest));
         // Also remove a dangling --cwd and the attached -pPROMPT spelling.
         // On tasks we supply --no-plan once, even if the member included it.
+        // Grok rejects --no-memory together with its legacy --experimental-memory.
         let mut options = true;
         own_args.retain(|arg| {
             options &= arg != "--";
             !options
                 || !(arg == "--cwd"
                     || arg.starts_with("-p")
+                    || (!member.native_memory_enabled
+                        && matches!(arg.as_str(), "--experimental-memory" | "--no-memory"))
                     || (member.board_only_ask && crate::is_option(arg, "--no-plan")))
         });
         let mut env = member.agent_env.to_vec();
@@ -221,6 +225,7 @@ impl Harness for Grok {
             &mut env,
             own.model.as_deref().or(member.model),
             own.effort.as_deref().or(member.effort),
+            member.native_memory_enabled,
             cfg!(windows),
         );
 
@@ -252,6 +257,9 @@ impl Harness for Grok {
             .collect::<Vec<_>>()
             .join("\n\n");
         let rules_at = args.len();
+        if !member.native_memory_enabled {
+            args.push("--no-memory".to_owned());
+        }
         if member.board_only_ask {
             args.extend(["--no-plan", "--disallowed-tools", "AskQuestion,SwitchMode,CreatePlan"].map(str::to_owned));
         }
@@ -288,7 +296,13 @@ impl Harness for Grok {
     }
 }
 
-fn add_environment(env: &mut Vec<(String, String)>, model: Option<&str>, effort: Option<&str>, windows: bool) {
+fn add_environment(
+    env: &mut Vec<(String, String)>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    native_memory_enabled: bool,
+    windows: bool,
+) {
     let same_key = |a: &str, b: &str| if windows { a.eq_ignore_ascii_case(b) } else { a == b };
     let config = (model.is_some() || effort.is_some()).then(|| {
         let mut config = env
@@ -326,10 +340,12 @@ fn add_environment(env: &mut Vec<(String, String)>, model: Option<&str>, effort:
         ("TERM_PROGRAM", "ConsensFlow4"),
         ("GROK_DISABLE_AUTOUPDATER", "1"),
         ("GROK_FOLDER_TRUST", "0"),
-        ("GROK_MEMORY", "0"),
         ("GROK_PROMPT_SUGGESTIONS", "0"),
     ] {
         set(name.to_owned(), value.to_owned());
+    }
+    if !native_memory_enabled {
+        set("GROK_MEMORY".to_owned(), "0".to_owned());
     }
     for vendor in ["CLAUDE", "CURSOR"] {
         for feature in ["HOOKS", "MCPS", "SKILLS", "RULES", "AGENTS"] {
@@ -410,6 +426,7 @@ mod tests {
                     name,
                     "--rules",
                     "role\n\nfirst\n\nsecond",
+                    "--no-memory",
                 ];
                 if !pre_turn {
                     expected.extend(["--no-plan", "--disallowed-tools", "AskQuestion,SwitchMode,CreatePlan"]);
@@ -428,6 +445,21 @@ mod tests {
                     Some(json!({"models":{"default":"example","default_reasoning_effort":"high"}}))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn suppressing_memory_replaces_only_the_members_memory_options() {
+        for flag in ["--experimental-memory", "--no-memory"] {
+            let args = [flag, "--verbose", "--", "--experimental-memory"].map(str::to_owned);
+            let mut member = member_launch(&args, false);
+            let off = Grok.launch(&member);
+            assert_eq!(off.args[off.args.len() - 4..], ["--no-memory", "--verbose", "--", "--experimental-memory"]);
+            assert!(off.env.contains(&("GROK_MEMORY".to_owned(), "0".to_owned())));
+            member.native_memory_enabled = true;
+            let native = Grok.launch(&member);
+            assert!(native.args.ends_with(&args));
+            assert!(!native.env.iter().any(|(key, _)| key == "GROK_MEMORY"));
         }
     }
 
@@ -543,12 +575,12 @@ mod tests {
     #[test]
     fn the_environment_sets_only_chosen_model_keys_and_enables_status_on_windows() {
         let mut env = Vec::new();
-        add_environment(&mut env, Some("model"), None, false);
+        add_environment(&mut env, Some("model"), None, false, false);
         assert_eq!(config(&env), Some(json!({"models":{"default":"model"}})));
         assert!(!env.iter().any(|(key, _)| key.starts_with("REX_")));
         assert_eq!(env.iter().filter(|(k, v)| k.ends_with("_ENABLED") && v == "0").count(), 10);
         env.clear();
-        add_environment(&mut env, None, Some("high"), true);
+        add_environment(&mut env, None, Some("high"), false, true);
         assert_eq!(config(&env), Some(json!({"models":{"default_reasoning_effort":"high"}})));
         for key in ["REX_SESSION", "REX_BLOCK"] {
             assert!(env.contains(&(key.to_owned(), "cf4".to_owned())));
@@ -568,7 +600,7 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .to_vec();
-        add_environment(&mut env, Some("new"), Some("high"), false);
+        add_environment(&mut env, Some("new"), Some("high"), false, false);
         assert_eq!(env.iter().map(|(key, _)| key).collect::<BTreeSet<_>>().len(), env.len());
         assert_eq!(env[0], ("TERM_PROGRAM".into(), "ConsensFlow4".into()));
         assert_eq!(env[1].0, "GROK_CONFIG");
@@ -582,7 +614,7 @@ mod tests {
                 "features":{"extra":true}
             }))
         );
-        add_environment(&mut env, None, Some("low"), false);
+        add_environment(&mut env, None, Some("low"), false, false);
         let settings = config(&env).unwrap();
         assert_eq!(settings["models"]["default"], "new");
         assert_eq!(settings["models"]["default_reasoning_effort"], "low");
@@ -592,14 +624,14 @@ mod tests {
     fn non_object_config_and_models_are_replaced_without_losing_other_settings() {
         for bad in ["broken", "null", "[]", "false"] {
             let mut env = vec![("GROK_CONFIG".into(), bad.to_owned())];
-            add_environment(&mut env, Some("new"), None, false);
+            add_environment(&mut env, Some("new"), None, false, false);
             assert_eq!(config(&env), Some(json!({"models":{"default":"new"}})));
         }
         let mut env = vec![
             ("grok_config".into(), r#"{"models":false,"tools":["Shell"]}"#.into()),
             ("rex_session".into(), "old".into()),
         ];
-        add_environment(&mut env, Some("new"), None, true);
+        add_environment(&mut env, Some("new"), None, false, true);
         assert_eq!(config(&env), Some(json!({"models":{"default":"new"},"tools":["Shell"]})));
         assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("GROK_CONFIG")).count(), 1);
         assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("REX_SESSION")).count(), 1);

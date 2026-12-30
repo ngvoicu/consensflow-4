@@ -27,6 +27,10 @@ pub mod record;
 
 const FLAGS: &[Flag] = &[
     Flag {
+        flag: "MUSE_EXPERIMENTAL_MEMORY=0",
+        why: "disable experimental memory for this launch when native memory is off",
+    },
+    Flag {
         flag: "-c mcpServers.cf-board={\"command\",\"args\",\"env\":{\"<NAME>\":\"${<NAME>}\"}}",
         why: "the board's MCP server for this run, beside the person's own: this run's alone, \
               and the way Muse Code hands the board its session's id. The team member's pass is \
@@ -507,9 +511,14 @@ impl Harness for Muse {
     ) -> LaunchSpec {
         let mut args = Vec::new();
         let mut env = member.agent_env.to_vec();
-        if caps.muse.disable_experimental_cua {
-            env.retain(|(name, _)| name != "MUSE_EXPERIMENTAL_CUA");
-            env.push(("MUSE_EXPERIMENTAL_CUA".to_owned(), "0".to_owned()));
+        for (key, disable) in [
+            ("MUSE_EXPERIMENTAL_MEMORY", !member.native_memory_enabled),
+            ("MUSE_EXPERIMENTAL_CUA", caps.muse.disable_experimental_cua),
+        ] {
+            if disable {
+                env.retain(|(name, _)| name != key);
+                env.push((key.to_owned(), "0".to_owned()));
+            }
         }
         // Muse Code names the session, and the board's `cf4` command and server are told which
         // variable holds that name. `cf4` compares it with the thread's, whichever is the root's.
@@ -753,6 +762,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -822,6 +832,7 @@ mod tests {
             handed,
             [
                 ("CF4_MEMBER".to_owned(), "pass".to_owned()),
+                ("MUSE_EXPERIMENTAL_MEMORY".to_owned(), "0".to_owned()),
                 ("CF4_SESSION_FROM".to_owned(), "MUSE_SESSION_ID".to_owned()),
                 ("CF4_ROOT_SESSION_FROM".to_owned(), "MUSE_THREAD_ID".to_owned()),
                 ("CF4_ROLE".to_owned(), "worker".to_owned()),
@@ -858,6 +869,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
             .args;
@@ -960,6 +972,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
         };
@@ -1010,6 +1023,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }

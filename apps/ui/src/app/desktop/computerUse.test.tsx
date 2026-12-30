@@ -1977,6 +1977,7 @@ function twoMachines(
     rows: [],
     hostPlatform: "macos/aarch64",
     isHeadless: false,
+    nativeMemoryEnabled: false,
     authBrowserSupported: true,
   });
   const control = (to: Name, request: Control): HostResponse | Promise<HostResponse> => {
@@ -2732,8 +2733,26 @@ describe("Computer Use in the window", () => {
     // And gone again with Native, while nothing is under way.
     await press(page.querySelector<HTMLInputElement>('.capability-choice[data-capability="computerUse"] input[value="native"]'));
     expect(control(page)).toBeNull();
-    // Settings read the capabilities when it was shown, and each save was answered with them: the window asked for none again.
-    expect(capabilityOps()).toEqual(["hostCapabilitiesGet", "hostCapabilitiesGet", "hostCapabilitiesSet", "hostCapabilitiesSet"]);
+    // Both views share one refresh per change event, even when Settings made the change.
+    expect(capabilityOps()).toEqual([
+      "hostCapabilitiesGet", "hostCapabilitiesGet",
+      "hostCapabilitiesSet", "hostCapabilitiesGet",
+      "hostCapabilitiesSet", "hostCapabilitiesGet",
+    ]);
+  });
+
+  it("refreshes the command bar after a capability change in another window while Settings is closed", async () => {
+    const link = fixtureLink();
+    const page = await mount(<App link={link} />);
+    expect(control(page)).toBeNull();
+    await act(async () => {
+      await link.request({ op: "hostCapabilitiesSet", computer_use: "consensflow" });
+    });
+    expect(label(page)).toBe(ENABLE);
+    await act(async () => {
+      await link.request({ op: "hostCapabilitiesSet", computer_use: "native" });
+    });
+    expect(control(page)).toBeNull();
   });
 
   it("preserves per-host enabled across app and host restarts (new bootId restores cleanly; disabled never auto-restores)", async () => {

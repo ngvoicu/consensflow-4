@@ -94,12 +94,13 @@ export function HostDialog({
     case "appSettings":
       return (
         <AppSettingsDialog
-          // Another machine, or the same one connected to anew: its own settings, read afresh.
+          // A machine switch resets the dialog. A reconnect refreshes live data and keeps drafts.
           key={host.connection}
           bridge={link}
           hostLabel={host.label}
           isRemote={host.isRemote}
           connected={host.connected}
+          since={host.since}
           browserReach={browser.reach}
           browserAuth={browser.session}
           onBrowserAuth={browser.tell}

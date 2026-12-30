@@ -157,10 +157,12 @@ For the Chief and for you
                                       returned by the board, which are not consecutive; create
                                       prerequisite tasks in an earlier call); --checks links up to
                                       8 non-blocking review/inspection target IDs (never holds
-                                      dispatch); --blind enforces CF4 host/board/memory isolation
-                                      only (shared workspace files, external tools, and personal
-                                      harness memory lie outside CF4's host boundary; cannot
-                                      combine with --after or standing roles); --after continues a
+                                      dispatch). --blind isolates CF4 host, board and memory
+                                      access. It always keeps native harness memory off where
+                                      supported, regardless of the host setting. Shared workspace
+                                      files, external tools and memory without a launch switch
+                                      remain outside CF4's control. Cannot combine --blind with
+                                      --after or standing roles. --after continues a
                                       task's member and its archived session: it waits for that
                                       member while it is not available, and never goes to another
   cf4 task edit <T-n> [--brief \"<text>\"|- | --file <path>] [--needs <T-12,T-19|none>] [--checks <T-1,T-2|none>]

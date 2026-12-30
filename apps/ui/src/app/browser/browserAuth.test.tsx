@@ -749,7 +749,7 @@ describe("BrowserAuthDialog", () => {
           return host.bridge.request(req);
         }
         asked += 1;
-        return { kind: "hostCapabilities", view: { settings: { browserUse: "consensflow", computerUse: "native", revision: 0 }, rows: [], hostPlatform: "linux/x86_64", isHeadless, authBrowserSupported: true } };
+        return { kind: "hostCapabilities", view: { settings: { browserUse: "consensflow", computerUse: "native", revision: 0 }, nativeMemoryEnabled: false, rows: [], hostPlatform: "linux/x86_64", isHeadless, authBrowserSupported: true } };
       },
     };
     return { ...host, bridge, asked: () => asked };

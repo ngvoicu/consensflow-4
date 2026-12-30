@@ -6,6 +6,7 @@ import type { DesktopReadinessView } from "../bindings/DesktopReadinessView";
 import type { HarnessCapabilityRow } from "../bindings/HarnessCapabilityRow";
 import type { HarnessNativeSource } from "../bindings/HarnessNativeSource";
 import type { HostCapabilitiesView } from "../bindings/HostCapabilitiesView";
+import type { HostEvent } from "../bindings/HostEvent";
 import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import { PERSISTENT_BROWSER } from "./fixtureBrowser";
@@ -122,6 +123,7 @@ const NATIVE_NOTE = "Stop ends the terminal; it does not coordinate a harness's 
 export interface CapabilitiesSeed {
   /** Its two choices, where they are not both Native. */
   capabilities?: Partial<Pick<HostCapabilitiesView["settings"], "browserUse" | "computerUse">>;
+  nativeMemoryEnabled?: boolean;
   /** ConsensFlow's browser runtime is on it from the start, and its checks have passed. */
   ready?: boolean;
   /** No desktop engine is on it. */
@@ -131,13 +133,18 @@ export interface CapabilitiesSeed {
 export class FixtureCapabilities {
   /** The made-up host's two choices, kept as the host keeps them: a save changes the one it names. */
   private settings: HostCapabilitiesView["settings"];
+  private nativeMemoryEnabled: boolean;
   /** ConsensFlow's browser runtime is not on the made-up host until it is asked for. */
   private runtimeInstalled: boolean;
   private verifiedAtMs: number | undefined;
   private readonly computerRuntime: DesktopReadinessView;
 
-  constructor(seed: CapabilitiesSeed) {
+  constructor(
+    seed: CapabilitiesSeed,
+    private readonly tell: (event: HostEvent) => void,
+  ) {
     this.settings = { browserUse: "native", computerUse: "native", revision: 0, ...seed.capabilities };
+    this.nativeMemoryEnabled = seed.nativeMemoryEnabled ?? false;
     this.runtimeInstalled = seed.ready === true;
     this.verifiedAtMs = seed.ready ? Date.now() : undefined;
     this.computerRuntime = seed.noDesktopEngine ? NO_DESKTOP_ENGINE : COMPUTER_RUNTIME;
@@ -145,13 +152,18 @@ export class FixtureCapabilities {
 
   answer(request: Extract<HostRequest, { op: "hostCapabilitiesGet" | "hostCapabilitiesSet" | "hostCapabilitiesVerify" }>): HostResponse {
     if (request.op === "hostCapabilitiesSet") {
-      this.settings = {
-        browserUse: request.browser_use ?? this.settings.browserUse,
-        computerUse: request.computer_use ?? this.settings.computerUse,
-        revision: this.settings.revision + 1,
-      };
-      // What the checks found is of the choices they were run for.
-      this.verifiedAtMs = undefined;
+      const browserUse = request.browser_use ?? this.settings.browserUse;
+      const computerUse = request.computer_use ?? this.settings.computerUse;
+      const modesChanged = browserUse !== this.settings.browserUse || computerUse !== this.settings.computerUse;
+      if (modesChanged) {
+        this.settings = { browserUse, computerUse, revision: this.settings.revision + 1 };
+        this.verifiedAtMs = undefined;
+      }
+      const memory = request.native_memory_enabled ?? this.nativeMemoryEnabled;
+      if (modesChanged || memory !== this.nativeMemoryEnabled) {
+        this.nativeMemoryEnabled = memory;
+        this.tell({ event: "hostCapabilitiesChanged" });
+      }
     } else if (request.op === "hostCapabilitiesVerify") {
       this.verifiedAtMs = Date.now();
     }
@@ -184,6 +196,7 @@ export class FixtureCapabilities {
     };
     return {
       settings: this.settings,
+      nativeMemoryEnabled: this.nativeMemoryEnabled,
       rows: this.rowsOf(),
       ...(this.verifiedAtMs === undefined ? {} : { verifiedAtMs: this.verifiedAtMs }),
       hostPlatform: "macos/aarch64",

@@ -43,6 +43,16 @@ const FLAGS: &[Flag] = &[
               available\" chooser reports no status, and its default answer updates Codex",
     },
     Flag {
+        flag: "-c features.memories=false",
+        why: "disable native memories for this launch when native memory is off",
+    },
+    Flag {
+        flag: "-c memories.generate_memories=false",
+        why: "also prevent generation of new memories from this session when native memory is off",
+    },
+    Flag { flag: "--disable memory_tool", why: "override the legacy feature name when native memory is off" },
+    Flag { flag: "--disable memories", why: "override --enable memories when native memory is off" },
+    Flag {
         flag: "-c tools.experimental_request_user_input.enabled=false",
         why: "withholds the question tool for task takers, after their own settings",
     },
@@ -701,6 +711,12 @@ impl Harness for Codex {
             args.push("-c".to_owned());
             args.push(override_kv.clone());
         }
+        if !member.native_memory_enabled {
+            set(&mut args, "features.memories".to_owned(), "false".to_owned());
+            set(&mut args, "memories.generate_memories".to_owned(), "false".to_owned());
+            // Codex applies --enable after -c and handles the legacy name independently.
+            args.extend(["--disable", "memory_tool", "--disable", "memories"].map(str::to_owned));
+        }
         args.extend(own_args[end..].iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
         // that name with the agent's first call. A new one is given no name. One is taken
@@ -858,6 +874,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -867,6 +884,52 @@ mod tests {
         spec.args
             .windows(2)
             .find_map(|pair| (pair[0] == "-c").then(|| pair[1].strip_prefix(key)?.strip_prefix('=')).flatten())
+    }
+
+    const MEMORY_OFF: [&str; 8] = [
+        "-c",
+        "features.memories=false",
+        "-c",
+        "memories.generate_memories=false",
+        "--disable",
+        "memory_tool",
+        "--disable",
+        "memories",
+    ];
+
+    /// What came before the memory overrides, excluding any resume or prompt.
+    fn before_memory(args: &[String]) -> &[String] {
+        let at = args.windows(MEMORY_OFF.len()).position(|args| args == MEMORY_OFF).unwrap();
+        &args[..at]
+    }
+
+    #[test]
+    fn memory_overrides_come_after_user_config_but_before_prompts_and_resume() {
+        for options in [
+            "-c features.memories=true -c memories.generate_memories=true",
+            "-c features.memory_tool=true",
+            "--enable memories",
+            "--enable=memories",
+            "--enable memory_tool",
+            "--enable=memory_tool",
+        ] {
+            let own = options.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            let prompt = [own.as_slice(), &["--".to_owned(), "prompt".to_owned()]].concat();
+            for (args, conversation, tail) in [
+                (&prompt, None, ["--", "prompt"]),
+                (&own, Some(Conversation::TakeUp { name: "kept" }), ["resume", "kept"]),
+            ] {
+                let mut member = crate::tests::member_launch(args, false);
+                member.conversation = conversation;
+                let mut off = Codex.launch(&member);
+                let at = before_memory(&off.args).len();
+                assert!(off.args[..at].ends_with(&own), "{options}");
+                off.args.drain(at..at + MEMORY_OFF.len());
+                assert_eq!(off.args[at..], tail);
+                member.native_memory_enabled = true;
+                assert_eq!(Codex.launch(&member), off);
+            }
+        }
     }
 
     #[test]
@@ -882,17 +945,15 @@ mod tests {
             let mut board = launch(true);
             let at = board.args.windows(2).position(|pair| pair == ["-c", off]).unwrap();
             assert!(board.args[..at].ends_with(&own));
-            if conversation.is_some() {
-                assert_eq!(board.args[at + 2..], ["resume", "thread-1"]);
-            } else {
-                assert_eq!(board.args.len(), at + 2);
-            }
+            assert_eq!(before_memory(&board.args).len(), at + 2);
             board.args.drain(at..at + 2);
             assert_eq!(board, native);
         }
         let prompt = [own[0].clone(), own[1].clone(), "--".to_owned(), "start".to_owned()];
         let board = Codex.launch(&crate::tests::member_launch(&prompt, true));
-        assert_eq!(&board.args[board.args.len() - 6..], ["-c", &own[1], "-c", off, "--", "start"]);
+        let options = before_memory(&board.args);
+        assert_eq!(&options[options.len() - 4..], ["-c", &own[1], "-c", off]);
+        assert_eq!(board.args[board.args.len() - 2..], ["--", "start"]);
     }
 
     #[test]
@@ -948,6 +1009,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
@@ -1010,8 +1072,10 @@ mod tests {
                 let (briefed, set, args) = launched_in(&own, crate::OwnSettings::Read(config), false, conversation);
                 assert!(briefed);
                 assert_eq!(set, both(theirs), "{own:?}");
-                let tail = if conversation.is_some() { "thread-1" } else { "--search" };
-                assert_eq!(args.last().map(String::as_str), Some(tail));
+                assert_eq!(before_memory(&args).last().unwrap(), "--search");
+                if conversation.is_some() {
+                    assert_eq!(args[args.len() - 2..], ["resume", "thread-1"]);
+                }
             }
         }
         // None of theirs: the brief alone, as before.
@@ -1055,6 +1119,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -1077,9 +1142,10 @@ mod tests {
         // Before the person's own arguments, which Codex reads later: theirs win.
         let own = vec!["-c".to_owned(), "projects={}".to_owned()];
         let spec = launch_in("/work/demo", &own);
-        let at = spec.args.iter().position(|arg| arg.starts_with("projects={\"")).unwrap();
-        assert!(at < spec.args.len() - 2, "{:?}", spec.args);
-        assert_eq!(spec.args[spec.args.len() - 2..], own);
+        let options = before_memory(&spec.args);
+        let at = options.iter().position(|arg| arg.starts_with("projects={\"")).unwrap();
+        assert!(at < options.len() - 2, "{options:?}");
+        assert!(options.ends_with(&own));
     }
 
     #[test]
@@ -1157,6 +1223,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: true,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         });
         assert!(!shim.briefed);
@@ -1180,6 +1247,7 @@ mod tests {
             global_settings: crate::OwnSettings::None,
             via_batch_shim: false,
             pre_turn: false,
+            native_memory_enabled: false,
             role_boot: None,
         })
     }
@@ -1203,7 +1271,8 @@ mod tests {
         assert_eq!(config(&spec, "developer_instructions"), Some(format!("\"{fits}\"").as_str()));
         let at = spec.args.iter().position(|arg| arg.starts_with("developer_instructions=")).unwrap();
         let notify = spec.args.iter().position(|arg| arg.starts_with("notify=")).unwrap();
-        assert!(at < notify && spec.args[spec.args.len() - 3..] == ["--search", "resume", "thread-1"]);
+        assert!(at < notify && before_memory(&spec.args).last().unwrap() == "--search");
+        assert_eq!(spec.args[spec.args.len() - 2..], ["resume", "thread-1"]);
         // One byte past it: left off, and the rest of the command line as it is without one.
         let past = launch_briefed(&"a".repeat(room + 1), &own);
         assert!(!past.briefed);
@@ -1276,6 +1345,7 @@ mod tests {
                     global_settings: crate::OwnSettings::None,
                     via_batch_shim: false,
                     pre_turn: false,
+                    native_memory_enabled: false,
                     role_boot: None,
                 });
                 assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
@@ -1315,9 +1385,9 @@ mod tests {
                 taken_within_ms: 30_000,
             }
         );
-        // The model, then the person's own arguments, last.
-        let tail: Vec<&str> = spec.args.iter().rev().take(4).rev().map(String::as_str).collect();
-        assert_eq!(tail, ["-m", "gpt-small", "-a", "never"]);
+        // The model, then the person's own arguments before the memory overrides.
+        let options = before_memory(&spec.args);
+        assert_eq!(options[options.len() - 4..], ["-m", "gpt-small", "-a", "never"]);
     }
 
     #[test]
@@ -1346,6 +1416,7 @@ mod tests {
                 global_settings: crate::OwnSettings::None,
                 via_batch_shim: false,
                 pre_turn: false,
+                native_memory_enabled: false,
                 role_boot: None,
             })
         };

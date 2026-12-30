@@ -75,11 +75,11 @@ pub fn probe_harness(env: &Env, program: &str) -> HarnessProbe {
     HarnessProbe { installed: true, version: None, readiness: HarnessReadiness::Unknown, detail: None }
 }
 
-/// How long a program may take to say its version: past it, a launch goes on without.
-const VERSION_BOUND: Duration = Duration::from_secs(2);
+/// How long a launch may wait for a version or help probe.
+const PROBE_BOUND: Duration = Duration::from_secs(2);
 /// How long what a program said is good for. The file at its path may only start another (a link,
 /// npm's shim), and says nothing of when that one changes.
-const VERSION_KEPT: Duration = Duration::from_secs(60);
+const PROBE_KEPT: Duration = Duration::from_secs(60);
 
 /// The last answers to `--version`, each with when it was given.
 static VERSIONS: Mutex<Vec<(PathBuf, Instant, String)>> = Mutex::new(Vec::new());
@@ -88,34 +88,105 @@ static VERSIONS: Mutex<Vec<(PathBuf, Instant, String)>> = Mutex::new(Vec::new())
 /// is not kept: the next launch asks again.
 pub(crate) fn version_said(env: &Env, path: &Path) -> Option<String> {
     let versions = || VERSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let kept = versions().iter().find(|(of, at, _)| of == path && at.elapsed() < VERSION_KEPT).cloned();
+    let kept = versions().iter().find(|(of, at, _)| of == path && at.elapsed() < PROBE_KEPT).cloned();
     if let Some((_, _, said)) = kept {
         return Some(said);
     }
-    let done = crate::quota::program_at(env, path).arg("--version").printed_within(VERSION_BOUND).ok()??;
+    let done = crate::quota::program_at(env, path).arg("--version").printed_within(PROBE_BOUND).ok()??;
     let said = done.success().then(|| String::from_utf8_lossy(&done.stdout).trim().to_owned())?;
     let mut versions = versions();
-    versions.retain(|(of, at, _)| of != path && at.elapsed() < VERSION_KEPT);
+    versions.retain(|(of, at, _)| of != path && at.elapsed() < PROBE_KEPT);
     versions.push((path.to_owned(), Instant::now(), said.clone()));
     Some(said)
+}
+
+/// Cache both supported and unsupported help probes for the resolved executable, never its output.
+pub(crate) fn accepts_flags(env: &Env, path: &Path, args: &[&str]) -> bool {
+    struct Probe {
+        program: PathBuf,
+        args: Vec<String>,
+        at: Instant,
+        supported: bool,
+    }
+    static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
+    let probes = || PROBES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let same = |probe: &Probe| probe.program == path && probe.args == args;
+    if let Some(probe) = probes().iter().find(|probe| same(probe) && probe.at.elapsed() < PROBE_KEPT) {
+        return probe.supported;
+    }
+    let Ok(Some(code)) = crate::quota::program_at(env, path).args(args.iter().copied()).ended_within(PROBE_BOUND)
+    else {
+        // A timeout or spawn failure says nothing about flag support. Retry on the next launch.
+        return false;
+    };
+    let supported = code == 0;
+    let mut probes = probes();
+    probes.retain(|probe| !same(probe) && probe.at.elapsed() < PROBE_KEPT);
+    probes.push(Probe {
+        program: path.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        at: Instant::now(),
+        supported,
+    });
+    supported
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn install_probe(program: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_flag_support_is_retried_after_spawn_failure_and_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let args = ["--disable-memory", "help"];
+        let timeout = tmp.path().join("timeout");
+        install_probe(&timeout, "exec /bin/sleep 10");
+        for program in [tmp.path().join("missing"), timeout] {
+            assert!(!accepts_flags(&env, &program, &args));
+            install_probe(&program, "exit 0");
+            assert!(accepts_flags(&env, &program, &args), "should retry {program:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_flag_support_is_cached_per_binary_and_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let first = tmp.path().join("supported");
+        let second = tmp.path().join("unsupported");
+        let install = |program: &Path, code: i32| {
+            install_probe(program, &format!("[ \"$*\" = '--disable-memory help' ] || exit 2\nexit {code}"));
+        };
+        let args = ["--disable-memory", "help"];
+        install(&first, 0);
+        install(&second, 1);
+        assert!(accepts_flags(&env, &first, &args));
+        assert!(!accepts_flags(&env, &second, &args));
+        assert!(!accepts_flags(&env, &first, &["help"]));
+        install(&first, 1);
+        install(&second, 0);
+        assert!(accepts_flags(&env, &first, &args));
+        assert!(!accepts_flags(&env, &second, &args));
+    }
+
     /// Asked once while its answer is kept; asked again where it failed or gave none.
     #[cfg(unix)]
     #[test]
     fn a_programs_version_is_kept_and_a_failure_is_not() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
         let program = tmp.path().join("claude");
-        let says = |script: &str| {
-            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
+        let says = |script: &str| install_probe(&program, script);
         assert_eq!(version_said(&env, &program), None, "no such program");
         says("echo '2.1.318 (Claude Code)'; exit 1");
         assert_eq!(version_said(&env, &program), None, "it failed");

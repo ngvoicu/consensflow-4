@@ -3024,7 +3024,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(Arc::ptr_eq(&desktop.browser().unwrap(), rt.browser()));
-                rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
+                rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow), None).unwrap();
                 // Resume both projects so standing seats start and acquire live grants.
                 rt.handle(None, Some(&proj_a.slug), None, None, BoardCall::ProjectResume).unwrap();
                 rt.handle(None, Some(&proj_b.slug), None, None, BoardCall::ProjectResume).unwrap();
@@ -3351,7 +3351,7 @@ mod tests {
             rx3.await.unwrap();
 
             let rt_cap = Arc::clone(&fix.rt);
-            tokio::task::spawn_blocking(move || rt_cap.host_capabilities_set(None, Some(CapabilityMode::Native)))
+            tokio::task::spawn_blocking(move || rt_cap.host_capabilities_set(None, Some(CapabilityMode::Native), None))
                 .await
                 .unwrap()
                 .unwrap();
@@ -3368,7 +3368,7 @@ mod tests {
             assert!(refused.is_err());
 
             // 4. Switch back to ConsensFlow, test same-turn Stop vs next turn, then host shutdown drain.
-            fix.rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow)).unwrap();
+            fix.rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow), None).unwrap();
             fix.desktop.controller().supervise_arm(2, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
             fix.fake.set_behavior(FakeBehavior::ImmediateOk);
             let r_ok = fix

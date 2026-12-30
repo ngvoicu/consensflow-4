@@ -1,12 +1,13 @@
 import { useEffect, useId, useState } from "react";
 import type { BrowserAuthSessionView } from "../../bindings/BrowserAuthSessionView";
 import type { Bridge } from "../../host/bridge";
+import { watchCapabilities } from "../../host/capabilities";
 import { Dialog } from "../parts";
 import { BrowserAuthPanel } from "./BrowserAuthPanel";
 import "../../styles/capabilities.css";
 
 /**
- * Whether the host has no screen of its own, in the host's own word for it: asked for once,
+ * Whether the host has no screen of its own, in the host's own word for it: read on open and on change,
  * and `false` until the host has said so, as on one that does not answer. `known`: whoever draws
  * this was told already, and the host is not asked.
  */
@@ -16,18 +17,9 @@ function useHeadless(bridge: Bridge, known: boolean | undefined): boolean {
     if (known !== undefined) {
       return;
     }
-    let shown = true;
-    bridge.request({ op: "hostCapabilitiesGet" }).then(
-      (answer) => {
-        if (shown && answer.kind === "hostCapabilities") {
-          setHeadless(answer.view.isHeadless);
-        }
-      },
-      () => undefined,
-    );
-    return () => {
-      shown = false;
-    };
+    return watchCapabilities(bridge, (answer) => {
+      if (answer.ok) setHeadless(answer.view.isHeadless);
+    });
   }, [bridge, known]);
   return known ?? headless;
 }

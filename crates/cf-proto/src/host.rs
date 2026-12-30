@@ -148,6 +148,8 @@ use crate::quota::QuotaStatusView;
 // `NativeConfigSource::GrokConfigToml` for native capability detection, `harness`, `model` and
 // `effort` of `PendingSwitchView`, which an edit of a member with a Switch waiting begins from, and
 // `TerminalView::harness`, which says what the terminal's keys are for.
+// 34 also adds native_memory_enabled to HostCapabilitiesSet and HostCapabilitiesView,
+// plus HostCapabilitiesChanged for subscribed person connections.
 pub const PROTOCOL_VERSION: u32 = 34;
 pub const MIN_PROTOCOL_VERSION: u32 = 34;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
@@ -325,8 +327,8 @@ pub enum HostRequest {
         #[serde(default)]
         #[ts(optional)]
         session_mode: Option<SessionMode>,
-        /// Requests global host-wide event pushes (`BoardChanged`, `DesktopLeaseChanged`,
-        /// `BrowserAuthChanged`). Honored only for verified Person sessions outside team member
+        /// Requests global host-wide event pushes (board, desktop, browser, quota and capabilities).
+        /// Honored only for verified Person sessions outside team member
         /// terminals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -488,10 +490,10 @@ pub enum HostRequest {
         #[ts(optional)]
         scope_key: Option<String>,
     },
-    /// Reads per-host Browser Use / Computer Use settings and each harness's status row (`BCU-07`).
+    /// Reads per-host capability settings and each harness's status row (`BCU-07`).
     /// Person-only.
     HostCapabilitiesGet,
-    /// Updates per-host Browser Use / Computer Use settings (`BCU-07`).
+    /// Updates only the supplied per-host capability settings (`BCU-07`).
     /// Person-only.
     HostCapabilitiesSet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -500,6 +502,9 @@ pub enum HostRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         computer_use: Option<CapabilityMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        native_memory_enabled: Option<bool>,
     },
     /// Runs local zero-cost per-host capability verification probes (`BCU-07`).
     /// Person-only.
@@ -761,6 +766,8 @@ pub enum HostEvent {
         #[serde(default)]
         listed: bool,
     },
+    /// Per-host capability settings changed. Subscribed person clients can refresh their view.
+    HostCapabilitiesChanged,
     /// Updated host usage and thresholds for person connections only.
     QuotaChanged {
         view: QuotaStatusView,
@@ -1008,6 +1015,32 @@ mod tests {
     }
 
     #[test]
+    fn native_memory_is_an_independent_optional_patch_and_defaults_off() {
+        let set = HostRequest::HostCapabilitiesSet {
+            browser_use: None,
+            computer_use: None,
+            native_memory_enabled: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(set).unwrap(),
+            serde_json::json!({
+                "op": "hostCapabilitiesSet", "native_memory_enabled": true
+            })
+        );
+        let view: super::HostCapabilitiesView = serde_json::from_value(serde_json::json!({
+            "settings": crate::HostCapabilitiesSettings::default(), "rows": [],
+            "hostPlatform": "test", "isHeadless": true, "authBrowserSupported": false
+        }))
+        .unwrap();
+        assert!(!view.native_memory_enabled);
+        assert_eq!(serde_json::to_value(view).unwrap()["nativeMemoryEnabled"], false);
+        assert_eq!(
+            serde_json::to_value(super::HostEvent::HostCapabilitiesChanged).unwrap(),
+            serde_json::json!({"event": "hostCapabilitiesChanged"})
+        );
+    }
+
+    #[test]
     fn alpha35_capabilities_browser_and_native_specs_wire_round_trips() {
         use super::HostEvent;
         use crate::capabilities::{
@@ -1052,7 +1085,16 @@ mod tests {
             },
             HostRequest::DesktopSuperviseRenew { expected_host_id: None, expected_boot_id: None, ttl_ms: Some(3_000) },
             HostRequest::HostCapabilitiesGet,
-            HostRequest::HostCapabilitiesSet { browser_use: Some(CapabilityMode::ConsensFlow), computer_use: None },
+            HostRequest::HostCapabilitiesSet {
+                browser_use: Some(CapabilityMode::ConsensFlow),
+                computer_use: None,
+                native_memory_enabled: None,
+            },
+            HostRequest::HostCapabilitiesSet {
+                browser_use: None,
+                computer_use: None,
+                native_memory_enabled: Some(false),
+            },
             HostRequest::HostCapabilitiesVerify,
             HostRequest::HostBrowserProvision,
             HostRequest::BrowserAuthStatus,
@@ -1098,6 +1140,7 @@ mod tests {
             HostResponse::HostCapabilities {
                 view: HostCapabilitiesView {
                     settings: HostCapabilitiesSettings::default(),
+                    native_memory_enabled: true,
                     rows: Vec::new(),
                     verified_at_ms: None,
                     host_platform: "macos/aarch64".into(),

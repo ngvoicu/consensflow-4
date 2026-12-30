@@ -971,6 +971,7 @@ async fn persistent_desktop_enable_survives_host_restart_enforces_stop_and_block
             .request(HostRequest::HostCapabilitiesSet {
                 browser_use: None,
                 computer_use: Some(CapabilityMode::ConsensFlow),
+                native_memory_enabled: None,
             })
             .await
             .unwrap();
@@ -1229,7 +1230,11 @@ async fn persistent_desktop_enable_survives_host_restart_enforces_stop_and_block
         assert!(restored.enabled && restored.armed);
 
         let to_native = client
-            .request(HostRequest::HostCapabilitiesSet { browser_use: None, computer_use: Some(CapabilityMode::Native) })
+            .request(HostRequest::HostCapabilitiesSet {
+                browser_use: None,
+                computer_use: Some(CapabilityMode::Native),
+                native_memory_enabled: None,
+            })
             .await
             .unwrap();
         assert!(matches!(to_native, HostResponse::HostCapabilities { .. }), "{to_native:?}");
@@ -1264,6 +1269,7 @@ async fn persistent_desktop_enable_survives_host_restart_enforces_stop_and_block
             .request(HostRequest::HostCapabilitiesSet {
                 browser_use: None,
                 computer_use: Some(CapabilityMode::ConsensFlow),
+                native_memory_enabled: None,
             })
             .await
             .unwrap();

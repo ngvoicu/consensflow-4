@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CapabilityMode } from "../../bindings/CapabilityMode";
 import type { DesktopLeaseSnapshot } from "../../bindings/DesktopLeaseSnapshot";
+import { watchCapabilities } from "../../host/capabilities";
 import type { Link } from "../../host/link";
 import { departDesktop, type DesktopLeaseTold, desktopLeaseTold, desktopReached, type PriorTargetWarning, useComputerUse } from "../desktop";
 import { useLatest } from "../hooks";
@@ -62,7 +63,7 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
   }, [link, sessionScope, reach, tell]);
 
   // What Computer Use is set to on this host: ConsensFlow puts its control in the command bar, to enable it from.
-  // Read once the host is reached. Settings tells of each answer the host gives it there after.
+  // Read at connection and on changes from other windows. Settings also reports its own answers immediately.
   const [mode, setMode] = useState<CapabilityMode | null>(null);
   useEffect(() => {
     setMode(null);
@@ -71,18 +72,9 @@ export function useDesktopControl({ link, host, onSaid }: { link: Link; host: Ho
     if (since === null) {
       return;
     }
-    let live = true;
-    void link
-      .request({ op: "hostCapabilitiesGet" })
-      .then((answer) => {
-        if (live && answer.kind === "hostCapabilities") {
-          setMode(answer.view.settings.computerUse);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
+    return watchCapabilities(link, (answer) => {
+      if (answer.ok) setMode(answer.view.settings.computerUse);
+    });
   }, [link, sessionScope, since]);
 
   // Machines left with Computer Use live on them. Kept on the machine come to, until dismissed.

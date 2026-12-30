@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-// A dialog opened while the host is not reached reads it once it is back, by itself; what it has
-// read, and what the person changed over it, is left alone through every later drop.
+// Dialogs recover when the host returns. Keep drafts intact and refresh live capabilities.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -64,6 +63,7 @@ function droppingHost(reached: boolean) {
   let since = first.since;
   const sent: string[] = [];
   const listeners = new Set<() => void>();
+  let missChanges = false;
   const turn = async (next: LinkState) => {
     state = next;
     await act(async () => {
@@ -77,7 +77,9 @@ function droppingHost(reached: boolean) {
       listeners.add(told);
       return () => listeners.delete(told);
     },
-    onEvent: (told) => host.onEvent(told),
+    onEvent: (told) => host.onEvent((event) => {
+      if (!missChanges) told(event);
+    }),
     request: async (request, generation) => {
       sent.push(request.op === "board" ? request.call.call : request.op);
       if (state.kind !== "connected") throw new Error(DROPPED);
@@ -89,6 +91,15 @@ function droppingHost(reached: boolean) {
     bridge: link as Bridge,
     reached: () => state.kind === "connected",
     asked: (what: string) => sent.filter((one) => one === what).length,
+    async missCapabilityChanges() {
+      missChanges = true;
+      try {
+        await host.request({ op: "hostCapabilitiesSet", native_memory_enabled: true });
+        await host.request({ op: "hostCapabilitiesSet", browser_use: "consensflow", computer_use: "consensflow" });
+      } finally {
+        missChanges = false;
+      }
+    },
     drop: () => turn({ kind: "noHost", why: DROPPED, reason: "error" }),
     back: () => turn({ ...first, since: ++since }),
   };
@@ -201,7 +212,7 @@ describe("App settings opened while the host is not reached", () => {
     expect(host.asked("harnesses")).toBe(2);
   });
 
-  it("capabilities: reads the host once it is back, and keeps what it read through a later drop", async () => {
+  it("capabilities: keeps the last view during a drop and reads once on each reconnect", async () => {
     const host = droppingHost(false);
     await show(settings(host, "capabilities"));
     const panel = find("#settings-panel-capabilities");
@@ -213,9 +224,10 @@ describe("App settings opened while the host is not reached", () => {
     await host.drop();
     await show(settings(host, "capabilities"));
     expect(panel.querySelector(".settings-panel-title")?.textContent).toBe("Capabilities");
+    expect(host.asked("hostCapabilitiesGet")).toBe(2);
     await host.back();
     await show(settings(host, "capabilities"));
-    expect(host.asked("hostCapabilitiesGet")).toBe(2);
+    expect(host.asked("hostCapabilitiesGet")).toBe(3);
   });
 
   it("quota: says the host is not reached instead of reading for ever, and reads once it is back", async () => {
@@ -267,6 +279,34 @@ describe("Remove opened while the host is not reached", () => {
 });
 
 describe("the window, when the host drops and comes back", () => {
+  it.each(["reconnect", "behind"])("refreshes the open Capabilities tab once after %s without losing drafts", async (reason) => {
+    const host = droppingHost(true);
+    await show(<App link={host.link} />);
+    expect(host.asked("hostCapabilitiesGet")).toBe(1);
+    await press(button("App settings"));
+    await press(button("Duplicate"));
+    await press(button("Create"));
+    await type(".rules-text", "Unsaved draft");
+    await press(find("#settings-tab-capabilities"));
+    const choice = (kind: string, value: string) => find<HTMLInputElement>(`[data-capability="${kind}"] input[value="${value}"]`);
+    const off = choice("nativeMemory", "off");
+    expect(off.checked).toBe(true);
+    expect(host.asked("hostCapabilitiesGet")).toBe(2);
+
+    if (reason === "reconnect") await host.drop();
+    await host.missCapabilityChanges();
+    expect(off.checked).toBe(true);
+    expect(host.asked("hostCapabilitiesGet")).toBe(2);
+    // Both reconnect and behind advance since. Behind never changes the connected flag.
+    await host.back();
+    expect(choice("nativeMemory", "native").checked).toBe(true);
+    expect(choice("browserUse", "consensflow").checked).toBe(true);
+    expect(choice("computerUse", "consensflow").checked).toBe(true);
+    expect(host.asked("hostCapabilitiesGet")).toBe(3);
+    expect(host.asked("hostCapabilitiesSet")).toBe(0);
+    expect(find<HTMLTextAreaElement>(".rules-text").value).toBe("Unsaved draft");
+  });
+
   it("fills a settings section first looked at meanwhile", async () => {
     const host = droppingHost(true);
     await show(<App link={host.link} />);

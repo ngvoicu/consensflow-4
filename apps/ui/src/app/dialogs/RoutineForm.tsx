@@ -5,6 +5,7 @@ import type { ProjectView } from "../../bindings/ProjectView";
 import type { RoutineSchedule } from "../../bindings/RoutineSchedule";
 import type { RoutineView } from "../../bindings/RoutineView";
 import type { Bridge } from "../../host/bridge";
+import { watchCapabilities } from "../../host/capabilities";
 import { accentOf } from "../consensus";
 import { listed, NAME_MOST } from "../projectForms";
 import { speaker } from "../RoundRecord";
@@ -28,7 +29,7 @@ import {
   WEEKDAYS,
   whyNotCoordinated,
 } from "../routines";
-import { CAPABILITIES, INTEGRATIONS, needsAttention, NOT_INSTALLED, tell } from "./CapabilitiesSection";
+import { CAPABILITIES, INTEGRATIONS, needsAttention, NOT_INSTALLED } from "./CapabilitiesSection";
 
 /** The schedule's next times as the host works them out, by its own clock and by this computer's. */
 function Preview({ bridge, project, schedule }: { bridge: Bridge; project: string; schedule: RoutineSchedule }) {
@@ -73,13 +74,9 @@ function Preview({ bridge, project, schedule }: { bridge: Bridge; project: strin
 function HostNotes({ bridge }: { bridge: Bridge }) {
   const [capabilities, setCapabilities] = useState<HostCapabilitiesView | string | null>(null);
   useEffect(() => {
-    let latest = true;
-    void tell(bridge, { op: "hostCapabilitiesGet" }).then((answer) => {
-      if (latest) setCapabilities(answer.ok ? answer.view : answer.why);
+    return watchCapabilities(bridge, (answer) => {
+      setCapabilities(answer.ok ? answer.view : answer.why);
     });
-    return () => {
-      latest = false;
-    };
   }, [bridge]);
   const statusOf = (kind: (typeof CAPABILITIES)[number]["kind"]) => {
     if (capabilities === null) return "reading…";

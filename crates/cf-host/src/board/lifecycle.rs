@@ -2993,7 +2993,6 @@ impl BoardRuntime {
         let channel = if supports_mcp { "mcp" } else { "cli" };
         let browser_enabled = cap_plan.launch.browser_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
         let computer_enabled = cap_plan.launch.computer_effective == cf_proto::HarnessEffectiveIntegration::ConsensFlow;
-        let blind_task = self.key_is_blind_task(key.task);
         // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
         // so a worker terminal can neither forge a sibling task's pass nor call the board after
         // its terminal is accepted, stopped, or failed over.
@@ -3062,7 +3061,7 @@ impl BoardRuntime {
                 channel: channel_of(supports_mcp),
                 browser_enabled,
                 computer_enabled,
-                blind_task,
+                blind_task: is_blind_task,
             },
         );
         let mut role_brief = brief.whole();
@@ -3082,8 +3081,15 @@ impl BoardRuntime {
             let program = pre_resolved.as_ref()?.as_ref().ok()?;
             crate::readiness::version_said(&self.cfg.env, program)
         };
+        let accepts = |args: &[&str]| {
+            pre_resolved
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|program| crate::readiness::accepts_flags(&self.cfg.env, program, args))
+        };
         let launch = MemberLaunch {
             conversation,
+            native_memory_enabled: !is_blind_task && self.native_memory_enabled(),
             model: runs.model.as_deref(),
             effort: runs.effort.as_deref(),
             args: &own_args,
@@ -3102,7 +3108,7 @@ impl BoardRuntime {
             pre_turn: standing_terminal,
             role_boot,
         };
-        let mut spec = harness.launch_on_installed(&launch, &cap_plan.launch, &version);
+        let mut spec = harness.launch_on_installed(&launch, &cap_plan.launch, &version, &accepts);
         let launch_warning = harness.launch_warning(&launch);
         if imported.is_some() && spec.conversation == Named::NotKept {
             warn_err("revoke_unresumable_import", ledger.run_grant_revoke_token(&grant, self.board.now()));
@@ -3770,6 +3776,7 @@ mod tests {
         #[derive(Debug, Clone)]
         struct RecordedLaunch {
             harness: &'static str,
+            native_memory_enabled: bool,
             agent_env: Vec<(String, String)>,
             mcp_env: Vec<(String, String)>,
             role_brief: String,
@@ -3810,6 +3817,7 @@ mod tests {
                 let dump_path = self.dump_dir.join(format!("env-{}-{n}.txt", self.id));
                 self.launches.lock().unwrap().push(RecordedLaunch {
                     harness: self.id,
+                    native_memory_enabled: member.native_memory_enabled,
                     agent_env: member.agent_env.to_vec(),
                     mcp_env: member.mcp.map(|m| m.env.clone()).unwrap_or_default(),
                     role_brief: member.role_brief.to_owned(),
@@ -3896,6 +3904,9 @@ mod tests {
         let worker = add_member("w1", MemberRole::Worker, "agy", Some(cf_proto::Tier::Standard), &[]);
         let counsel_mcp = add_member("counsel-mcp", MemberRole::Counsel, "codex", None, &[]);
         let counsel_cli = add_member("counsel-cli", MemberRole::Counsel, "agy", None, &[]);
+        let lead = add_member("lead", MemberRole::Counsel, "codex", None, &[]);
+        ledger.member_set_consensus(lead.id, true, false).unwrap();
+        let coordinator = ledger.member(lead.id).unwrap().unwrap();
         let codex_pw = add_member(
             "reviewer-pw",
             MemberRole::Reviewer,
@@ -3981,6 +3992,7 @@ mod tests {
             [(&chief, PaneKey::own(chief.id)), (&worker, PaneKey { member: worker.id, task: Some(worker_task.id) })]
         {
             let (grant, pane_id, rec) = launch_member(member, key);
+            assert!(!rec.native_memory_enabled);
             assert!(rec.agent_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "{}: {:?}", rec.harness, rec.agent_env);
             assert!(rec.mcp_env.iter().all(|(k, _)| k != "CF4_BROWSER_USE"), "{}: {:?}", rec.harness, rec.mcp_env);
             assert_eq!(rec.mcp_env.len(), 4, "default Native mcp.env keeps exactly 4 baseline vars");
@@ -4001,12 +4013,13 @@ mod tests {
         // 2. Switch BrowserUse to `ConsensFlow`:
         //    every member, Counsel included, gets `CF4_BROWSER_USE=consensflow` in `agent_env`,
         //    `mcp.env`, and spawned child env, plus the `browser` command in its brief.
-        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native)).unwrap();
+        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native), Some(true)).unwrap();
 
         // 2a. Chief (MCP) under ConsensFlow.
         {
             let key = PaneKey::own(chief.id);
             let (grant, pane_id, rec) = launch_member(&chief, key);
+            assert!(rec.native_memory_enabled);
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
@@ -4022,6 +4035,7 @@ mod tests {
         {
             let key = PaneKey { member: worker.id, task: Some(worker_task.id) };
             let (grant, pane_id, rec) = launch_member(&worker, key);
+            assert!(rec.native_memory_enabled);
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
@@ -4036,6 +4050,7 @@ mod tests {
         {
             let key = PaneKey { member: worker.id, task: Some(blind_task.id) };
             let (grant, pane_id, rec) = launch_member(&worker, key);
+            assert!(!rec.native_memory_enabled, "blind overrides the host opt-in");
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
             for brief in [rec.role_brief, role_read_brief(&grant)] {
@@ -4044,11 +4059,15 @@ mod tests {
             stop_pane(key, &pane_id);
         }
 
-        // 2c. Counsel (both MCP and CLI) under ConsensFlow: the browser like any other member, its
-        //     role still read-only towards the project's files.
-        for counsel in [&counsel_mcp, &counsel_cli] {
+        // 2c. Counsel and Coordinator get the same browser and memory settings as other members.
+        for counsel in [&counsel_mcp, &counsel_cli, &coordinator] {
             let key = PaneKey::own(counsel.id);
             let (grant, pane_id, rec) = launch_member(counsel, key);
+            assert!(rec.native_memory_enabled);
+            assert_eq!(
+                rec.agent_env.iter().any(|(key, value)| key == CONSENSUS_ENV && value == "coordinator"),
+                counsel.is_consensus_coordinator
+            );
             assert!(rec.agent_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert!(rec.mcp_env.contains(&("CF4_BROWSER_USE".to_owned(), "consensflow".to_owned())));
             assert_eq!(wait_dump(rec.env_dump).await, "consensflow");
@@ -4269,7 +4288,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native)).unwrap();
+        rt.host_capabilities_set(Some(CapabilityMode::ConsensFlow), Some(CapabilityMode::Native), None).unwrap();
 
         let key = PaneKey::own(chief.id);
         let launch_chief = || {

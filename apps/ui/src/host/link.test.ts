@@ -63,6 +63,8 @@ describe("the window's connection to the host", () => {
     fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 1, listed: false } });
     fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 2, listed: false } });
     expect(heard.map((event) => (event.event === "boardChanged" ? event.change : 0))).toEqual([1, 2]);
+    fake.say({ kind: "event", event: { event: "hostCapabilitiesChanged" } });
+    expect(heard.at(-1)).toStrictEqual({ event: "hostCapabilitiesChanged" });
   });
 
   it("says so when it fell behind, so that everything shown is asked for again", async () => {
@@ -820,6 +822,7 @@ describe("a board change cut off by a dropped connection", () => {
     const requests: HostRequest[] = [
       { op: "hostCapabilitiesGet" },
       { op: "hostCapabilitiesSet", browser_use: "consensflow" },
+      { op: "hostCapabilitiesSet", native_memory_enabled: true },
       { op: "hostCapabilitiesVerify" },
       { op: "browserAuthStatus" },
       { op: "browserAuthOpen" },

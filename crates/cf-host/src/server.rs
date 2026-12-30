@@ -1753,11 +1753,11 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
     drop(close_signal);
 }
 
-/// Global host-wide event subscriptions (`DesktopLeaseChanged`, `BrowserAuthChanged`, and
-/// `BoardChanged`, including lag recovery) started exclusively for verified Person connections
+/// Global host-wide event subscriptions, including lag recovery, started exclusively for verified Person connections
 /// (`T-1512`, `m-5611`).
 #[derive(Default)]
 struct GlobalSubscriptions {
+    capabilities: Option<tokio::task::JoinHandle<()>>,
     quota: Option<tokio::task::JoinHandle<()>>,
     lease: Option<tokio::task::JoinHandle<()>>,
     browser_auth: Option<tokio::task::JoinHandle<()>>,
@@ -1805,6 +1805,17 @@ impl GlobalSubscriptions {
                 }
             }
         }));
+        self.capabilities = board.map(|board| {
+            let mut changes = board.subscribe_capabilities();
+            let out = ctrl_tx.clone();
+            tokio::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    if out.send(WireFrame::Event { ev: HostEvent::HostCapabilitiesChanged }).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         self.quota = board.map(|board| {
             let mut changes = board.subscribe_quota();
             let board = Arc::clone(board);
@@ -1847,6 +1858,9 @@ impl GlobalSubscriptions {
     }
 
     fn abort(&mut self) {
+        if let Some(task) = self.capabilities.take() {
+            task.abort();
+        }
         if let Some(task) = self.lease.take() {
             task.abort();
         }

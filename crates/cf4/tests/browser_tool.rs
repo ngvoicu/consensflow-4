@@ -523,7 +523,11 @@ impl BrowserHost {
 
         if browser_mode != CapabilityMode::Native {
             let resp = client
-                .request(HostRequest::HostCapabilitiesSet { browser_use: Some(browser_mode), computer_use: None })
+                .request(HostRequest::HostCapabilitiesSet {
+                    browser_use: Some(browser_mode),
+                    computer_use: None,
+                    native_memory_enabled: None,
+                })
                 .await
                 .unwrap();
             assert!(matches!(resp, HostResponse::HostCapabilities { .. }), "{resp:?}");
