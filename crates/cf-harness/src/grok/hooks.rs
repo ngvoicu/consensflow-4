@@ -14,14 +14,13 @@ pub(super) fn plugin(member: &MemberLaunch<'_>) -> (PathBuf, LaunchFile) {
     // Exec always yields a group: Grok takes the executable and arguments
     // separately on every platform, including paths a shell could not quote.
     let group = |asked| json!([Syntax::Exec.group("", member.cf4, asked)]);
-    let mut hooks = json!({
+    let hooks = json!({
         "SessionStart": group(Asked::Quiet),
         "PostCompact": group(Asked::Quiet),
         "PostToolUse": group(if member.pre_turn { Asked::Turn } else { Asked::MidTurn }),
+        // Grok 2.0.31 writes a turn's last answer to its transcript only where a `Stop` hook runs.
+        "Stop": group(if member.pre_turn { Asked::Turn } else { Asked::Quiet }),
     });
-    if member.pre_turn {
-        hooks["Stop"] = group(Asked::Turn);
-    }
     let path = dir.join("hooks").join("hooks.json");
     (dir, LaunchFile { path, contents: json!({ "hooks": hooks }).to_string() })
 }
@@ -34,7 +33,7 @@ mod tests {
     use crate::{tests::member_launch, Conversation, Grok, Harness};
 
     #[test]
-    fn only_standing_terminals_ask_for_rules_at_turn_end() {
+    fn each_turns_end_runs_a_hook_that_asks_for_rules_in_a_standing_terminal_alone() {
         for program in ["/App Folder/cf4", r"C:\Program Files\100%\cf4.exe"] {
             let group = |switch| {
                 json!([{"matcher":"","hooks":[{
@@ -44,14 +43,12 @@ mod tests {
             for pre_turn in [false, true] {
                 let spec =
                     Grok.launch(&MemberLaunch { cf4: Path::new(program), pre_turn, ..member_launch(&[], false) });
-                let mut expected = json!({
+                let expected = json!({
                     "SessionStart": group("--quiet"),
                     "PostCompact": group("--quiet"),
                     "PostToolUse": group(if pre_turn { "--turn" } else { "--mid-turn" }),
+                    "Stop": group(if pre_turn { "--turn" } else { "--quiet" }),
                 });
-                if pre_turn {
-                    expected["Stop"] = group("--turn");
-                }
                 let [file] = spec.files.as_slice() else { panic!("expected exactly the hooks file") };
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&file.contents).unwrap(),

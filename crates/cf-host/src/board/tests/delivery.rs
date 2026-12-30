@@ -4849,7 +4849,7 @@ mod links {
                             assert_eq!(session, "current");
                             ran.push(upto);
                         }
-                        step @ (Step::HandIn { .. } | Step::Nothing) => panic!("{step:?}"),
+                        step @ (Step::HandIn { .. } | Step::StartAgain { .. } | Step::Nothing) => panic!("{step:?}"),
                     }
                 }
                 (typed, ran)

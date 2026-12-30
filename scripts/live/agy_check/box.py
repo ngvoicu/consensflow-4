@@ -1,4 +1,4 @@
-"""A place of its own for the throwaway host and agy: a new home, none of the person's board or
+"""A place of its own for the throwaway host and its harness: a new home, none of the person's board or
 model variables and, on macOS, nothing written under their home, nothing of their agents' read,
 and no network but this machine: the system's sandbox holds them to it. Elsewhere only the
 environment does: on Windows the folders a program is told of are the box's own.
@@ -22,7 +22,7 @@ PRIVATE = [
 ]
 
 # What says who the person is to a board or a model: never passed on.
-PERSONAL = ("CF4_", "CONSENSFLOW", "GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_")
+PERSONAL = ("CF4_", "CONSENSFLOW", "GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_", "GROK_", "XAI_")
 
 
 def rules(home, root=None):
@@ -114,9 +114,11 @@ class Box:
                     pass
         if self.keep:
             return
+        # Windows removes a path of more than 260 characters, as Grok makes them, by this form alone.
+        folder = rf"\\?\{self.root}" if self.windows else self.root
         # A program that is ending may still write as its folder is removed.
         for _ in range(10):
-            shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(folder, ignore_errors=True)
             if not self.root.exists():
                 return
             time.sleep(0.3)

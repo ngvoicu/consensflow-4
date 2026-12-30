@@ -58,7 +58,7 @@ impl Harness for Grok {
             program: self.program(),
             capabilities: HarnessCapabilities {
                 can_generate_images: true,
-                can_generate_videos: false,
+                can_generate_videos: true,
                 supports_mcp: false,
             },
             install: InstallPaths { home_dirs: &[&[".local", "bin"], &[".grok", "bin"]], ..Default::default() },
@@ -82,6 +82,18 @@ impl Harness for Grok {
 
     fn keeps_first_model_when_taken_up(&self) -> bool {
         true
+    }
+
+    /// A turn refused for usage may leave a card open whose options take typed keys and Enter. One of
+    /// them switches the model, which Grok saves in the person's own settings.
+    fn may_tell_in_error(&self) -> bool {
+        false
+    }
+
+    /// Its Welcome page, which 2.0.31 draws for `/new` and its alias `/clear` where the person is signed
+    /// in, takes a prompt and says nothing of itself, by a status or a hook, until one is sent.
+    fn no_screen_commands(&self) -> &'static [&'static str] {
+        &["/new", "/clear"]
     }
 
     /// Its hooks run either way: only its role brief is left off.
@@ -265,6 +277,16 @@ mod tests {
         for harness in crate::all().into_iter().filter(|h| h.id() != "grok") {
             assert_eq!(harness.hook_answer_most(), crate::session_role::ANSWER_MOST, "{}", harness.id());
             assert!(!harness.keeps_first_model_when_taken_up(), "{}", harness.id());
+        }
+    }
+
+    #[test]
+    fn grok_alone_is_not_told_in_an_error_and_opens_no_screen_for_new() {
+        for harness in crate::all() {
+            let grok = harness.id() == "grok";
+            assert_eq!(harness.may_tell_in_error(), !grok, "{}", harness.id());
+            let commands: &[&str] = if grok { &["/new", "/clear"] } else { &[] };
+            assert_eq!(harness.no_screen_commands(), commands, "{}", harness.id());
         }
     }
 

@@ -45,7 +45,7 @@ const bridge: Bridge = {
             { id: "codex", displayName: "Codex", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: false },
             { id: "muse", displayName: "Muse Code", installed: true, supportsMcp: true, canGenerateImages: true, canGenerateVideos: true },
             { id: "devin", displayName: "Devin", installed: false, supportsMcp: false, canGenerateImages: false, canGenerateVideos: false },
-            { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: false },
+            { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: true },
           ],
         },
       };
@@ -131,7 +131,7 @@ describe("the New project form and hiring from a slot", () => {
     ]);
   });
 
-  it("offers only Muse Code for video and starts five named video designers with the chosen tier, model and effort", async () => {
+  it("offers only Muse Code and Grok Build for video and starts five named video designers with the chosen tier, model and effort", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -140,7 +140,7 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "Harness for the Chief"), "pi");
     act(() => page.querySelector<HTMLButtonElement>("button[aria-label='Hire complex video designer']")!.click());
     const harness = field(page, "Harness for video designer 1");
-    expect([...harness.querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Muse Code"]);
+    expect([...harness.querySelectorAll("option")].map((one) => one.textContent)).toEqual(["choose one", "Muse Code", "Grok Build"]);
     set(harness, "muse");
     set(field(page, "Model for video designer 1"), "anthropic/fable");
     set(field(page, "Effort for video designer 1"), "high");
@@ -480,7 +480,7 @@ describe("optional Session ID on New Project", () => {
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy" || h.id === "muse", canGenerateVideos: h.id === "muse" })),
+              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: ["codex", "agy", "muse", "grok"].includes(h.id), canGenerateVideos: ["muse", "grok"].includes(h.id) })),
             },
           };
         }

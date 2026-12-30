@@ -122,6 +122,12 @@ pub enum Step {
         upto: i64,
         selection: u64,
     },
+    /// End the pane and start it again on its conversation, to be told of `upto` there: its harness
+    /// may not be told in the error it stands in ([`Telling::never_telling_in_error`]). Where that
+    /// may not be, [`Telling::not_started_again`].
+    StartAgain {
+        upto: i64,
+    },
 }
 
 /// Explicit state machine for one delivery attempt (`ARCH-26`), making invalid flag
@@ -241,6 +247,11 @@ pub struct Telling {
     /// `Some(false)` when its provider refused the turn for quota or credit, until whoever
     /// leads the member writes to it.
     error_stood: Option<bool>,
+    /// Nothing is typed while the harness reports an error, also one that has stood
+    /// ([`Self::never_telling_in_error`]).
+    never_in_error: bool,
+    /// The harness's commands that open no screen ([`Self::with_no_screen_commands`]).
+    no_screen_commands: &'static [&'static str],
     /// The turn the board's line began ended in an error that stood, with nothing read.
     error_retry: Option<ErrorRetry>,
     /// How long after the board's first Enter a pane that has had no turn yet may take to
@@ -282,6 +293,8 @@ impl Telling {
             dispatch: 0,
             screen_open: false,
             error_stood: None,
+            never_in_error: false,
+            no_screen_commands: &[],
             error_retry: None,
             first_turn_within_ms: 0,
             turn_seen: false,
@@ -296,6 +309,22 @@ impl Telling {
     /// is typed or pressed, and the member is shown as starting, not as stuck.
     pub fn with_first_turn_within_ms(mut self, ms: u64) -> Self {
         self.first_turn_within_ms = ms;
+        self
+    }
+
+    /// For a harness that may show choices in its error, which would take the board's keys: nothing
+    /// is typed there until it reports something else. What it was told before the error is not tried
+    /// again by a clock, and for a message it was not told of it is started again
+    /// ([`Step::StartAgain`]).
+    pub fn never_telling_in_error(mut self) -> Self {
+        self.never_in_error = true;
+        self
+    }
+
+    /// The harness's commands, whole lines, after which its prompt may be typed into: a screen is
+    /// taken to be open after any other the person sends.
+    pub fn with_no_screen_commands(mut self, commands: &'static [&'static str]) -> Self {
+        self.no_screen_commands = commands;
         self
     }
 
@@ -391,6 +420,9 @@ impl Telling {
     /// [`ERROR_RETRY_DELAY_MS`] (`ITR-03`). Never on [`Way::Command`] (`CID-04` rule 3), nor
     /// where the person has had a hand in the pane since the error.
     pub fn retry_after_error(&mut self, now_ms: u64) {
+        if self.never_in_error {
+            return self.suppress_error_retry();
+        }
         if self.error_stood != Some(true)
             || !self.turn_took_telling
             || self.told_upto.is_none()
@@ -507,8 +539,11 @@ impl Telling {
                 *at_ms = now_ms;
             }
         }
-        if self.draft.take_command_sent() {
-            self.screen_open = true;
+        if let Some(command) = self.draft.take_command_sent() {
+            let opens_none = self.no_screen_commands.iter().any(|known| known.eq_ignore_ascii_case(&command));
+            if !opens_none || self.state == Some(ProgramState::Error) {
+                self.screen_open = true;
+            }
             // Any sent harness command (`/new`, `/resume`, `/fork`, `/model`, ...) may have
             // switched conversations without reporting anything; Esc never restores proof.
             self.selection = self.selection.wrapping_add(1);
@@ -812,7 +847,7 @@ impl Telling {
 
     /// Whether a key of the board's may go into the pane now.
     fn may_write(&self, now_ms: u64) -> Result<(), Hold> {
-        self.may_write_with(now_ms, self.error_stood == Some(true))
+        self.may_write_with(now_ms, self.error_stood == Some(true) && !self.never_in_error)
     }
 
     fn may_write_with(&self, now_ms: u64, allow_stood_error: bool) -> Result<(), Hold> {
@@ -965,7 +1000,9 @@ impl Telling {
             _ => return Step::Nothing,
         };
         if self.may_write(now_ms).is_err() {
-            return Step::Nothing;
+            let for_its_error_alone =
+                self.never_in_error && self.may_write_with(now_ms, self.error_stood == Some(true)).is_ok();
+            return if for_its_error_alone { Step::StartAgain { upto } } else { Step::Nothing };
         }
         match self.way {
             Way::Typed { .. } => Step::TypeLine { upto },
@@ -1006,6 +1043,12 @@ impl Telling {
             self.told_upto = Some(upto);
             self.told_again = 0;
         }
+    }
+
+    /// The pane may not be started again for `upto` ([`Step::StartAgain`]): that is not asked for again
+    /// until something more arrives. Should the harness get over its error, it is told of it then.
+    pub fn not_started_again(&mut self, upto: i64) {
+        self.record_told(upto);
     }
 
     /// The line is in the prompt.
@@ -1943,6 +1986,41 @@ mod tests {
         t.keys(5000, b"see src/main.rs");
         t.keys(5000, b"\r");
         assert_eq!(t.next(5000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
+    }
+
+    /// A command its harness is known to open no screen for holds the line for the person's while alone.
+    /// It may have switched conversations as any other, and closes no screen that was open before it.
+    #[test]
+    fn a_command_known_to_open_no_screen_is_typed_after_and_voids_the_proof() {
+        let sends = |t: &mut Telling, line: &str| {
+            t.keys(5000, line.as_bytes());
+            t.keys(5000, b"\r");
+        };
+        let later = 5000 + PERSON_QUIET_MS;
+        for (line, opens) in [
+            ("/new", false),
+            ("/NEW", false),
+            ("/new ", false),
+            ("/new extra", true),
+            ("/newer", true),
+            ("/", true),
+            ("/model", true),
+            ("/resume", true),
+            ("/dashboard", true),
+        ] {
+            let mut t = idle(TYPED).with_no_screen_commands(&["/new"]);
+            assert!(t.thread_proved("one", Proof::Call));
+            sends(&mut t, line);
+            assert!(!t.thread_fresh(), "{line}");
+            assert_eq!(t.held(later - 1, Some(1)), Some(Hold::PersonAtIt), "{line}");
+            assert_eq!(t.held(later, Some(1)), opens.then_some(Hold::ScreenOpen), "{line}");
+            let step = if opens { Step::Nothing } else { Step::TypeLine { upto: 1 } };
+            assert_eq!(t.next(later, Some(1), false), step, "{line}");
+        }
+        let mut t = idle(TYPED).with_no_screen_commands(&["/new"]);
+        sends(&mut t, "/model");
+        sends(&mut t, "/new");
+        assert_eq!(t.held(later, Some(1)), Some(Hold::ScreenOpen));
     }
 
     #[test]
@@ -2967,6 +3045,64 @@ mod tests {
         let mut t = told_once_more();
         fails(&mut t, true);
         assert_eq!(told_until(&t, 22_000, 600_000, 1), []);
+    }
+
+    /// Where a harness may show choices in its error, nothing is typed there, and an Enter still owed is
+    /// not pressed. No clock tells it again. For a message it was not told of it is started again, as
+    /// soon as another pane would be typed to; where that may not be, once for that message.
+    #[test]
+    fn a_pane_never_told_in_its_error_is_started_again_for_what_it_was_not_told_of() {
+        use ProgramState::Error;
+        const LEAVES: u64 = 700_000;
+        for back_to in [Idle, Done] {
+            let mut t = idle(TYPED).never_telling_in_error();
+            let stood = fails_unread(&mut t, 1_000, 1);
+            for now in [stood, stood + ERROR_RETRY_DELAY_MS, LEAVES] {
+                assert_eq!(t.next(now, Some(1), false), Step::Nothing, "{now}");
+                assert_eq!(t.held(now, Some(1)), Some(Hold::Errored), "{now}");
+            }
+            assert_eq!(t.clone().next(stood, Some(2), false), Step::StartAgain { upto: 2 });
+            t.more_arrived();
+            assert_eq!(t.held(stood, Some(1)), Some(Hold::Errored));
+            assert_eq!(t.next(stood, Some(1), false), Step::StartAgain { upto: 1 });
+            t.not_started_again(1);
+            assert_eq!(t.next(LEAVES, Some(1), false), Step::Nothing);
+            t.status(LEAVES, Some(back_to));
+            assert_eq!(told_until(&t, LEAVES, LEAVES + 1_000, 1), [(LEAVES + SETTLE, 1)], "{back_to:?}");
+        }
+        let never_told = |stands: Option<bool>| {
+            let mut t = idle(TYPED).never_telling_in_error();
+            t.status(1_000, Some(Working));
+            t.status(2_000, Some(Error));
+            stands.map(|may_tell| t.error_stood(may_tell));
+            t
+        };
+        assert_eq!(never_told(Some(true)).next(5_000, Some(1), false), Step::StartAgain { upto: 1 });
+        // Tried again by the harness itself still, or refused by its provider.
+        for stands in [None, Some(false)] {
+            assert_eq!(never_told(stands).next(LEAVES, Some(1), false), Step::Nothing, "{stands:?}");
+        }
+        // The person's keys, what they left in the prompt, and a screen of theirs would be lost.
+        for (keys, then) in [
+            (&[&b"\x1b[B"[..]][..], Step::StartAgain { upto: 1 }),
+            (&[&b"half a thought"[..]][..], Step::Nothing),
+            (&[&b"/model"[..], b"\r"][..], Step::Nothing),
+        ] {
+            let mut t = never_told(Some(true));
+            for write in keys {
+                t.keys(5_000, write);
+            }
+            assert_eq!(t.next(5_000 + PERSON_QUIET_MS - 1, Some(1), false), Step::Nothing);
+            assert_eq!(t.next(5_000 + PERSON_QUIET_MS, Some(1), false), then);
+        }
+
+        let mut t = idle(TYPED).never_telling_in_error();
+        t.line_typed(1_000, 1);
+        t.status(1_100, Some(Error));
+        t.error_stood(true);
+        assert_eq!(t.next(LEAVES, Some(1), false), Step::Nothing);
+        t.status(LEAVES, Some(Idle));
+        assert_eq!(t.next(LEAVES + SETTLE, Some(1), false), Step::PressEnter);
     }
 
     /// `ITR-03`: a refused or rested turn whose retry was suppressed does not fall back to

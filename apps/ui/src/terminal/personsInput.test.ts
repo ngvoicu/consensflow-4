@@ -89,18 +89,24 @@ describe("what a terminal sends by itself", () => {
   });
 
   it("sends Shift+Enter as a new line in what is being written, and leaves every other key alone", () => {
-    const key = (over: Partial<Parameters<typeof sentInstead>[0]>) =>
-      sentInstead({ type: "keydown", key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...over });
-    // A line feed, what a terminal sends for Ctrl+J: all six harnesses take it for a new
-    // line in the prompt. `ESC` Enter (Alt+Enter) would send the draft in Pi.
-    expect(key({ shiftKey: true })).toBe("\n");
-    // Plain Enter sends; so do the other combinations, as xterm.js has them.
-    expect(key({})).toBeNull();
-    expect(key({ shiftKey: true, ctrlKey: true })).toBeNull();
-    expect(key({ shiftKey: true, key: "a" })).toBeNull();
-    // Once for a key, on its way down.
-    expect(key({ shiftKey: true, type: "keyup" })).toBeNull();
-    expect(key({ shiftKey: true, type: "keypress" })).toBeNull();
+    const key = (over: Partial<Parameters<typeof sentInstead>[0]>, harness?: string) =>
+      sentInstead({ type: "keydown", key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...over }, harness);
+    // A line feed, what a terminal sends for Ctrl+J, is a new line in the prompt of these six.
+    // `ESC` Enter (Alt+Enter) would send the draft in Pi, so an unknown harness never gets it.
+    for (const harness of ["claude", "codex", "pi", "devin", "muse", "agy", undefined]) {
+      expect(key({ shiftKey: true }, harness), harness).toBe("\n");
+    }
+    // Grok Build drops a line feed on Windows, and takes `ESC` Enter for a new line everywhere.
+    expect(key({ shiftKey: true }, "grok")).toBe("\x1b\r");
+    for (const harness of ["grok", undefined]) {
+      // Plain Enter sends; so do the other combinations, as xterm.js has them.
+      expect(key({}, harness)).toBeNull();
+      expect(key({ shiftKey: true, ctrlKey: true }, harness)).toBeNull();
+      expect(key({ shiftKey: true, key: "a" }, harness)).toBeNull();
+      // Once for a key, on its way down.
+      expect(key({ shiftKey: true, type: "keyup" }, harness)).toBeNull();
+      expect(key({ shiftKey: true, type: "keypress" }, harness)).toBeNull();
+    }
   });
 
   it("refuses a terminal it cannot make sure of", () => {

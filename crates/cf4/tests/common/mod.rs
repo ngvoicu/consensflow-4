@@ -1502,6 +1502,142 @@ pub fn type_into(scene: &Scene, member: &str, text: &[u8]) {
     assert_eq!(from_the_window(scene, request), HostResponse::Ok);
 }
 
+/// Asks in the member's own terminal. A board message would bring the role with it.
+pub fn type_question(scene: &Scene, name: &str, question: &str) {
+    type_into(scene, name, question.as_bytes());
+    // Codex takes keys arriving in a burst for a paste, so Enter waits it out.
+    std::thread::sleep(Duration::from_millis(300));
+    type_into(scene, name, b"\r");
+}
+
+pub fn has_reported_idle(scene: &Scene, name: &str) -> bool {
+    member_shown(scene, name)
+        .status
+        .is_some_and(|s| matches!(s.state, cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done))
+}
+
+/// Left alone until all have stayed out of a turn for five seconds: any role request of the
+/// board's has begun by then, and ended.
+pub fn wait_settled(scene: &Scene, names: &[&str]) {
+    let mut resting_since = None;
+    wait(120, &format!("{names:?} to settle"), || {
+        if !names.iter().all(|name| has_reported_idle(scene, name)) {
+            resting_since = None;
+            return false;
+        }
+        resting_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5)
+    });
+}
+
+/// What the agent said after `question`, by its harness's own record.
+pub fn said_after(scene: &Scene, name: &str, question: &str) -> String {
+    let output = scene.cf4(&["--json", "history", "--of", name, "--dialogue"]);
+    let BoardReply::History { items, .. } = serde_json::from_str(&output).unwrap() else {
+        panic!("unexpected history: {output}");
+    };
+    let asked = items
+        .iter()
+        .rposition(|item| item.kind == cf_proto::HistoryItemKind::Prompt && item.text.contains(question))
+        .unwrap_or(items.len());
+    let texts = items[asked..].iter().filter(|item| item.kind == cf_proto::HistoryItemKind::Text);
+    texts.map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// [`said_after`], once its turn is over. A harness may report that before it has written its last words
+/// down, so they are read until they stay the same.
+pub fn answer_to(scene: &Scene, name: &str, question: &str) -> String {
+    let asked = Instant::now();
+    let mut last = String::new();
+    loop {
+        if has_reported_idle(scene, name) {
+            let said = said_after(scene, name, question);
+            if !said.is_empty() && said == last {
+                let _ = writeln!(std::io::stdout(), "{name}: {said}");
+                return said;
+            }
+            last = said;
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(60),
+            "{name}, {:?}, has not answered; last read {last:?}:\n{}",
+            member_shown(scene, name).status,
+            scene.cf4(&["screen", name])
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub fn ask_as_soon_as_idle(scene: &Scene, name: &str, question: &str) {
+    wait(60, &format!("{name} to report idle"), || has_reported_idle(scene, name));
+    type_question(scene, name, question);
+}
+
+/// Types `line` and presses Enter until it has `begun`. Grok Build on Windows was seen to lose an Enter
+/// that comes as it loads a session (2.0.31), which a person would press again.
+pub fn type_until(scene: &Scene, name: &str, line: &str, begun: impl Fn() -> bool) {
+    type_question(scene, name, line);
+    for _ in 0..3 {
+        let pressed = Instant::now();
+        while pressed.elapsed() < Duration::from_secs(10) {
+            if begun() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = writeln!(std::io::stdout(), "{name} did not take the Enter after {line:?}: pressed again");
+        type_into(scene, name, b"\r");
+    }
+    panic!("{name} did not take {line:?}:\n{}", scene.cf4(&["screen", name]));
+}
+
+/// Asks in the member's own terminal, and gives what it said in that turn.
+pub fn answer_typed(scene: &Scene, name: &str, question: &str) -> String {
+    wait(60, &format!("{name} to report idle"), || has_reported_idle(scene, name));
+    type_until(scene, name, question, || !has_reported_idle(scene, name));
+    answer_to(scene, name, question)
+}
+
+/// The conversation the host has a member in, by its harness's name for it: a standing one's, or that of
+/// a member's task. None before its harness has said it, and between two.
+pub fn conversation_held(scene: &Scene, name: &str, task: Option<i64>) -> Option<String> {
+    let store = store_of(scene);
+    let id = store.member_by_name(1, name).unwrap().unwrap().id;
+    store.conversation_of(id, task).unwrap().map(|(_, conversation)| conversation)
+}
+
+/// Types `/new` in a member's terminal, and waits until the session before is off its screen. Grok Build
+/// begins the next one only with what is typed then.
+pub fn leaves_its_session(scene: &Scene, name: &str) {
+    let screen = || scene.cf4(&["screen", name]);
+    let words = |line: &str| line.chars().filter(|letter| letter.is_alphabetic()).count();
+    let mut before = screen();
+    // A session that is still being loaded loses what is typed, and draws itself anew.
+    wait(60, &format!("{name} to rest in its session"), || {
+        std::thread::sleep(Duration::from_secs(2));
+        let earlier = std::mem::replace(&mut before, screen());
+        has_reported_idle(scene, name) && earlier == before
+    });
+    let seen = before.lines().max_by_key(|line| words(line)).unwrap().trim();
+    type_until(scene, name, "/new", || !screen().contains(seen));
+}
+
+/// The rules a standing member's conversation is written down to have been given, by their revision.
+pub fn rules_given(scene: &Scene, name: &str) -> Option<u64> {
+    let store = store_of(scene);
+    let id = store.member_by_name(1, name).unwrap().unwrap().id;
+    store.conversation_acked(id, None).unwrap().rules
+}
+
+/// Grok Build's options for a live test: the least effort of its own default model, given in the launch's
+/// environment and saved nowhere.
+pub const GROK_LEAST: [&str; 2] = ["--effort", "low"];
+
+/// A model named for the live tests of Grok Build in the environment, or its own default.
+pub fn grok_model() -> Option<String> {
+    Env::from_process().text("CF4_LIVE_GROK_MODEL").map(str::to_owned)
+}
+
 /// Asks the host as the person's window does.
 pub fn from_the_window(scene: &Scene, request: HostRequest) -> HostResponse {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

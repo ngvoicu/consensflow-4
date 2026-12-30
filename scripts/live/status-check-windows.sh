@@ -2,7 +2,7 @@
 # ConsensFlow 4 on Windows, run from this Mac: does a harness's status (idle, working, its turn
 # ended) reach the terminal layer through ConPTY? See scripts/live/status-check-windows.ps1.
 #
-#   scripts/live/status-check-windows.sh agy|claude|muse          on the machine named zeewin2
+#   scripts/live/status-check-windows.sh agy|claude|grok|muse        on the machine named zeewin2
 #   WINDOWS_HOST=<ssh host> scripts/live/status-check-windows.sh agy
 #   CONPTY=system scripts/live/status-check-windows.sh claude      with Windows' own ConPTY
 #
@@ -15,8 +15,8 @@ set -eu
 
 HARNESS="${1:-}"
 case "$HARNESS" in
-    agy | claude | muse) ;;
-    *) echo "usage: $0 agy|claude|muse" >&2; exit 2 ;;
+    agy | claude | grok | muse) ;;
+    *) echo "usage: $0 agy|claude|grok|muse" >&2; exit 2 ;;
 esac
 WINDOWS_HOST="${WINDOWS_HOST:-zeewin2}"
 CONPTY="${CONPTY:-beside}"

@@ -11,7 +11,7 @@ if [ $# -gt 0 ]; then
     TARGETS="$*"
 else
     TARGETS=""
-    for h in codex claude pi devin muse agy; do
+    for h in codex claude pi devin muse agy grok; do
         if command -v "$h" >/dev/null 2>&1; then
             TARGETS="$TARGETS $h"
         fi

@@ -26,29 +26,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from agy_check import box, provider, verdict
+from agy_check.programs import EXE, built, copy_programs, wait
 
-REPO = Path(__file__).resolve().parents[2]
-EXE = ".exe" if os.name == "nt" else ""
-# What a terminal of Windows needs beside the host to carry agy's status (`cf_panes::conpty`).
-CONPTY = ("conpty.dll", "OpenConsole.exe")
 WAIT_SECONDS = 90
-
-
-def built():
-    subprocess.run(["cargo", "build", "-q", "-p", "cf-host", "-p", "cf4"], cwd=REPO, check=True)
-    return Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug"
-
-
-def copy_programs(source, target):
-    target.mkdir()
-    for name in ("cf-host" + EXE, "cf4" + EXE, *CONPTY):
-        if name in CONPTY and not (source / name).is_file():
-            continue
-        shutil.copy2(source / name, target / name)
 
 
 def set_up_agy(home):
@@ -134,9 +117,10 @@ def check(place, programs, mode):
                            stderr=log)
     try:
         wait(30, "the host to greet", lambda: json.loads(cf4("--version", "--json"))["host_version"], host)
-        cf4("rules", "--default", "set", "chief", chief_mark)
-        cf4("rules", "--default", "set", "worker", worker_mark)
-        cf4("project", "add", "--harness", "agy")
+        cf4("rules", "create", "check")
+        cf4("rules", "--set", "check", "set", "chief", chief_mark)
+        cf4("rules", "--set", "check", "set", "worker", worker_mark)
+        cf4("project", "add", "--harness", "agy", "--rules", "check")
         cf4("team", "add", "w1", "--role", "worker", "--harness", "agy")
         cf4("say", "chief", "Hello.")
         cf4("task", "new", "Check the hooks", "--brief", "Nothing to change.", "--to", "w1")
@@ -171,21 +155,6 @@ def check(place, programs, mode):
         finally:
             model.shutdown()
             model.server_close()
-
-
-def wait(seconds, what, until, host):
-    end = time.monotonic() + seconds
-    while True:
-        try:
-            if until():
-                return
-        except RuntimeError:
-            pass
-        if host.poll() is not None:
-            raise TimeoutError(f"the host ended while waiting for {what}")
-        if time.monotonic() > end:
-            raise TimeoutError(f"gave up after {seconds} s waiting for {what}")
-        time.sleep(0.2)
 
 
 def main():

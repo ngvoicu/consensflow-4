@@ -703,6 +703,17 @@ pub trait Harness: Send + Sync {
     fn keeps_first_model_when_taken_up(&self) -> bool {
         false
     }
+    /// Whether the board may type into its terminal while that reports an error that stands. Not
+    /// where the harness may show choices there that take the keys: for a message, the board starts it
+    /// again on its conversation instead.
+    fn may_tell_in_error(&self) -> bool {
+        true
+    }
+    /// The commands of its own, whole lines, that leave its terminal at a prompt to type into. After
+    /// any other the board takes a screen of the harness's to be open, until something says it is not.
+    fn no_screen_commands(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Maximum bytes in a hook answer before the harness may cut off its contents.
     fn hook_answer_most(&self) -> usize {
         session_role::ANSWER_MOST
@@ -1488,7 +1499,7 @@ mod tests {
                 "{}",
                 meta.id
             );
-            assert_eq!(meta.capabilities.can_generate_videos, meta.id == "muse", "{}", meta.id);
+            assert_eq!(meta.capabilities.can_generate_videos, matches!(meta.id, "muse" | "grok"), "{}", meta.id);
             assert_eq!(
                 meta.capabilities.supports_mcp,
                 matches!(meta.id, "claude" | "codex" | "muse" | "pi"),

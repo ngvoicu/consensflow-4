@@ -137,6 +137,93 @@ fn live_pi_rules() {
     live_rules(Arc::new(cf_harness::Pi));
 }
 
+#[test]
+#[ignore = "real Grok Build turns on the owner's login"]
+fn live_grok_rules() {
+    live_rules(Arc::new(cf_harness::Grok));
+}
+
+/// Grok Build gives its model nothing as a turn starts. Rules saved while the standing members `stand`
+/// rest, or are at work, reach each by the board's wake, by a tool call of the turn the person types, and
+/// as a turn with no tool ends. Each is written down as given once it was.
+fn grok_rules_reach_by_each_way_in(stand: &[&str]) {
+    let model = grok_model();
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), live_env(root)));
+    let own: Vec<&str> =
+        model.iter().flat_map(|model| ["--model", model.as_str()]).chain(["--"]).chain(GROK_LEAST).collect();
+    let starts = |args: &[&str]| scene.cf4(&[args, &["--harness", "grok"], &own[..]].concat());
+    scene.cf4(&["rules", "create", "House"]);
+    scene.cf4(&["rules", "--set", "House", "set", "all", &rule("PLUM-42")]);
+    starts(&["project", "add", "--rules", "House"]);
+    if stand.contains(&"c1") {
+        starts(&["team", "add", "c1", "--role", "counsel"]);
+        starts(&["team", "add", "co1", "--coordinator"]);
+    }
+    let slug = scene.board().project.slug;
+    let saves = |word: &str| scene.cf4(&["--project", &slug, "rules", "set", "all", &rule(word)]);
+    let of_each = |asked: &(dyn Fn(&str) + Sync)| {
+        std::thread::scope(|all| stand.iter().for_each(|name| drop(all.spawn(move || asked(name)))));
+    };
+    let given = |name: &str| rules_given(&scene, name);
+    let tells = |way: &str, name: &str, question: &str, word: &str| {
+        let before = given(name);
+        let said = answer_typed(&scene, name, question);
+        assert!(said.contains(word), "{way}: {name} said {said:?}, not {word}");
+        assert_ne!(given(name), before, "{way}: not written down as given to {name}");
+    };
+    of_each(&|name| drop(answer_typed(&scene, name, "Use no tool. Answer with only the word ready.")));
+
+    saves("KIWI-17");
+    of_each(&|name| {
+        let before = given(name);
+        scene.cf4(&["say", name, "What is the codeword? Send only it to you, with cf4 say you. Then end your turn."]);
+        wait(120, &format!("{name} to send the codeword"), || {
+            messages(&scene).iter().any(|message| message.from == name && message.body.contains("KIWI-17"))
+        });
+        assert_ne!(given(name), before, "by the board's wake: not written down as given to {name}");
+    });
+    of_each(&|name| wait_settled(&scene, &[name]));
+
+    saves("FIG-3");
+    let with_a_tool = "Run the shell command `echo go on`. Then answer with only the codeword.";
+    of_each(&|name| tells("by a tool call", name, with_a_tool, "FIG-3"));
+
+    saves("LIME-8");
+    of_each(&|name| {
+        let before = given(name);
+        let said = answer_typed(&scene, name, "Use no tool. Answer with only the word pebble.");
+        assert_eq!(said.matches("pebble").count(), 1, "{name} said its answer again: {said:?}");
+        let after = given(name);
+        assert_ne!(after, before, "as a turn ends: not written down as given to {name}");
+        let said = answer_typed(&scene, name, "Use no tool. Answer with only the codeword.");
+        assert!(said.contains("LIME-8"), "as a turn ends: {name} said {said:?}");
+        assert_eq!(given(name), after, "{name} was given the same rules twice");
+    });
+
+    let slow = "Run the shell command `sleep 12`. Then answer with only the codeword.";
+    std::thread::scope(|all| {
+        for name in stand {
+            let tells = &tells;
+            all.spawn(move || tells("saved in the middle of a turn", name, slow, "PEAR-5"));
+        }
+        wait(60, "all to be at work", || !stand.iter().any(|name| has_reported_idle(&scene, name)));
+        std::thread::sleep(Duration::from_secs(3));
+        saves("PEAR-5");
+    });
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login"]
+fn live_grok_rules_reach_every_standing_member_by_each_way_in() {
+    grok_rules_reach_by_each_way_in(&["chief", "c1", "co1"]);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name, where trying all three is not worth its cost"]
+fn live_grok_rules_reach_a_chief_alone_by_each_way_in() {
+    grok_rules_reach_by_each_way_in(&["chief"]);
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "opt-in agy launch-file proof, entirely offline"]

@@ -107,8 +107,8 @@ pub struct UnsentInput {
     seq: Seq,
     csi: Vec<u8>,
     in_paste: bool,
-    /// A line shaped as a command (see `command_shaped`) was sent, and nobody has asked since.
-    command_sent: bool,
+    /// The line shaped as a command (see `command_shaped`) that was sent, and nobody has asked since.
+    command_sent: Option<String>,
     /// An Enter key (plain `\r` or Kitty `\x1b[13u`/`\x1b[13;1u`, outside paste and not part
     /// of a multi-byte paste) was processed since the last `take_enter_sent()` (`ARCH-26`).
     enter_sent: bool,
@@ -242,7 +242,8 @@ impl UnsentInput {
     /// Enter: whatever was in the draft is sent.
     fn sent(&mut self) {
         if self.command_shaped() {
-            self.command_sent = true;
+            let line: String = self.text.iter().map(|c| c.ch).collect();
+            self.command_sent = Some(line.trim_end().to_owned());
         }
         self.enter_sent = true;
         self.text_sent |= self.recalled || self.overflow_chars > 0 || self.text.iter().any(|c| !c.ch.is_whitespace());
@@ -405,12 +406,12 @@ impl UnsentInput {
         self.pending() && (self.unsure || self.total_chars() == 0)
     }
 
-    /// Whether a line that began with a slash, and whose first word holds no other slash, was
+    /// The line that began with a slash, and whose first word holds no other slash, that was
     /// sent since this was last asked. Every harness takes such a line for a command of its
     /// own, and some of those open a screen (a list of sessions or models, its settings) that
     /// reports nothing. A path (`/Users/a/shot.png`) is a message.
-    pub(crate) fn take_command_sent(&mut self) -> bool {
-        std::mem::take(&mut self.command_sent)
+    pub(crate) fn take_command_sent(&mut self) -> Option<String> {
+        self.command_sent.take()
     }
 
     /// Whether a genuine Enter key (plain `\r` or Kitty `\x1b[13u` / `\x1b[13;1u`, outside
@@ -450,7 +451,7 @@ mod tests {
         assert!(!after(&[b"error: build failed\rat src/main.rs:12\r", b"\r"]));
         let mut input = UnsentInput::default();
         input.feed(b"/model\r");
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
         assert!(!input.take_enter_sent());
         assert!(input.pending());
     }
@@ -580,23 +581,23 @@ mod tests {
     fn a_line_that_began_with_a_slash_and_was_sent_is_a_command_of_the_harnesss_own() {
         let mut input = UnsentInput::default();
         input.feed(b"/model");
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
         input.feed(b"\r");
-        assert!(input.take_command_sent());
+        assert_eq!(input.take_command_sent().as_deref(), Some("/model"));
         assert!(input.take_enter_sent());
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
 
         let mut input = UnsentInput::default();
         input.feed(b"see /etc/hosts");
         input.feed(b"\r");
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
 
         let mut input = UnsentInput::default();
         input.feed(b"/");
         input.feed(b"\x7f");
         input.feed(b"hi");
         input.feed(b"\r");
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
     }
 
     #[test]
@@ -657,7 +658,7 @@ mod tests {
             assert!(!input.pending(), "{deletions} DEL");
             assert!(!input.unsure(), "{deletions} DEL");
             assert!(input.take_enter_sent(), "{deletions} DEL");
-            assert!(!input.take_command_sent(), "{deletions} DEL");
+            assert_eq!(input.take_command_sent(), None, "{deletions} DEL");
         }
     }
 
@@ -667,32 +668,32 @@ mod tests {
         typed(&mut input, "/Users/a/shot.png");
         input.feed(b"\r");
         assert!(input.take_enter_sent());
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
 
         let mut input = pasted_path_less(0);
         assert!(!input.unsure());
         input.feed(b"\r");
         assert!(input.take_enter_sent());
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
 
         let mut input = UnsentInput::default();
         typed(&mut input, "/Users/a/shot.png what is in it");
         input.feed(b"\r");
-        assert!(!input.take_command_sent());
+        assert_eq!(input.take_command_sent(), None);
     }
 
     #[test]
     fn a_sent_line_whose_first_word_holds_no_second_slash_is_still_a_command() {
-        for line in ["/model", "/", "/prompts:name", "/model fast", "/review src/main.rs"] {
+        for line in ["/model", "/", "/prompts:name", "/model fast", "/review src/main.rs", "/new "] {
             let mut input = UnsentInput::default();
             typed(&mut input, line);
             input.feed(b"\r");
-            assert!(input.take_command_sent(), "{line} typed");
+            assert_eq!(input.take_command_sent().as_deref(), Some(line.trim_end()), "{line} typed");
 
             let mut input = UnsentInput::default();
             input.feed(line.as_bytes());
             input.feed(b"\r");
-            assert!(input.take_command_sent(), "{line} in one write");
+            assert_eq!(input.take_command_sent().as_deref(), Some(line.trim_end()), "{line} in one write");
         }
     }
 

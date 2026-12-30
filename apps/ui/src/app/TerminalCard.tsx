@@ -12,7 +12,7 @@ import { RecoveryActions, type RecoveryContext } from "./RecoveryActions";
 import { effectiveRole, outlivesTasks, takesTasks } from "./roles";
 import {
   asTerminal, blockedTimingWords, heldBesideLink, holdWords, limitPlain, limitWords, linkNeedsAttention, memberLine, memberNow, type MoveWords,
-  notRunningWords, pendingSwitchWords, restartPending, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots,
+  notRunningWords, pendingSwitchWords, restartPending, runningHarness, runsNow, SWITCH_NOW_CONSEQUENCES, switchOutcomeWords, taskTerminalSlots,
   type TerminalSlot, terminalTitle, unsaid,
 } from "./words";
 
@@ -428,6 +428,7 @@ export function TerminalCard({
         <TerminalPane
           bridge={bridge}
           paneId={paneId}
+          harness={runningHarness(member)}
           since={since}
           hostId={hostId}
           bootId={bootId}

@@ -784,7 +784,7 @@ describe("media designers choose a capable harness and use the same model, effor
   const harness = (id: string, displayName: string, installed = true): HarnessView => ({
     id, displayName, installed, supportsMcp: true,
     canGenerateImages: ["codex", "agy", "muse", "grok"].includes(id),
-    canGenerateVideos: id === "muse",
+    canGenerateVideos: ["muse", "grok"].includes(id),
   });
   const allHarnesses = [
     PI,
@@ -841,7 +841,7 @@ describe("media designers choose a capable harness and use the same model, effor
     expect(document.getElementById(field(at, label).getAttribute("aria-describedby") ?? "")?.textContent).toBe(note);
   });
 
-  it("keeps an existing video designer on Codex visible and editable until moved to Muse Code", async () => {
+  it("keeps an existing video designer on Codex visible and editable until moved to one that generates videos", async () => {
     const v1: MemberView = { ...d1, name: "v1", role: "video", args: [] };
     const { bridge, calls } = host([[luna, fable]], { harnesses: allHarnesses });
     const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([v1])} onChanged={() => undefined} onClose={() => undefined} />);
@@ -850,14 +850,15 @@ describe("media designers choose a capable harness and use the same model, effor
     expect(select.value).toBe("codex");
     expect(options(at, "Harness for v1")).toEqual([
       ["muse", "Muse Code"],
+      ["grok", "Grok Build"],
       ["codex", "Codex (cannot generate videos here)"],
     ]);
     expect(document.getElementById(select.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
-      "A video designer needs a harness that generates videos itself: choose Muse Code.",
+      "A video designer needs a harness that generates videos itself: choose Muse Code or Grok Build.",
     );
     expect(value(at, "Tier of v1")).toBe("standard");
     set(select, "muse");
-    expect(options(at, "Harness for v1")).toEqual([["muse", "Muse Code"]]);
+    expect(options(at, "Harness for v1")).toEqual([["muse", "Muse Code"], ["grok", "Grok Build"]]);
     expect(select.hasAttribute("aria-describedby")).toBe(false);
     set(field(at, "Model for v1"), "anthropic/fable");
     set(field(at, "Effort for v1"), "high");
@@ -871,8 +872,8 @@ describe("media designers choose a capable harness and use the same model, effor
     const v1: MemberView = { ...d1, name: "v1", role: "video", args: [] };
     const at = await page(() => <ProjectSettingsDialog bridge={bridge} board={board([v1])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Edit v1").click());
-    expect(options(at, "Harness for v1").map(([id]) => id)).toEqual(["muse", "studio", "codex"]);
-    expect(at.textContent).toContain("A video designer needs a harness that generates videos itself: choose Muse Code or Studio.");
+    expect(options(at, "Harness for v1").map(([id]) => id)).toEqual(["muse", "grok", "studio", "codex"]);
+    expect(at.textContent).toContain("A video designer needs a harness that generates videos itself: choose Muse Code, Grok Build or Studio.");
   });
 
   it("offers only image harnesses in New project, with model, effort, refresh and tier, waiting on model reads like Worker", async () => {
@@ -1046,7 +1047,7 @@ describe("media designers choose a capable harness and use the same model, effor
 // A conversation of Grok Build's keeps the model it began with: a new one is a Switch, which waits for
 // the turn to end. Until then the member is still on the old model.
 describe("a member of Grok Build given another model in Project settings, which waits as a Switch", () => {
-  const GROK: HarnessView = { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: false };
+  const GROK: HarnessView = { id: "grok", displayName: "Grok Build", installed: true, supportsMcp: false, canGenerateImages: true, canGenerateVideos: true };
   const one: ModelChoice = { id: "m-1", label: "One", efforts: ["low", "high"], defaultEffort: "low", markedDefault: true };
   const two: ModelChoice = { ...one, id: "m-2", label: "Two", markedDefault: false };
   const chief: MemberView = {

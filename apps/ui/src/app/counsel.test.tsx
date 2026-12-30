@@ -408,7 +408,7 @@ describe("optional Session ID on Hire Counsel, and hidden on workers, edits, and
             kind: "board",
             reply: {
               reply: "harnesses",
-              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: h.id === "codex" || h.id === "agy", canGenerateVideos: h.id === "muse" })),
+              harnesses: [...WITH_SESSION_ID, GROK].map((h) => ({ id: h.id, displayName: h.displayName, installed: true, supportsMcp: true, canGenerateImages: ["codex", "agy", "muse", "grok"].includes(h.id), canGenerateVideos: ["muse", "grok"].includes(h.id) })),
             },
           };
         }

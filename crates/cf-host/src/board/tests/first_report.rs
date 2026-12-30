@@ -241,17 +241,8 @@ impl Silent {
         self.with_the_turn(|| self.rt.deliver_at(UptimeMs::from_raw(at)));
     }
 
-    /// Makes `pass` again, as the board does, for as long as another thread had the board's turn.
     fn with_the_turn(&self, pass: impl Fn()) {
-        let contended = &self.rt.turn_contended;
-        loop {
-            contended.store(false, std::sync::atomic::Ordering::Release);
-            pass();
-            if !contended.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        with_the_turn(&self.rt, pass);
     }
 
     /// The terminal that runs, if any.

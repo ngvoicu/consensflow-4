@@ -601,22 +601,25 @@ impl BoardRuntime {
     pub(super) fn recover_after_quota_rest(&self, key: PaneKey, pane_id: &str) -> bool {
         let run = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-                live.pane_id == pane_id && !live.command_running() && live.telling.state() == Some(ProgramState::Error)
-            });
-            if !still || !self.may_start_again(key) {
-                return false;
-            }
             let gate = self.input_owner.gate(pane_id);
             let Ok(_held) = gate.try_lock() else {
                 return false;
             };
-            let Some(run) = self.take_to_start_again(key, pane_id) else {
+            let Some(run) = self.take_errored(key, pane_id) else {
                 return false;
             };
             run
         };
         self.end_to_start_again(&run)
+    }
+
+    /// Takes the run of `key`'s terminal as [`Self::take_to_start_again`] does, only while it is in its
+    /// error and may be started again.
+    fn take_errored(&self, key: PaneKey, pane_id: &str) -> Option<cf_ledger::StopRun> {
+        let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+            live.pane_id == pane_id && !live.command_running() && live.telling.state() == Some(ProgramState::Error)
+        });
+        (still && self.may_start_again(key)).then(|| self.take_to_start_again(key, pane_id)).flatten()
     }
 
     /// Whether `key`'s terminal may be ended by the board now and be started again by its next
@@ -1220,6 +1223,7 @@ impl BoardRuntime {
         enum Planned {
             Write(Box<PendingWrite>),
             Run(PendingRun),
+            StartAgain { upto: i64 },
         }
         /// Whether `live`'s board link permits dispatching `Step::Run` (`CID-07`, `CID-A4`).
         /// On a linked pane, an ordinary dispatch or any `Proof::Call` strictly requires the link
@@ -1390,7 +1394,13 @@ impl BoardRuntime {
                 live.telling = before;
                 return;
             }
-            if let Step::Run { session, upto, selection } = step {
+            if let Step::StartAgain { upto } = step {
+                // What waited as its provider asked it to slow down stays unread ([`Self::on_refusal`]).
+                if slot.rate_limited {
+                    return;
+                }
+                Planned::StartAgain { upto }
+            } else if let Step::Run { session, upto, selection } = step {
                 let DeliveryDoor::Command { program, args, .. } = &live.door else {
                     live.telling = before;
                     return;
@@ -1439,7 +1449,7 @@ impl BoardRuntime {
                     !writes.fail
                 });
                 let write = match step {
-                    Step::Nothing | Step::Run { .. } => return,
+                    Step::Nothing | Step::Run { .. } | Step::StartAgain { .. } => return,
                     Step::TypeLine { upto } => {
                         live.telling.line_typed(now.as_u64(), upto);
                         if first && !live.first_event(FirstEvent::ReserveLine { line: live.telling.prompt_revision() })
@@ -1479,6 +1489,19 @@ impl BoardRuntime {
                 }))
             }
         };
+        if let Planned::StartAgain { upto } = planned {
+            let Some(run) = self.take_errored(key, &pane_id) else {
+                // It rests, or is held by something else: no clock tries this again (`QM-11`).
+                if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                    live.telling.not_started_again(upto);
+                }
+                return;
+            };
+            drop(_held);
+            drop(turn);
+            self.end_off_the_pass(key, move |me| me.end_to_start_again(&run));
+            return;
+        }
         if let Planned::Run(pending) = planned {
             // Step 2 (outside `slots()`, under `_held` + `turn`): write the durable reminder row
             // before spawning anything (`CID-07`, `CID-I5`).

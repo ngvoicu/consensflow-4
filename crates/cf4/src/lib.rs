@@ -906,6 +906,9 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
         }
         SessionRoleMode::Stop => return print_answer(out, cf_harness::agy::stop_answer(&event)),
+        // Grok Build's, in a task: that it runs is all it is for (its adapter's `hooks`). The host is
+        // not told the session, which may be one left.
+        SessionRoleMode::Quiet if cf_harness::session_role::is_stop(&event) => return,
         // Before agy's later model calls are passed over below: they are what it answers. The host
         // is told no session: it hears of one by the hooks of a turn's start.
         SessionRoleMode::MidTurn => {

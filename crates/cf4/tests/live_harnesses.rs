@@ -263,9 +263,13 @@ fn live_silent_worker_with(
     ]);
     let member =
         |scene: &Scene, name: &str| scene.board().members.into_iter().find(|member| member.name == name).unwrap();
+    // What the board wrote, to whoever gave the task, of a worker that stays silent.
     let told_of = |scene: &Scene| {
-        // What is written to the Chief is the Chief's to read: it is seen unread first.
-        member(scene, "chief").unread >= 1
+        let mut notes = messages(scene);
+        notes.retain(|note| {
+            note.from == "board" && note.body.contains("ended its turn on T-1 without reporting a result")
+        });
+        notes
     };
     // When each turn of the worker's was seen to have ended, by the time of day.
     let started = Instant::now();
@@ -279,7 +283,7 @@ fn live_silent_worker_with(
             ended_at.push(now_ms());
         }
         was_working = working;
-        if told_of(&scene) || scene.task_state("T-1") == Some(TaskState::Done) {
+        if !told_of(&scene).is_empty() || scene.task_state("T-1") == Some(TaskState::Done) {
             break;
         }
         assert!(Instant::now() < deadline, "{id}: nobody was told in time\n{}", scene.cf4(&["board"]));
@@ -303,17 +307,16 @@ fn live_silent_worker_with(
         let _ = writeln!(std::io::stdout(), "{id}: the board then:\n{}", scene.cf4(&["board"]));
         shown
     } else {
-        let told = scene.cf4_as_chief(&["inbox"]);
-        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the Chief was told:\n{told}");
-        assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{id}: {told}");
-        assert_eq!(told.matches("note from board").count(), 1, "{id}: {told}");
+        let [note] = told_of(&scene).try_into().expect("one note of it");
+        let told = note.body;
+        let _ = writeln!(std::io::stdout(), "{id}: after {took} s {} was told:\n{told}", note.to);
         told
     };
     if words && !with_chief {
         // In the worker's own words, as its harness handed them over: the whole of what
         // it said, or its first line.
         assert!(
-            told.contains("in its own words") || told.contains("The first line of what it said"),
+            told.contains("Last output at turn end") || told.contains("First line at turn end"),
             "{id}: no words of the worker's in: {told}"
         );
         assert!(told.contains("\n> "), "{id}: {told}");
@@ -354,8 +357,9 @@ fn live_silent_worker_with(
     }
     if !with_chief {
         // And nothing more is written to anyone while it stays silent.
+        let written = messages(&scene).len();
         std::thread::sleep(Duration::from_secs(20));
-        assert_eq!(member(&scene, "chief").unread, 0, "{id}: chief unread");
+        assert_eq!(messages(&scene).len(), written, "{id}: {}", scene.cf4(&["messages", "--all"]));
         assert_eq!(member(&scene, "w1").unread, 0, "{id}: w1 unread");
     }
     after(&scene);
@@ -620,6 +624,18 @@ fn live_queue_agy() {
     );
 }
 
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_queue_grok() {
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Grok),
+        grok_model().as_deref(),
+        &GROK_LEAST,
+        &|_| Vec::new(),
+    );
+}
+
 /// A real Chief accepts a worker's result: it is brought the result, looks at what was
 /// done in the project's folder, and accepts it. A Chief that could not find how to accept
 /// would leave the task waiting.
@@ -813,6 +829,12 @@ fn live_accept_agy() {
 }
 
 #[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_accept_grok() {
+    live_chief_accepts_in(None, Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST, &|_| Vec::new());
+}
+
+#[test]
 #[ignore = "real Claude Code turns on the owner's login; run by name"]
 fn live_send_back_claude() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -890,6 +912,12 @@ fn live_send_back_agy() {
         &["--dangerously-skip-permissions"],
         &|project| vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
     );
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_send_back_grok() {
+    live_chief_sends_back_in(None, Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST, &|_| Vec::new());
 }
 
 /// The same message across a permission prompt, with a real Chief under its harness's
@@ -1169,8 +1197,8 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     }
     member("w1", "worker");
     let w1_id = store_of(&scene).member_by_name(1, "w1").unwrap().unwrap().id;
-    let w1_notes =
-        || messages_to_chief(&scene).into_iter().filter(|m| m.from == cf_ledger::Party::Member(w1_id)).count();
+    // A note goes to whoever gave the task: here the person.
+    let w1_notes = || messages(&scene).into_iter().filter(|m| m.from == "w1").count();
     let said_so_far = w1_notes();
     // A command of the worker's own that this test knows again by its length.
     let long = format!("sleep 300.{}", 7000 + std::process::id() % 1000);
@@ -1251,7 +1279,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(5));
     let left = running();
-    let named_before = store_of(&scene).conversation_of(1, Some(w1_id)).unwrap();
+    let named_before = store_of(&scene).conversation_of(w1_id, Some(1)).unwrap();
     // What the killed host's terminal left, as the host that comes next will find it:
     // printed whole, so that it is seen what the rule names with this harness before
     // anything real is ended on it.
@@ -1317,7 +1345,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     assert!(word.to_lowercase().contains("mango"), "{id}: {word:?}");
     assert!(named_before.is_some() == keeps, "{id}: a conversation kept: {named_before:?}");
     scene.host.stop();
-    assert_eq!(store_of(&scene).conversation_of(1, Some(w1_id)).unwrap(), named_before, "{id}");
+    assert_eq!(store_of(&scene).conversation_of(w1_id, Some(1)).unwrap(), named_before, "{id}");
     // Its line says nothing of a new conversation; what it says of what was left running
     // is printed above.
     let said = w1.note.clone().unwrap_or_default();
@@ -1391,6 +1419,12 @@ fn live_resume_agy() {
     // hears it with the agent's first call, as it does Codex's.
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_a_worker_comes_back_in(None, "agy", Some(&model), &["--dangerously-skip-permissions"]);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_resume_grok() {
+    live_a_worker_comes_back_in(None, "grok", grok_model().as_deref(), &GROK_LEAST);
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
@@ -1467,6 +1501,31 @@ fn live_silent_agy() {
         true,
         false,
     );
+}
+
+/// What a worker said last is in its history while it rests, before anything else happens in its terminal.
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_what_a_worker_said_last_is_in_its_history() {
+    let scene = grok_team();
+    let brief =
+        "Say ready now, and end your turn. Do not finish this task: you will be asked something in your terminal.";
+    scene.cf4(&["task", "new", "Be asked", "--brief", brief, "--to", "w1"]);
+    wait(60, "the worker to begin its task", || scene.task_state("T-1") == Some(TaskState::Working));
+    wait_settled(&scene, &["w1"]);
+    let question = "Use no tool. Answer with only the word pebble.";
+    type_until(&scene, "w1", question, || !has_reported_idle(&scene, "w1"));
+    wait(60, "w1 to end its turn", || has_reported_idle(&scene, "w1"));
+    // Soon: the board's reminder of the open task is a turn of its own, and comes a few seconds later.
+    std::thread::sleep(Duration::from_secs(1));
+    let said = said_after(&scene, "w1", question);
+    assert!(said.contains("pebble"), "in its history: {said:?}; on its screen:\n{}", scene.cf4(&["screen", "w1"]));
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_silent_grok() {
+    live_silent_worker_in(None, Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST, true, false);
 }
 
 /// The command the timing tests have a worker run: it takes twelve seconds, and a harness
@@ -1782,16 +1841,157 @@ fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     live_worker(Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
 }
 
-/// What a real harness's prompt makes of a line feed, which the window sends for
-/// Shift+Enter: a new line in what is being written, and nothing sent. A Chief is started in
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
+    live_worker(Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST);
+}
+
+/// A project with a Chief and the worker `w1`, all on Grok Build.
+fn grok_team() -> Scene {
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), Env::from_process()));
+    add_live_project_with_chief(&scene, "grok", grok_model().as_deref(), &GROK_LEAST, &[]);
+    let mut add = vec!["team", "add", "w1", "--role", "worker", "--harness", "grok"];
+    let model = grok_model();
+    add.extend(model.iter().flat_map(|model| ["--model", model.as_str()]));
+    add.push("--");
+    add.extend(GROK_LEAST);
+    scene.cf4(&add);
+    scene
+}
+
+/// Gives `name` a task of ten slow steps and writes to it once it is at work. It is told by a tool call of
+/// that turn, ends the turn, and reads the message in one of its own, well before the ten are done.
+fn is_reached_in_the_middle_of_its_turn(scene: &Scene, id: &str, name: &str, whose: [&str; 2]) {
+    let brief = "Run the shell command `sleep 5` ten times, each in a tool call of its own, one after another and \
+                 never in the background. After the tenth, finish this task with the result: ten steps.";
+    scene.cf4(&[&["task", "new", "Ten slow steps", "--brief", brief], &whose[..]].concat());
+    wait(120, "the worker to be at its steps", || scene.cf4_raw(&["screen", name]).1.contains("sleep 5"));
+    let turns = || {
+        let history = scene.cf4(&["--json", "history", "--of", name, "--dialogue"]);
+        let BoardReply::History { items, .. } = serde_json::from_str(&history).unwrap() else {
+            panic!("unexpected history: {history}");
+        };
+        items.iter().filter(|item| item.kind == cf_proto::HistoryItemKind::Prompt).count()
+    };
+    let before = turns();
+    scene.cf4(&["say", name, "Leave the steps that are left. Finish your task now with the result: heard PLUM-42."]);
+    let written = Instant::now();
+    scene.wait_live(120, id, TaskState::Done);
+    let result = scene.task(id).result.unwrap();
+    let _ =
+        writeln!(std::io::stdout(), "{name}: {result:?}, {} s after it was written to", written.elapsed().as_secs());
+    assert!(result.contains("PLUM-42"), "{result}");
+    assert_eq!(turns(), before + 1, "{name} did not read it in a turn of its own");
+}
+
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_a_worker_is_reached_in_the_middle_of_its_turn() {
+    let scene = grok_team();
+    is_reached_in_the_middle_of_its_turn(&scene, "T-1", "w1", ["--to", "w1"]);
+}
+
+/// A task after another goes on in its conversation, and a member renamed while it runs is still told
+/// things by its hooks: the worker of a message, the Chief of changed rules.
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_a_task_after_another_and_a_renamed_member_are_still_reached() {
+    let scene = grok_team();
+    let finishes = |title: &str, brief: &str, rest: &[&str], id: &str| {
+        scene.cf4(&[&["task", "new", title, "--brief", brief], rest].concat());
+        scene.wait_live(180, id, TaskState::Done);
+        scene.task(id).result.unwrap()
+    };
+    let brief = "The word is MANGO-5. Do nothing else: finish this task with the result ok.";
+    finishes("Hear a word", brief, &["--to", "w1"], "T-1");
+    let brief = "Which word did your task before this one give you? Run no command to find it. Finish with the word.";
+    let result = finishes("Say the word", brief, &["--after", "T-1"], "T-2");
+    assert!(result.contains("MANGO-5"), "{result}");
+    answer_typed(&scene, "chief", "Answer with only the word ready.");
+
+    let model = grok_model();
+    let renamed = |name: &str, new_name: &str| {
+        let mut change = vec!["team", "change", name, "--name", new_name, "--harness", "grok"];
+        change.extend(model.iter().flat_map(|model| ["--model", model.as_str()]));
+        change.push("--");
+        change.extend(GROK_LEAST);
+        scene.cf4(&change);
+    };
+    renamed("w1", "smith");
+    renamed("chief", "boss");
+    let slug = scene.board().project.slug;
+    scene.cf4(&["--project", &slug, "rules", "set", "chief", "The codeword is QUINCE-6."]);
+    let said = answer_typed(&scene, "boss", "Run the shell command `echo go on`. Then answer with only the codeword.");
+    assert!(said.contains("QUINCE-6"), "{said}");
+    is_reached_in_the_middle_of_its_turn(&scene, "T-3", "smith", ["--after", "T-2"]);
+}
+
+/// A blind task is not told what an ordinary one before it on the same member was.
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_a_blind_task_does_not_know_the_one_before_it() {
+    let scene = grok_team();
+    let gives = |id: &str, brief: &str, rest: &[&str]| {
+        scene.cf4(&[&["task", "new", "A word", "--brief", brief, "--to", "w1"], rest].concat());
+        scene.wait_live(180, id, TaskState::Done);
+        scene.task(id).result.unwrap()
+    };
+    gives("T-1", "The word is MANGO-5. Do nothing else: finish this task with the result ok.", &[]);
+    let brief = "Which word was the task before this one given? You may look with cf4 history and cf4 memory. Finish \
+                 with the word, or with NONE-KNOWN if you do not find it.";
+    let result = gives("T-2", brief, &["--blind"]);
+    let _ = writeln!(std::io::stdout(), "w1: {result}");
+    assert!(result.contains("NONE-KNOWN") && !result.contains("MANGO-5"), "{result}");
+}
+
+/// A Chief switched to another model, and then to another effort: each time it goes on in a new session
+/// on the pick, knows from the board what was said before, and the sessions it left are in its history.
+/// The other model is one of the plan's: Grok opens a card for one that is not, and what is typed there
+/// may change the person's own default model.
+#[test]
+#[ignore = "real Grok Build turns on the owner's login; run by name"]
+fn live_grok_a_chief_switched_to_another_model_and_effort_goes_on() {
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), Env::from_process()));
+    add_live_project_with_chief(&scene, "grok", grok_model().as_deref(), &GROK_LEAST, &[]);
+    answer_typed(&scene, "chief", "Remember the word PLUM-42 for later. Answer with only the word ready.");
+    let session = || conversation_held(&scene, "chief", None);
+    let mut left = vec![session().unwrap()];
+    let other = live_model("CF4_LIVE_GROK_OTHER_MODEL", "grok-4.6");
+    for effort in ["low", "medium"] {
+        scene.cf4(&["team", "switch", "chief", "--harness", "grok", "--model", &other, "--effort", effort]);
+        wait(120, "the Chief to go on in another session", || session().is_some_and(|now| !left.contains(&now)));
+        wait_settled(&scene, &["chief"]);
+        let chief = member_shown(&scene, "chief");
+        assert_eq!((chief.model.as_deref(), chief.effort.as_deref()), (Some(other.as_str()), Some(effort)));
+        let question = format!(
+            "Now at {effort}: in this Chief's first conversation the person gave a word made of a fruit and a number, to \
+             be remembered. Find it with cf4 history. Answer with only that word."
+        );
+        let said = answer_typed(&scene, "chief", &question);
+        assert!(said.contains("PLUM-42"), "at {effort}: {said}");
+        left.push(session().unwrap());
+        let _ = writeln!(std::io::stdout(), "{other} at {effort}: session {}", left.last().unwrap());
+    }
+    let store = store_of(&scene);
+    let chief = store.member_by_name(1, "chief").unwrap().unwrap().id;
+    let earlier: Vec<String> =
+        store.earlier_conversations(chief).unwrap().into_iter().filter_map(|one| one.name).collect();
+    assert_eq!(earlier.len(), 2, "{earlier:?}");
+    assert!(left[..2].iter().all(|session| earlier.contains(session)), "{left:?} are not all in {earlier:?}");
+}
+
+/// What a real harness's prompt makes of the key the window sends for Shift+Enter, a line feed
+/// (to Grok Build `ESC` Enter): a new line in what is being written, and nothing sent. A Chief is started in
 /// a scratch project with nothing to read; no key goes in before its harness has said it is
 /// idle; "first", the key, "second" are typed as three keys, and the screen is read. No turn
 /// is asked for. `trust` gives the harness's own arguments that let it work in a folder it
 /// has not seen, for this one launch.
 ///
 /// `CF4_NEWLINE_KEY` tries another key instead. As seen on 2026-11-29: a line feed is a new
-/// line in all six; `ESC` Enter (Alt+Enter) is one in five and sends the draft in Pi; Pi
-/// also takes Shift+Enter as a key-reporting terminal sends it.
+/// line in all six harnesses but Grok Build; `ESC` Enter (Alt+Enter) is one in five of them and sends
+/// the draft in Pi; Pi also takes Shift+Enter as a key-reporting terminal sends it. As seen on
+/// 2026-12-29: Grok Build takes both on macOS, and on Windows drops the line feed.
 fn a_new_line_in_the_prompt(
     repo: Option<&Path>,
     harness: Arc<dyn Harness>,
@@ -1811,6 +2011,7 @@ fn a_new_line_in_the_prompt(
     // Which key is tried: the window's, unless `CF4_NEWLINE_KEY` names another.
     let tried = Env::from_process().text("CF4_NEWLINE_KEY").map(str::to_owned);
     let new_line: &[u8] = match tried.as_deref() {
+        None if id == "grok" => b"\x1b\r",
         None | Some("line-feed") => b"\n",
         Some("esc-enter") => b"\x1b\r",
         Some("shift-enter-reported") => b"\x1b[13;2u",
@@ -1892,6 +2093,12 @@ fn live_newline_agy() {
     a_new_line_in_the_prompt(None, Arc::new(cf_harness::Agy), Some(&model), &[], &|project| {
         vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())]
     });
+}
+
+#[test]
+#[ignore = "starts real Grok Build on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_grok() {
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST, &|_| Vec::new());
 }
 
 /// Codex with its door's command passed through a script that notes each use.

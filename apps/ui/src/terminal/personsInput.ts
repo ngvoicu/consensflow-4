@@ -11,7 +11,7 @@
 // xterm.js sends everything through one function, and says there whether it was the
 // person's input. That function is the one place this is decided.
 //
-// One kind of report is passed on: that the terminal got or lost focus. Five of the six
+// One kind of report is passed on: that the terminal got or lost focus. Six of the seven
 // harnesses ask for it, and the host knows it for a report and not for typing.
 
 /** What a terminal says when it gets and loses focus, to a program that asked. */
@@ -21,18 +21,26 @@ export const FOCUS_LOST = "\x1b[O";
 /**
  * What a key is sent as, when that is not what xterm.js would send; `null` for every key it
  * is left to. One key: Shift+Enter. xterm.js sends it as plain Enter, which sends the line.
- * It goes as a line feed instead, which is what a terminal sends for Ctrl+J: each of the six
- * harnesses takes that for a new line in what is being written and sends nothing (seen in
- * each: `live_newline_<harness>`), and the board reads it as one. `ESC` then Enter, what a
- * terminal sends for Alt+Enter, is a new line in five of them and sends the draft in Pi.
+ * It goes as a new line in what is being written, which sends nothing, and which the board
+ * reads as one: a line feed, what a terminal sends for Ctrl+J (seen in each harness:
+ * `live_newline_<harness>`). Grok Build alone, which drops a line feed on Windows, gets `ESC`
+ * then Enter, what a terminal sends for Alt+Enter. That would send the draft in Pi, so a
+ * terminal whose `harness` is not known gets the line feed.
  */
-export function sentInstead(key: { type: string; key: string; shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean }): string | null {
+export function sentInstead(
+  key: { type: string; key: string; shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean },
+  harness?: string,
+): string | null {
   const shiftEnterAlone = key.key === "Enter" && key.shiftKey && !key.ctrlKey && !key.altKey && !key.metaKey;
-  return key.type === "keydown" && shiftEnterAlone ? NEW_LINE_IN_THE_DRAFT : null;
+  if (key.type !== "keydown" || !shiftEnterAlone) {
+    return null;
+  }
+  return harness === "grok" ? NEW_LINE_IN_GROKS_DRAFT : NEW_LINE_IN_THE_DRAFT;
 }
 
 /** A new line in what is being written, not the end of it. */
 export const NEW_LINE_IN_THE_DRAFT = "\n";
+const NEW_LINE_IN_GROKS_DRAFT = "\x1b\r";
 
 /** A terminal as far as this file needs it: xterm.js, in a window or without one. */
 export interface WithCore {

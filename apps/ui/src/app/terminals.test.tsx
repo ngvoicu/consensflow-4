@@ -691,6 +691,45 @@ describe("notes in a terminal card's head (T-173)", () => {
     }
   });
 
+  it("sends Shift+Enter as the harness in the terminal takes it, which a changed member's still running one is not", async () => {
+    const opened = vi.spyOn(Terminal.prototype, "open");
+    try {
+      const sent: string[] = [];
+      const { bridge } = cardHost();
+      const host: Bridge = {
+        ...bridge,
+        request: async (req) => {
+          if (req.op !== "paneInput") return bridge.request(req);
+          sent.push(atob(req.data_base64));
+          return { kind: "ok" };
+        },
+      };
+      const on = (over: Partial<MemberView>) => (
+        <TerminalCard bridge={host} project="p" member={{ ...chief, paneId: "pane-a", ...over }} since={1} lit={false} onKeys={nothing} onChanged={nothing} />
+      );
+      const page = live(on({ harness: "pi" }));
+      await settled();
+      const shiftEnter = async () => {
+        const keys = page.querySelector(".xterm-helper-textarea");
+        if (!keys) throw new Error("no terminal shown");
+        act(() => void keys.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })));
+        await settled();
+        return sent.splice(0);
+      };
+      expect(await shiftEnter()).toEqual(["\n"]);
+      // Changed to Grok Build while Pi still runs: `ESC` Enter would send what is written in Pi.
+      act(() => root?.render(on({ harness: "grok", startedOn: "pi (anthropic/fable · low)" })));
+      expect(await shiftEnter()).toEqual(["\n"]);
+      act(() => root?.render(on({ harness: "grok" })));
+      expect(await shiftEnter()).toEqual(["\x1b\r"]);
+      act(() => root?.render(on({ harness: "pi", startedOn: "grok" })));
+      expect(await shiftEnter()).toEqual(["\x1b\r"]);
+      expect(opened).toHaveBeenCalledTimes(1);
+    } finally {
+      opened.mockRestore();
+    }
+  });
+
   it("says a switch and a new session in one note that can be dismissed, the later taking the earlier's place, and keeps it over the fresh pane", async () => {
     const host = cardHost();
     const onFable = (paneId: string) => (

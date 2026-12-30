@@ -39,6 +39,8 @@ mod external_sessions;
 #[cfg(unix)]
 mod first_report;
 mod global_rules;
+#[cfg(unix)]
+mod grok_terminal;
 mod grouped_notes;
 mod held_assignment;
 mod history;
@@ -158,6 +160,20 @@ pub(super) fn make_runtime_with(
         tokio::runtime::Handle::current(),
     )
     .unwrap()
+}
+
+/// Makes `pass` again, as the board does, for as long as another thread had the board's turn.
+#[cfg(unix)]
+fn with_the_turn(rt: &BoardRuntime, pass: impl Fn()) {
+    let contended = &rt.turn_contended;
+    loop {
+        contended.store(false, std::sync::atomic::Ordering::Release);
+        pass();
+        if !contended.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A runtime whose board store is a file, for a second connection to it to make a write fail.

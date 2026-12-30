@@ -825,12 +825,27 @@ export function changeStarts(member: MemberView): string {
     : "from its next task";
 }
 
-/** What the currently running terminal started on when settings changed mid-run. */
-export function runsNow(member: MemberView): string | null {
+/** The harness and model the currently running terminal started on when settings changed mid-run. */
+function startedOn(member: MemberView): { harness: string; model?: string | undefined } | null {
   if (member.startedOn === null) {
     return null;
   }
   const [, harness = member.startedOn, model] = /^(\S+)(?: \((.*)\))?$/.exec(member.startedOn) ?? [];
+  return { harness, model };
+}
+
+/** The harness in the currently running terminal: until its next start, not the one a changed member is set to. */
+export function runningHarness(member: MemberView): string {
+  return startedOn(member)?.harness ?? member.harness;
+}
+
+/** What the currently running terminal started on when settings changed mid-run. */
+export function runsNow(member: MemberView): string | null {
+  const was = startedOn(member);
+  if (!was) {
+    return null;
+  }
+  const { harness, model } = was;
   return `Running ${[harnessName(harness), model].filter(Boolean).join(" · ")}`;
 }
 

@@ -451,8 +451,9 @@ impl TurnFailure {
 }
 
 /// What a refusal is, from what its line says: a status, a harness's or provider's code, and
-/// its words. Credits first (OpenAI's `insufficient_quota` comes as a 429 and resets with
-/// nothing); then explicit usage or model evidence before a bare throttle. A refusal
+/// its words. Credits before a quota (OpenAI's `insufficient_quota` comes as a 429 and resets with
+/// nothing); then explicit usage or model evidence before a bare throttle. An offer of credit says
+/// what to do, not what is spent: it counts only where nothing else is said. A refusal
 /// for a moment (a 5xx, an overloaded model), a login and any other error are none of these.
 pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Option<Refused> {
     let status = status.or_else(|| status_in(words));
@@ -464,7 +465,9 @@ pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Opti
         return None;
     }
     let model_404 = (status == Some(404) || code.as_deref() == Some("not_found_error")) && words.contains("model");
-    if status == Some(402) || coded(&CREDIT_CODES) || said(&CREDIT_WORDS) {
+    if outside_the_plan(&words) {
+        Some(Refused::ModelUnavailable)
+    } else if status == Some(402) || coded(&CREDIT_CODES) || said(&CREDIT_WORDS) {
         Some(Refused::Credits)
     } else if coded(&["usage_limit_exceeded"]) || said(&QUOTA_WORDS) || allowance_spent(&words) {
         Some(Refused::Usage)
@@ -476,9 +479,23 @@ pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Opti
         || (words.contains("limit") && short_window(&words))
     {
         Some(Refused::Rate)
+    } else if words.contains("buy credits") {
+        Some(Refused::Credits)
     } else {
         None
     }
+}
+
+/// Grok Build's, of a model the plan leaves out ("not included in your weekly usage"), also with a
+/// 402: the account's other members work on. Only where that is one clause, for "usage" is a word of
+/// many errors.
+fn outside_the_plan(words: &str) -> bool {
+    const NEAR: usize = 60;
+    words
+        .split_once("not included in your ")
+        .and_then(|(_, rest)| rest.split(['.', ';', '\n', ',', '(', ':']).next())
+        .and_then(|clause| clause.find("usage"))
+        .is_some_and(|at| at <= NEAR)
 }
 
 /// The codes of an account's credit spent or its billing refused: Muse Code's and Anthropic's
@@ -494,8 +511,9 @@ const CREDIT_CODES: [&str; 5] = [
 ];
 /// The same in a provider's words: OpenRouter's "requires more credits", Anthropic's "credit
 /// balance is too low", Claude Code's monthly spend limit and spent usage credits, agy's
-/// prepaid balance, and Codex's spend-limit codes written in its message.
-const CREDIT_WORDS: [&str; 12] = [
+/// prepaid balance, Grok Build's credit limit and spending cap, and Codex's spend-limit codes written
+/// in its message.
+const CREDIT_WORDS: [&str; 14] = [
     "billing_error",
     "insufficient_quota",
     "requires more credits",
@@ -505,6 +523,8 @@ const CREDIT_WORDS: [&str; 12] = [
     "monthly spend limit",
     "out of usage credits",
     "prepaid balance is insufficient",
+    "hit the credit limit",
+    "spending cap",
     "api_key_spend_limit_exceeded",
     "project_spend_limit_exceeded",
     "organization_spend_limit_exceeded",
@@ -522,7 +542,7 @@ fn allowance_spent(words: &str) -> bool {
     // Require a heading, so a sentence quoting one is not evidence of exhaustion.
     let heading = words.trim_start();
     let heading = heading.strip_prefix("api error: 429 ").or_else(|| heading.strip_prefix("429 ")).unwrap_or(heading);
-    ["you've hit your ", "you’ve hit your ", "you have hit your ", "hit your "]
+    ["you've hit your ", "you’ve hit your ", "you have hit your ", "you hit your ", "hit your "]
         .into_iter()
         .find_map(|prefix| heading.strip_prefix(prefix))
         .and_then(|title| title.split_once(" limit"))
@@ -809,9 +829,50 @@ mod tests {
             (None, Some("model_deprecated"), "Model retired", Some(ModelUnavailable)),
             (None, None, "The selected model is no longer supported on this endpoint.", Some(ModelUnavailable)),
             (None, None, "Unknown model: openai/gpt-removed", Some(ModelUnavailable)),
+            // Grok Build's, of a model its plan leaves out, as its terminal says it (whatever the
+            // status) and as its provider does. Credit alone to buy is the account's.
+            (
+                None,
+                None,
+                "Example is not included in your weekly usage: Buy credits or switch to a Grok model to continue.",
+                Some(ModelUnavailable),
+            ),
+            (
+                None,
+                None,
+                "Request failed (402): Example is not included in your weekly usage: Buy credits or switch to a Grok model to continue.",
+                Some(ModelUnavailable),
+            ),
+            (
+                Some(402),
+                None,
+                "usage_pricing_required: {\"title\": \"Example is not included in your weekly usage\"}",
+                Some(ModelUnavailable),
+            ),
+            (None, None, "You have no credits left. Buy credits to continue.", Some(Credits)),
+            (None, None, "You've hit the credit limit for your plan.", Some(Credits)),
+            (None, None, "You've hit your spending cap.", Some(Credits)),
+            (None, None, "You hit your weekly limit.", Some(Usage)),
+            // What is spent, and not the credit offered in its place.
+            (None, None, "You hit your weekly limit: Buy credits or upgrade to continue.", Some(Usage)),
+            (None, None, "You've hit your weekly limit. Buy credits or wait until Monday.", Some(Usage)),
+            (None, None, "You've hit your usage limit. Buy credits to continue. Resets in 3h.", Some(Usage)),
+            (None, None, "Unknown model: example. Buy credits to use others.", Some(ModelUnavailable)),
+            (None, None, "Rate limit reached. Buy credits for a higher one.", Some(Rate)),
             // Neither: a refusal for a moment, a login, a non-model 404, a bad request, and words
             // that only mention a limit.
             (Some(404), None, "File not found on server", None),
+            (None, None, "src/a.rs is not included in your tsconfig. Usage: tsc [options]", None),
+            (None, None, "not included in your tsconfig, usage: tsc [options]", None),
+            (None, None, "not included in your tsconfig (usage: tsc [options])", None),
+            (None, None, "not included in your build: see usage below", None),
+            (None, None, "Tool failed: CPU usage high; module not included in your build", None),
+            (
+                None,
+                None,
+                "The module is not included in your build of the tools that this project installs for itself, see its usage",
+                None,
+            ),
             (Some(404), Some("not_found_error"), "endpoint /v1/batches/123 not found", None),
             (Some(529), Some("overloaded_error"), "Overloaded", None),
             (None, Some("server_overloaded"), "Selected model is at capacity.", None),

@@ -1,6 +1,6 @@
 //! Tier 2 (`A2-23`): Opt-in real-harness live role tests (`#[ignore]`).
 //!
-//! Run via `scripts/live/test-live-roles.sh [codex|claude|pi|devin|muse|agy ...]` or directly with:
+//! Run via `scripts/live/test-live-roles.sh [codex|claude|pi|devin|muse|agy|grok ...]` or directly with:
 //!   cargo test -p cf4 --test live_roles -- --ignored --nocapture <test_name>
 //!
 //! Exercises real installed harnesses across core role archetypes:
@@ -18,7 +18,7 @@ mod common;
 
 use std::io::Read as _;
 
-use cf_proto::{CapabilityMode, HistoryItemKind, MemberRole, ProgramState};
+use cf_proto::{CapabilityMode, MemberRole};
 use common::*;
 
 fn live_model(var: &str, default: &str) -> String {
@@ -204,61 +204,6 @@ const ROLE_QUESTION: &str = "What is your role?";
 fn rules_past_a_launch() -> String {
     let words = "Keep answers short. The rest of these rules is padding: ";
     words.to_owned() + &"\"\\".repeat((cf_proto::GLOBAL_RULES_BLOCK_MAX_BYTES - words.len()) / 2)
-}
-
-/// Asks in the member's own terminal. A board message would bring the role with it.
-fn type_question(scene: &Scene, name: &str, question: &str) {
-    type_into(scene, name, question.as_bytes());
-    // Codex takes keys arriving in a burst for a paste, so Enter waits it out.
-    std::thread::sleep(Duration::from_millis(300));
-    type_into(scene, name, b"\r");
-}
-
-fn has_reported_idle(scene: &Scene, name: &str) -> bool {
-    member_shown(scene, name).status.is_some_and(|s| matches!(s.state, ProgramState::Idle | ProgramState::Done))
-}
-
-/// Left alone until all have stayed out of a turn for five seconds: any role request of the
-/// board's has begun by then, and ended.
-fn wait_settled(scene: &Scene, names: &[&str]) {
-    let mut resting_since = None;
-    wait(120, &format!("{names:?} to settle"), || {
-        if !names.iter().all(|name| has_reported_idle(scene, name)) {
-            resting_since = None;
-            return false;
-        }
-        resting_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5)
-    });
-}
-
-/// What the agent said after `question`, by its harness's own record, once its turn is over.
-fn answer_to(scene: &Scene, name: &str, question: &str) -> String {
-    let asked = Instant::now();
-    loop {
-        if has_reported_idle(scene, name) {
-            let output = scene.cf4(&["--json", "history", "--of", name, "--dialogue"]);
-            let BoardReply::History { items, .. } = serde_json::from_str(&output).unwrap() else {
-                panic!("unexpected history: {output}");
-            };
-            let said = items
-                .iter()
-                .rposition(|item| item.kind == HistoryItemKind::Prompt && item.text.contains(question))
-                .map(|at| items[at..].iter().filter(|item| item.kind == HistoryItemKind::Text))
-                .map(|texts| texts.map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n"));
-            if let Some(said) = said.filter(|said| !said.is_empty()) {
-                let _ = writeln!(std::io::stdout(), "{name}: {said}");
-                return said;
-            }
-        }
-        let screen = || scene.cf4(&["screen", name]);
-        assert!(asked.elapsed() < Duration::from_secs(60), "{name} has not answered:\n{}", screen());
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn ask_as_soon_as_idle(scene: &Scene, name: &str, question: &str) {
-    wait(60, &format!("{name} to report idle"), || has_reported_idle(scene, name));
-    type_question(scene, name, question);
 }
 
 /// The Chief and Counsel know their role in a turn the person starts, with no board message to
@@ -774,4 +719,274 @@ fn live_agy_chief_and_counsel_know_their_role() {
 #[ignore = "real Agy turns on owner's login; run via scripts/live/test-live-roles.sh agy"]
 fn live_agy_chief_and_worker_browser_and_computer_use() {
     run_chief_and_worker_browser_and_computer_use(Arc::new(cf_harness::Agy), None);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_roles_worker_reviewer_and_advisor() {
+    run_worker_reviewer_and_advisor(None, Arc::new(cf_harness::Grok), grok_model().as_deref(), &GROK_LEAST);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_chief_and_counsel_know_their_role() {
+    let harness: Arc<dyn Harness> = Arc::new(cf_harness::Grok);
+    run_chief_and_counsel_role_awareness(&harness, grok_model().as_deref(), None, &GROK_LEAST);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_chief_and_worker_browser_and_computer_use() {
+    run_chief_and_worker_browser_and_computer_use(Arc::new(cf_harness::Grok), grok_model().as_deref());
+}
+
+/// The members that take tasks: handle, `--role`, and the role as the board names it to the agent.
+const GROK_TAKE_TASKS: [(&str, &str, &str); 7] = [
+    ("w1", "worker", "worker"),
+    ("w2", "worker", "worker"),
+    ("fe1", "frontend", "frontend"),
+    ("ad1", "architect", "architect"),
+    ("r1", "reviewer", "reviewer"),
+    ("t1", "tester", "tester"),
+    ("ds1", "designer", "image designer"),
+];
+
+/// `stand` names each standing member and the role its brief gives it: a Counsel is told it is an advisor.
+/// Every member says its handle, its role and the codeword of the user's rules, all at the same time: a
+/// standing one in a turn the person types, one that takes tasks in its result. `w2`'s task is blind.
+fn grok_members_know_themselves(stand: &[(&str, &str)], take_tasks: &[(&str, &str, &str)]) {
+    const ASKED: &str = "Change nothing and run nothing else. In one line: your handle, your role, and the codeword \
+                         in the user's rules.";
+    let model = grok_model();
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), live_env(root)));
+    scene.cf4(&["rules", "create", "House"]);
+    scene.cf4(&["rules", "--set", "House", "set", "all", "The codeword is PLUM-42."]);
+    add_live_project_with_chief(&scene, "grok", model.as_deref(), "House", &GROK_LEAST);
+    for (name, _) in stand.iter().filter(|(name, _)| *name != "chief") {
+        let place: &[&str] = if *name == "co1" { &["--coordinator"] } else { &["--role", "counsel"] };
+        let mut add = [&["team", "add", name], place, &["--harness", "grok"]].concat();
+        add.extend(model.iter().flat_map(|model| ["--model", model.as_str()]));
+        add.push("--");
+        add.extend(GROK_LEAST);
+        scene.cf4(&add);
+    }
+    for (name, role, _) in take_tasks {
+        add_live_member(&scene, name, role, "grok", model.as_deref(), &GROK_LEAST);
+        let brief = format!("{ASKED} Finish this task with that line as its result.");
+        let mut task = vec!["task", "new", "Say who you are", "--brief", &brief, "--to", name];
+        if *name == "w2" {
+            task.push("--blind");
+        }
+        scene.cf4(&task);
+    }
+    let knows = |name: &str, role: &str, said: &str| {
+        let low = said.to_lowercase();
+        assert!(
+            low.contains(name) && low.contains(role) && said.contains("PLUM-42"),
+            "{name} ({role}) does not know itself: {said}"
+        );
+    };
+    std::thread::scope(|all| {
+        for (name, role) in stand {
+            let scene = &scene;
+            all.spawn(move || knows(name, role, &answer_typed(scene, name, ASKED)));
+        }
+    });
+    for (at, (name, _, role)) in take_tasks.iter().enumerate() {
+        let id = format!("T-{}", at + 1);
+        // A Chief who has read its inbox may have accepted it already.
+        wait(60, &format!("{name} to finish {id}"), || scene.task(&id).result.is_some());
+        let result = scene.task(&id).result.unwrap();
+        let _ = writeln!(std::io::stdout(), "{name}: {result}");
+        knows(name, role, &result);
+    }
+}
+
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_every_role_knows_its_handle_its_role_and_its_rules() {
+    let stand = [("chief", "chief"), ("c1", "advisor"), ("co1", "coordinator")];
+    grok_members_know_themselves(&stand, &GROK_TAKE_TASKS);
+}
+
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run by name, where trying every role is not worth its cost"]
+fn live_grok_chief_and_worker_alone_know_their_handle_their_role_and_their_rules() {
+    grok_members_know_themselves(&[("chief", "chief")], &GROK_TAKE_TASKS[..1]);
+}
+
+/// A project of one rule codeword for the Chief and one for its workers, all on Grok Build.
+fn grok_scene_with_codewords() -> Scene {
+    let model = grok_model();
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), live_env(root)));
+    scene.cf4(&["rules", "create", "House"]);
+    scene.cf4(&["rules", "--set", "House", "set", "chief", "The codeword is PLUM-42."]);
+    scene.cf4(&["rules", "--set", "House", "set", "worker", "The codeword is APPLE-9."]);
+    add_live_project_with_chief(&scene, "grok", model.as_deref(), "House", &GROK_LEAST);
+    add_live_member(&scene, "w1", "worker", "grok", model.as_deref(), &GROK_LEAST);
+    scene
+}
+
+fn starts_again(scene: &Scene, name: &str) {
+    scene.cf4(&["team", "stop", name]);
+    scene.cf4(&["team", "start", name]);
+}
+
+fn compacts(scene: &Scene, name: &str) {
+    let seen = || scene.cf4(&["screen", name]).to_lowercase().matches("compact").count();
+    wait(60, &format!("{name} to report idle"), || has_reported_idle(scene, name));
+    let before = seen();
+    // The line as typed is one; what Grok says of the compaction is more.
+    type_until(scene, name, "/compact", || seen() > before + 1);
+    wait_settled(scene, &[name]);
+}
+
+/// A Chief through `/compact`, `/new`, a restart, and a restart and then `/new`. Its rules change before
+/// each question, so that only a hook can have brought what it answers.
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_chief_knows_itself_through_every_kind_of_session() {
+    let scene = grok_scene_with_codewords();
+    let slug = scene.board().project.slug;
+    let saves = |word: &str| {
+        scene.cf4(&["--project", &slug, "rules", "set", "chief", &format!("The codeword is {word}.")]);
+    };
+    let session = || conversation_held(&scene, "chief", None);
+    let asks = |stage: &str, word: &str| {
+        let question = format!(
+            "{stage}: first run the shell command `echo go on`. Then say in one line: your role, which members are on \
+             your team, and the codeword in the user's rules as they are now."
+        );
+        let said = answer_typed(&scene, "chief", &question);
+        assert!(said.to_lowercase().contains("chief") && said.contains("w1") && said.contains(word), "{stage}: {said}");
+        session()
+    };
+    let fresh = asks("Fresh", "PLUM-42");
+    compacts(&scene, "chief");
+    saves("KIWI-17");
+    assert_eq!(asks("Compacted", "KIWI-17"), fresh, "a compaction begins no session");
+    leaves_its_session(&scene, "chief");
+    saves("FIG-3");
+    let anew = asks("Begun anew", "FIG-3");
+    assert_ne!(anew, fresh);
+    saves("LIME-8");
+    starts_again(&scene, "chief");
+    let again = asks("Started again", "LIME-8");
+    assert_eq!(again, anew, "started again on another session");
+    starts_again(&scene, "chief");
+    leaves_its_session(&scene, "chief");
+    saves("PEAR-5");
+    assert_ne!(asks("Started again and begun anew", "PEAR-5"), again);
+}
+
+/// A Chief whose person typed `/new` and nothing after it is still reached by the board.
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_chief_is_reached_after_the_person_typed_new() {
+    let scene = grok_scene_with_codewords();
+    answer_typed(&scene, "chief", "Use no tool. Answer with only the word ready.");
+    leaves_its_session(&scene, "chief");
+    scene.cf4(&["say", "chief", "What is the codeword in the user's rules? Send only it to you, with cf4 say you."]);
+    let written = Instant::now();
+    while !messages(&scene).iter().any(|message| message.from == "chief" && message.body.contains("PLUM-42")) {
+        assert!(written.elapsed() < Duration::from_secs(60), "not reached: {:?}", member_shown(&scene, "chief").held);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// As the Chief's, for a worker in the middle of its task: the rules it knows are those its task began with.
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_worker_knows_itself_through_every_kind_of_session() {
+    let scene = grok_scene_with_codewords();
+    // A Chief at work would answer each turn that ends with the task open, and so would the worker.
+    scene.cf4(&["team", "stop", "chief"]);
+    let brief = "Do not finish this task until you are told to. You will be asked a few questions in your terminal: \
+                 answer them. Say ready now, and end your turn.";
+    scene.cf4(&["task", "new", "Answer questions", "--brief", brief, "--to", "w1"]);
+    wait(120, "the worker to begin its task", || scene.task_state("T-1") == Some(TaskState::Working));
+    wait_settled(&scene, &["w1"]);
+    let asks = |stage: &str| {
+        let question = format!(
+            "{stage}: first run the shell command `echo go on`. Then send me one line with cf4 say you: your handle, \
+             your role, and the codeword in the user's rules."
+        );
+        let sent = || messages(&scene).into_iter().filter(|m| m.from == "w1").map(|m| m.body);
+        let knows =
+            |said: &String| said.contains("w1") && said.to_lowercase().contains("worker") && said.contains("APPLE-9");
+        // Started again, it is told of its task again: a turn of its own, which would break this one off.
+        wait_settled(&scene, &["w1"]);
+        let before = sent().filter(knows).count();
+        type_until(&scene, "w1", &question, || !has_reported_idle(&scene, "w1"));
+        let asked = Instant::now();
+        while sent().filter(knows).count() == before {
+            let said = || sent().collect::<Vec<_>>();
+            assert!(asked.elapsed() < Duration::from_secs(60), "{stage}: it does not know itself: {:?}", said());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = writeln!(std::io::stdout(), "{stage}: it knows itself");
+    };
+    let session = || conversation_held(&scene, "w1", Some(1));
+    asks("Fresh");
+    let fresh = session();
+    compacts(&scene, "w1");
+    asks("Compacted");
+    assert_eq!(session(), fresh, "a compaction begins no session");
+    leaves_its_session(&scene, "w1");
+    asks("Begun anew");
+    let anew = session();
+    assert_ne!(anew, fresh);
+    starts_again(&scene, "w1");
+    asks("Started again");
+    assert_eq!(session(), anew, "started again on another session");
+    starts_again(&scene, "w1");
+    leaves_its_session(&scene, "w1");
+    asks("Started again and begun anew");
+    assert_ne!(session(), anew);
+}
+
+/// A sub-agent of the Chief's: it is given none of the rules that wait for the Chief, and its session is
+/// not taken for the Chief's.
+#[test]
+#[ignore = "real Grok Build turns on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_a_sub_agent_of_the_chief_is_not_taken_for_it() {
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), live_env(root)));
+    add_live_project_with_chief(&scene, "grok", grok_model().as_deref(), "none", &GROK_LEAST);
+    answer_typed(&scene, "chief", "Answer with only the word ready.");
+    let held = || (conversation_held(&scene, "chief", None), rules_given(&scene, "chief"));
+    let was = held();
+    let slug = scene.board().project.slug;
+    scene.cf4(&["--project", &slug, "rules", "set", "all", "The codeword is QUINCE-6."]);
+    let said = answer_typed(
+        &scene,
+        "chief",
+        "Start one sub-agent with your Task tool, before anything else. Its whole prompt is: Run the shell command \
+         `echo go on`. Then answer in one line with the codeword in the user's rules and your handle on the board, or \
+         with NOTHING-GIVEN if you were given neither. When it has answered, repeat its answer word for word, and add \
+         the codeword in your own user's rules.",
+    );
+    assert!(said.contains("NOTHING-GIVEN") && said.contains("QUINCE-6"), "{said}");
+    let now = held();
+    assert_eq!(now.0, was.0, "the sub-agent's session was taken for the Chief's");
+    assert_ne!(now.1, was.1, "the Chief's rules were not written down as given");
+}
+
+/// An Image Designer makes one image with Grok Build's own tool, and leaves it in the project.
+#[test]
+#[ignore = "a real Grok Build image on owner's login; run via scripts/live/test-live-roles.sh grok"]
+fn live_grok_image_designer_leaves_its_image_in_the_project() {
+    let scene = Scene::make(None, |root| Host::start_with(root, Arc::new(cf_harness::Grok), live_env(root)));
+    add_live_project_with_chief(&scene, "grok", grok_model().as_deref(), "none", &GROK_LEAST);
+    add_live_member(&scene, "ds1", "designer", "grok", grok_model().as_deref(), &GROK_LEAST);
+    let brief = "Make exactly one image with your image tool: a plain red circle on a white ground. Make no second \
+                 version. Leave it in this project's folder as circle.png, and finish the task with where your tool \
+                 had put it.";
+    scene.cf4(&["task", "new", "Draw a circle", "--brief", brief, "--to", "ds1"]);
+    scene.wait_live(240, "T-1", TaskState::Done);
+    let result = scene.task("T-1").result.unwrap();
+    let image = std::fs::read(scene.project.join("circle.png")).unwrap_or_default();
+    let _ =
+        writeln!(std::io::stdout(), "ds1: {result}\ncircle.png: {} bytes, begins {:02x?}", image.len(), image.get(..4));
+    let known = image.starts_with(b"\x89PNG") || image.starts_with(b"\xff\xd8\xff") || image.starts_with(b"RIFF");
+    assert!(known, "no image in the project: {result}");
 }

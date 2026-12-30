@@ -3289,7 +3289,11 @@ impl BoardRuntime {
         self.quota.register_launch(key, member, &own, launch_profile);
         recorded_caps.commit();
         let mut telling = Telling::new(way_of(&spec.door), spec.status.settle_ms, self.uptime_ms().as_u64())
-            .with_first_turn_within_ms(spec.status.first_turn_within_ms);
+            .with_first_turn_within_ms(spec.status.first_turn_within_ms)
+            .with_no_screen_commands(harness.no_screen_commands());
+        if !harness.may_tell_in_error() {
+            telling = telling.never_telling_in_error();
+        }
         telling.reminder_unresolved(reminder_standing);
         if boot_launched {
             telling.role_boot_launched(self.uptime_ms().as_u64());

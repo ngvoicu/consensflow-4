@@ -20,7 +20,7 @@ fn video(name: &str, harness: &str) -> MemberSpec {
 
 fn why_not(display_name: &str) -> String {
     format!(
-        "a video designer runs only on a harness that generates videos itself, and {display_name} does not: choose Muse Code"
+        "a video designer runs only on a harness that generates videos itself, and {display_name} does not: choose Grok Build or Muse Code"
     )
 }
 
@@ -46,14 +46,16 @@ async fn refusals_list_the_video_harnesses_on_this_host() {
 }
 
 #[tokio::test]
-async fn only_muse_advertises_video_generation() {
+async fn grok_and_muse_alone_advertise_video_generation() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = every_harness(tmp.path());
     let BoardReply::Harnesses { harnesses } = rt.handle(None, None, None, None, BoardCall::Harnesses).unwrap() else {
         panic!("expected Harnesses");
     };
-    let capable: Vec<_> = harnesses.iter().filter(|one| one.can_generate_videos).map(|one| one.id.as_str()).collect();
-    assert_eq!(capable, ["muse"]);
+    let mut capable: Vec<_> =
+        harnesses.iter().filter(|one| one.can_generate_videos).map(|one| one.id.as_str()).collect();
+    capable.sort_unstable();
+    assert_eq!(capable, ["grok", "muse"]);
 }
 
 #[tokio::test]

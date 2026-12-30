@@ -1042,9 +1042,15 @@ async fn a_turns_hook_prints_its_team_news_and_then_says_it_was_handed_on() {
 /// `cf4 session-role --turn` given `event`: how it ended, and what it called of the host.
 #[cfg(unix)]
 fn turn_hook(does: Does, event: &str) -> ((u8, String, String), Vec<BoardCall>) {
+    role_hook("--turn", does, event)
+}
+
+/// The same of `cf4 session-role` with any `switch`.
+#[cfg(unix)]
+fn role_hook(switch: &str, does: Does, event: &str) -> ((u8, String, String), Vec<BoardCall>) {
     let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let host = socket_host_telling(does, 1, tell);
-    let ran = cf4_on(&host, Some("rg-chief"), &["session-role", "--turn"], event);
+    let ran = cf4_on(&host, Some("rg-chief"), &["session-role", switch], event);
     let calls = all(&mut heard)
         .into_iter()
         .map(|request| match request {
@@ -1093,6 +1099,28 @@ fn session_role_turn_answers_grok_after_a_tool_call_and_once_as_its_turn_ends() 
     ] {
         assert_eq!(turn_hook(news, &event), ((0, String::new(), String::new()), Vec::new()), "{event}");
     }
+}
+
+/// The `Stop` hook of Grok Build's task terminals, which is there for Grok to write the turn's last
+/// answer down: the host hears of no session, which may be one left (`reason: shutdown`), and nothing
+/// is printed for the agent to go on with. As a session starts, the same hook tells the host of it.
+#[cfg(unix)]
+#[test]
+fn a_quiet_hook_does_nothing_as_a_turn_or_a_session_ends() {
+    let grok = |event: &str, more: &str| {
+        format!(r#"{{"hook_event_name":"{event}","sessionId":"s-1","session_id":"s-1"{more}}}"#)
+    };
+    let news = Does::News { news: TEAM_NEWS };
+    let silent = || (0, String::new(), String::new());
+    for more in [
+        r#","reason":"end_turn","stopHookActive":false,"stop_hook_active":false"#,
+        r#","reason":"shutdown","stopHookActive":false,"stop_hook_active":false"#,
+        "",
+    ] {
+        assert_eq!(role_hook("--quiet", news, &grok("Stop", more)), (silent(), Vec::new()), "{more}");
+    }
+    let starts = grok("SessionStart", r#","source":"new""#);
+    assert_eq!(role_hook("--quiet", news, &starts), (silent(), vec![BoardCall::Started]));
 }
 
 /// `BCC-05`, as each harness runs it: `cf4 session-role --turn` prints Claude Code's (and

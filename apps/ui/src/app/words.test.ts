@@ -6,7 +6,7 @@ import type { TaskView } from "../bindings/TaskView";
 import {
   acceptedAs, asTerminal, blockedTimingWords, boardLinkWords, changeStarts, COLUMNS, coverageWords, gaveUpWhy, heldBesideLink, limitWords, memberLine, memberNow,
   notRunningWords, pauseEndsMs, pendingSwitchWords, plain, restingCardWords, restingSlotWords,
-  runsNow,
+  runningHarness, runsNow,
   stateWords, stoppedOrStartedBut, switchOutcomeWords, taskAge, taskRefusalWords, taskTerminalSlots, unsaid,
 } from "./words";
 
@@ -480,6 +480,9 @@ describe("the window's words", () => {
     expect(memberLine(changed)).toBe("Pi · big (from next task)");
     expect(runsNow(changed)).toBe("Running Codex · small");
     expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Running Claude Code");
+    expect(runningHarness(changed)).toBe("codex");
+    expect(runningHarness(member({ harness: "pi", startedOn: "claude" }))).toBe("claude");
+    expect(runningHarness(member({ harness: "pi" }))).toBe("pi");
     // A member that runs what it is set to says nothing of it.
     expect(runsNow(member({}))).toBeNull();
     // A Chief or Counsel changed within its harness: its terminal is started again once at rest.

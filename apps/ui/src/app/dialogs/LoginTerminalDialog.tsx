@@ -88,6 +88,7 @@ export function LoginTerminalDialog({
             <TerminalPane
               bridge={bridge}
               paneId={paneId}
+              harness={harnessId}
               since={1}
               isRemote={isRemote}
               onExited={(code) => setExitCode(code)}

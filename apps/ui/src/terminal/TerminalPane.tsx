@@ -12,6 +12,8 @@ import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
 export interface TerminalPaneProps {
   bridge: Bridge;
   paneId: string;
+  /** The harness that runs in the pane, which may take a key its own way ([`sentInstead`]). */
+  harness?: string | undefined;
   /** Counts up when the pane is to be shown afresh: after the host was lost, or fell behind. */
   since: number;
   /** Host identity for boot-aware incremental `since_seq` resume (`RM-06`). */
@@ -93,11 +95,13 @@ export function bottomPin(terminal: PinnableTerminal, ended: () => boolean) {
  * One of the host's panes as a terminal in the window. The terminal shows what the pane
  * writes and sends what the person types; it answers none of the program's questions.
  */
-export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, onNotSent, onSent, onExited }: TerminalPaneProps) {
+export function TerminalPane({ bridge, paneId, harness, since, hostId, bootId, isRemote, onNotSent, onSent, onExited }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
   const [dropping, setDropping] = useState(false);
   const remote = useRef(isRemote);
   remote.current = isRemote;
+  const runs = useRef(harness);
+  runs.current = harness;
   const session = useRef<PaneSession | null>(null);
   const mountedSince = useRef<number>(since);
   const notSent = useRef(onNotSent);
@@ -201,7 +205,7 @@ export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, 
     // Shift+Enter is a new line in what is being written. It goes as one piece of the
     // person's input, like any key, and xterm.js is told not to send its own for it.
     terminal.attachCustomKeyEventHandler((event) => {
-      const instead = sentInstead(event);
+      const instead = sentInstead(event, runs.current);
       if (instead !== null) {
         terminal.input(instead, true);
         return false;
