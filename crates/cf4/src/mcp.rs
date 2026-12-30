@@ -1299,24 +1299,16 @@ mod tests {
             }
         }
 
-        // Counsel MCP server hides and refuses `memory_withdraw` locally before reaching the board.
+        // Counsel can withdraw its own entries. Malformed handles still fail locally without echo.
         let counsel_answers = talk_as(
             MemberRole::Counsel,
             &[
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"M-1"}}}),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_withdraw","arguments":{"handle":"VALUE_CANARY"}}}),
             ],
-            &mut |call| panic!("Counsel memory_withdraw must fail before reaching board: {call:?}"),
+            &mut |call| panic!("malformed handle reached board: {call:?}"),
         );
-        let counsel_names: Vec<&str> = counsel_answers[0]["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert!(!counsel_names.contains(&"memory_withdraw"), "Counsel must hide memory_withdraw: {counsel_names:?}");
-        assert_eq!(counsel_answers[1]["result"]["isError"], json!(true));
-        assert_eq!(counsel_answers[1]["result"]["_meta"]["errorCode"], json!("UNKNOWN_TOOL"));
+        assert_eq!(counsel_answers[0]["result"]["_meta"]["errorCode"], json!("INVALID_ARGUMENT"));
+        assert!(!counsel_answers[0].to_string().contains("VALUE_CANARY"));
 
         // Explicit `memory.supersedes: null` and misplaced top-level `supersedes` on BOTH
         // `task_finish` MUST fail before reaching the board (0 calls) with zero echo.

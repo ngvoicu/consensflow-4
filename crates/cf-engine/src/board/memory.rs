@@ -1008,14 +1008,25 @@ impl Board {
         Ok(live)
     }
 
-    /// Resolves `(scope, source_task_id)` for [`Board::memory_save`] according to locked `B1`
-    /// publisher permissions, returning content-free errors for foreign/inaccessible task IDs.
+    /// Recheck the seat and both round origins inside the same transaction as the write.
+    fn memory_writer(&self, caller: &Caller, project: &Project) -> Result<Caller, BoardError> {
+        let Caller::Member(member) = caller else { return Ok(Caller::Person) };
+        let live = self.revalidate_active_member(member, project)?;
+        // The Consensus Coordinator and participants are Counsel seats too.
+        if live.role.is_counsel() && !self.ledger.consensus_rounds_active(project.id)?.is_empty() {
+            return refused("Counsel memory writes are paused while a Consensus or Routine round is active");
+        }
+        Ok(Caller::Member(live))
+    }
+
+    /// Resolves `(scope, source_task_id)` for [`Board::memory_save`] without revealing foreign tasks.
     fn resolve_save_scope(
         &self,
         caller: &Caller,
         project: &Project,
-        requested_task_id: Option<i64>,
+        input: &MemorySaveInput<'_>,
     ) -> Result<(MemoryScope, Option<i64>), BoardError> {
+        let requested_task_id = input.task_id;
         match caller {
             Caller::Person | Caller::Member(Member { role: MemberRole::Chief, .. }) => match requested_task_id {
                 None => Ok((MemoryScope::Project, None)),
@@ -1029,7 +1040,15 @@ impl Board {
             },
             Caller::Member(member) => {
                 if member.role.is_counsel() {
-                    return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
+                    if requested_task_id.is_some() {
+                        return Err(BoardError::NotAllowed(
+                            "Counsel may save project memory only, without a task".to_owned(),
+                        ));
+                    }
+                    if input.kind == MemoryKind::Verification {
+                        return Err(BoardError::NotAllowed("Counsel cannot save verification records".to_owned()));
+                    }
+                    return Ok((MemoryScope::Project, None));
                 }
                 if member.role.takes_tasks() {
                     let scoped_id = match member.scope {
@@ -1073,12 +1092,9 @@ impl Board {
     }
 
     /// Pre-lookup eligibility gate for memory maintenance (`m-5044` steps 1–2): hard-refuses
-    /// `Counsel`, `--blind` tasks, and unclassified/unscoped taking callers BEFORE reading any
+    /// `--blind` tasks and unclassified/unscoped taking callers BEFORE reading any
     /// memory row or parsing any handle (zero existence oracle).
     fn require_memory_maintenance_eligible(&self, caller: &Caller) -> Result<(), BoardError> {
-        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel cannot supersede or withdraw project memory".to_owned()));
-        }
         if self.is_blind_caller(caller)? {
             return Err(BoardError::NotAllowed("blind tasks cannot supersede or withdraw project memory".to_owned()));
         }
@@ -1137,7 +1153,7 @@ impl Board {
         target_seq: i64,
         op: MemoryMaintenanceOp,
     ) -> Result<i64, BoardError> {
-        // 1–2. Counsel, `--blind`, and unclassified/unscoped taking callers refused BEFORE any read.
+        // 1–2. Blind and unclassified/unscoped taking callers refused BEFORE any read.
         self.require_memory_maintenance_eligible(caller)?;
 
         // 3. Uniform content-free refusal for invalid/missing/cross-project/unauthorized targets.
@@ -1152,12 +1168,16 @@ impl Board {
             return denied();
         };
 
-        // 4. Locked `m-5044` permission matrix.
+        // 4. Check ownership before disclosing the target's state.
         let authorized = match caller {
             Caller::Person => true,
             Caller::Member(member) if member.role == MemberRole::Chief => {
                 // The immutable author role survives removal even when the member ID does not.
                 !target.author_role.is_empty() && !target.author_role.eq_ignore_ascii_case("person")
+            }
+            Caller::Member(member) if member.role.is_counsel() => {
+                // A former Chief or task holder can be rehired as Counsel under the same ID.
+                target.author_id == Some(member.id) && target.author_role == MemberRole::Counsel.word()
             }
             Caller::Member(member) if member.role.takes_tasks() => {
                 let current_task_id = self.taking_caller_current_task_id(member, project, resolved_task_id)?;
@@ -1194,18 +1214,6 @@ impl Board {
         if project.archived {
             return refused("this project is archived: memory cannot be saved while a project is archived");
         }
-        // Counsel is hard-refused immediately before touching any record or summary.
-        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
-        }
-        if input.supersedes_seq.is_some() && self.is_blind_caller(caller)? {
-            return Err(BoardError::NotAllowed("blind tasks cannot supersede or withdraw project memory".to_owned()));
-        }
-        validate_kind_fields(input.kind, input.attempt, input.verdict)?;
-        let summary = input.summary.map(validate_memory_summary).transpose()?;
-        let basis = input.basis.unwrap_or_default();
-        let limitation = input.limitation.unwrap_or_default();
-
         self.ledger.atomic(|| {
             // Re-read project archived status & live member inside the write transaction.
             let live_project = self
@@ -1215,14 +1223,13 @@ impl Board {
             if live_project.archived {
                 return refused("this project is archived: memory cannot be saved while a project is archived");
             }
-            let live_caller = match caller {
-                Caller::Person => Caller::Person,
-                Caller::Member(m) => Caller::Member(self.revalidate_active_member(m, &live_project)?),
-            };
+            let live_caller = self.memory_writer(caller, &live_project)?;
             if input.supersedes_seq.is_some() {
                 self.require_memory_maintenance_eligible(&live_caller)?;
             }
-            let (scope, source_task_id) = self.resolve_save_scope(&live_caller, &live_project, input.task_id)?;
+            let (scope, source_task_id) = self.resolve_save_scope(&live_caller, &live_project, input)?;
+            validate_kind_fields(input.kind, input.attempt, input.verdict)?;
+            let summary = input.summary.map(validate_memory_summary).transpose()?;
             let supersedes_id = match input.supersedes_seq {
                 Some(seq) => Some(self.authorize_memory_maintenance(
                     &live_caller,
@@ -1248,8 +1255,8 @@ impl Board {
                     kind: input.kind,
                     topic: input.topic,
                     summary: summary.as_deref(),
-                    limitation,
-                    basis,
+                    limitation: input.limitation.unwrap_or_default(),
+                    basis: input.basis.unwrap_or_default(),
                     task_outcome: None,
                     attempt: input.attempt,
                     verdict: input.verdict,
@@ -1277,9 +1284,6 @@ impl Board {
         if project.archived {
             return refused("this project is archived: memory cannot be withdrawn while a project is archived");
         }
-        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel cannot supersede or withdraw project memory".to_owned()));
-        }
         self.ledger.atomic(|| {
             let live_project = self
                 .ledger
@@ -1288,10 +1292,7 @@ impl Board {
             if live_project.archived {
                 return refused("this project is archived: memory cannot be withdrawn while a project is archived");
             }
-            let live_caller = match caller {
-                Caller::Person => Caller::Person,
-                Caller::Member(m) => Caller::Member(self.revalidate_active_member(m, &live_project)?),
-            };
+            let live_caller = self.memory_writer(caller, &live_project)?;
             let target_id = self.authorize_memory_maintenance(
                 &live_caller,
                 &live_project,
@@ -1324,9 +1325,6 @@ impl Board {
         origin: MemoryOrigin,
         contrib: &MemoryContribution,
     ) -> Result<PreparedTaskMemory, BoardError> {
-        if matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
-        }
         let project = self
             .ledger
             .project(project_id)?
@@ -1339,7 +1337,7 @@ impl Board {
             Caller::Member(m) => {
                 let live = self.revalidate_active_member(m, &project)?;
                 if live.role.is_counsel() {
-                    return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
+                    return Err(BoardError::NotAllowed("Counsel cannot save task memory".to_owned()));
                 }
                 Caller::Member(live)
             }

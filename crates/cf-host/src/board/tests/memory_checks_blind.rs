@@ -618,14 +618,25 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     assert_eq!(ack_w.scope, MemoryScope::Task);
     assert_eq!(ack_w.source_task_id.as_deref(), Some(w_task.id.as_str()));
 
-    // 3. Counsel hard-refused on MemorySave, TaskFinish(memory), allowed on MemorySearch.
-    assert!(matches!(
+    // 3. Counsel saves only at project scope and cannot contribute via TaskFinish.
+    let counsel_ack = saved_ack(
         rt.handle(
             Some(&counsel_grant),
             Some("b1"),
             None,
             None,
             memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, Some("Counsel write"), None, None),
+        )
+        .unwrap(),
+    );
+    assert_eq!((counsel_ack.scope, counsel_ack.source_task_id), (MemoryScope::Project, None));
+    assert!(matches!(
+        rt.handle(
+            Some(&counsel_grant),
+            Some("b1"),
+            None,
+            None,
+            memory_save_call(MemoryKind::Finding, MemoryTopic::Gap, None, Some(&w_task.id), None),
         ),
         Err(BoardError::NotAllowed(_))
     ));
@@ -656,7 +667,8 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     ));
     let (counsel_hits, _, _) =
         search_hits(rt.handle(Some(&counsel_grant), Some("b1"), None, None, memory_search_call(None)).unwrap());
-    assert_eq!(counsel_hits.len(), 4);
+    assert_eq!(counsel_hits.len(), 5);
+    assert_eq!(counsel_hits[0].record.handle, counsel_ack.handle);
 
     // 4. Summary byte ceiling (1024 accepted, 1025 rejected), secret/quota rejections without echo,
     //    and normal engineering prose accepted.
@@ -812,27 +824,10 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     let w_mem_handle = ack_w.handle.clone();
     rt.board.ledger().member_rename(w1.id, "w1-renamed").unwrap();
     rt.board.ledger().member_leave(w1.id, NOW).unwrap();
-    let rehired_counsel = rt
-        .board
-        .ledger()
-        .member_add(
-            &cf_ledger::NewMember {
-                project_id: p.id,
-                name: "w1",
-                role: MemberRole::Counsel,
-                roles: &[],
-                tier: None,
-                harness: "mock",
-                model: None,
-                model_name: None,
-                effort: None,
-                args: &[],
-                pass: "p-b1-w1-rehired",
-            },
-            NOW,
-        )
-        .unwrap();
-    let rehired_grant = issue_grant(&rt, &rehired_counsel, None, "rehired-counsel");
+    let rehired = member_on(&rt, &p, "w1-renamed", MemberRole::Counsel, "mock", None);
+    let namesake = member_on(&rt, &p, "w1", MemberRole::Counsel, "mock", None);
+    assert_eq!(rehired.id, w1.id);
+    assert_ne!(namesake.id, w1.id);
     let (hist_hits, _, _) = search_hits(
         rt.handle(
             None,
@@ -854,17 +849,16 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
     assert_eq!(hist_hits.len(), 1);
     assert_eq!(hist_hits[0].record.author, "w1", "immutable author snapshot must survive rename & rehire");
     assert_eq!(hist_hits[0].record.author_role, "worker");
-    // Rehired Counsel cannot supersede old w1's record.
-    assert!(matches!(
-        rt.handle(
-            Some(&rehired_grant),
-            Some("b1"),
-            None,
-            None,
+    // Neither the old name nor the same ID under a different role grants control of the worker's entry.
+    for member in [&rehired, &namesake] {
+        let grant = issue_grant(&rt, member, None, &member.name);
+        for call in [
             memory_save_call(MemoryKind::Finding, MemoryTopic::Change, Some("hijack"), None, Some(&w_mem_handle)),
-        ),
-        Err(BoardError::NotAllowed(_))
-    ));
+            BoardCall::MemoryWithdraw { handle: w_mem_handle.clone() },
+        ] {
+            assert!(matches!(rt.handle(Some(&grant), Some("b1"), None, None, call), Err(BoardError::Refused(_))));
+        }
+    }
     // Person supersedes w1's record once, second supersession of same target is rejected.
     let sup1 = saved_ack(
         rt.handle(

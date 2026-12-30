@@ -2,7 +2,7 @@
 //! `memory_*` tools and `task_finish`'s `memory`).
 
 use cf_proto::board::parse_label;
-use cf_proto::{BoardCall, MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict};
+use cf_proto::{BoardCall, MemberRole, MemoryContribution, MemoryKind, MemoryLimitation, MemoryTopic, MemoryVerdict};
 use serde_json::{json, Value};
 
 use crate::args::Command;
@@ -171,7 +171,7 @@ pub(crate) fn contribution_prop() -> Value {
 }
 
 /// The schema of the `memory_*` tool `name`.
-pub(crate) fn tool_schema(name: &str) -> Value {
+pub(crate) fn tool_schema(role: MemberRole, name: &str) -> Value {
     match name {
         "memory_search" => json!({
             "name": "memory_search",
@@ -208,17 +208,32 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         }),
         "memory_save" => {
             let mut input = contribution_prop();
-            input["properties"]["task_id"] =
-                text_prop("Optional source task (T-<n>), defaulting to project scope for Chief or the task you hold");
+            let description = if role.is_counsel() {
+                input["description"] = json!("A decision or finding shared with the project.");
+                input["properties"]["kind"]["enum"] = json!(["decision", "finding"]);
+                if let Some(fields) = input["properties"].as_object_mut() {
+                    fields.remove("verdict");
+                }
+                "Save a project lesson outside active Consensus or Routine rounds. Supersede only your own entries. Exclude private exchanges, secrets and diagnostics."
+            } else {
+                input["properties"]["task_id"] = text_prop(
+                    "Optional source task (T-<n>), defaulting to project scope for Chief or the task you hold",
+                );
+                "Save one lesson, stated first. Tasks see only about 200 characters. Keep the summary within 1024 UTF-8 bytes and exclude secrets and diagnostics. Returns a handle without echoing the summary."
+            };
             json!({
                 "name": "memory_save",
-                "description": "Save one lesson, stated first. Tasks see only about 200 characters. Keep the summary within 1024 UTF-8 bytes and exclude secrets and diagnostics. Returns a handle without echoing the summary.",
+                "description": description,
                 "inputSchema": input
             })
         }
         "memory_withdraw" => json!({
             "name": "memory_withdraw",
-            "description": "Withdraw an outdated or mistaken CF4 Memory entry from default search while keeping it auditable in history (never deletes history; denied on blind or unclassified tasks).",
+            "description": if role.is_counsel() {
+                "Withdraw only your own entries outside active Consensus or Routine rounds. History is retained."
+            } else {
+                "Withdraw an outdated or mistaken CF4 Memory entry from default search while keeping it auditable in history (never deletes history; denied on blind or unclassified tasks)."
+            },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -331,10 +346,13 @@ fn may_task_id(args: &LooseArgs) -> Result<Option<String>, CatalogError> {
 
 /// The board call of the `memory_*` tool `args` are for. The caller has already checked that it is
 /// offered to the member.
-pub(crate) fn call_for(args: &LooseArgs) -> Result<BoardCall, CatalogError> {
+pub(crate) fn call_for(role: MemberRole, args: &LooseArgs) -> Result<BoardCall, CatalogError> {
+    if role.is_counsel() && args.tool == "memory_save" && args.given["kind"] == MemoryKind::Verification.word() {
+        return Err(CatalogError::invalid("Counsel can save a project decision or finding only."));
+    }
     // Retired and misspelled fields are refused before an entry is saved.
     if matches!(args.tool, "memory_save" | "memory_search") {
-        no_unknown_field(args.given, &tool_schema(args.tool)["inputSchema"]["properties"], args.tool)?;
+        no_unknown_field(args.given, &tool_schema(role, args.tool)["inputSchema"]["properties"], args.tool)?;
     }
     Ok(match args.tool {
         "memory_search" => BoardCall::MemorySearch {

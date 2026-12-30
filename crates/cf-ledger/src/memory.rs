@@ -135,6 +135,10 @@ pub(crate) const MEMORY_CURRENT_GUARDS: &str = "
     AND next.id IS NULL
 ";
 
+// Both Counsel and the Consensus Coordinator publish as 'counsel'. Use the immutable
+// snapshot even after a role change or a project fork that detached the author ID.
+const AUTOMATIC_CONTEXT_AUTHOR: &str = "m.author_role != 'counsel'";
+
 pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let id: i64 = row.get(0)?;
     let project_id: i64 = row.get(1)?;
@@ -444,12 +448,13 @@ impl Ledger {
         )
     }
 
-    /// Current memory for task delivery, project scope first and newest first within each group.
+    /// Automatic fallback for tasks without specs, project scope first and newest first in each group.
     pub fn memory_current_for_project(&self, project_id: i64, limit: usize) -> Result<Vec<MemoryRecord>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {MEMORY_COLUMNS} {MEMORY_FROM}
                  WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                   AND {AUTOMATIC_CONTEXT_AUTHOR}
                  ORDER BY CASE WHEN m.scope = 'project' THEN 0 ELSE 1 END, m.seq DESC LIMIT ?2"
             ),
             params![project_id, i64::try_from(limit).unwrap_or(i64::MAX)],
@@ -471,7 +476,7 @@ impl Ledger {
                  JOIN tasks AS t ON t.id = ?2 AND t.project_id = m.project_id
                  LEFT JOIN task_dependencies AS d ON d.task_id = t.id AND d.needs_task_id = m.source_task_id
                  WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
-                   AND (d.needs_task_id IS NOT NULL OR (?3 AND m.scope = 'project' AND NOT EXISTS (
+                   AND (d.needs_task_id IS NOT NULL OR (?3 AND m.scope = 'project' AND {AUTOMATIC_CONTEXT_AUTHOR} AND NOT EXISTS (
                        SELECT 1 FROM spec_memory_links AS l WHERE l.memory_id = m.id
                    )))
                  ORDER BY d.needs_task_id IS NOT NULL DESC, m.seq DESC"
@@ -487,7 +492,8 @@ impl Ledger {
             .conn()
             .prepare_cached(&format!(
                 "SELECT COUNT(*) {MEMORY_FROM}
-                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}"
+                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                   AND {AUTOMATIC_CONTEXT_AUTHOR}"
             ))?
             .query_row([project_id], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))

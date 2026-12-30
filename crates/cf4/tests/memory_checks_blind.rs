@@ -6,8 +6,8 @@
 //!   with diacritics and partial-term ranking, `task new --checks --blind`, `task edit --checks`,
 //!   `task finish --memory`, `task show` visibility, honest blind-boundary
 //!   help docs).
-//! - Real `cf4 mcp member` (peer-PID verified inside stand-in PTY): Counsel catalog omits
-//!   `memory_save` & includes `memory_search`; raw RPC hard-refuses Counsel memory writes.
+//! - Real `cf4 mcp member` (peer-PID verified inside stand-in PTY) and raw RPC exercise
+//!   Counsel project memory permissions.
 //! - Host-enforced persisted `--blind` (`B2`) verified across ALL 4 surfaces — CLI, MCP,
 //!   multiplexed remote transport (`LocalCliProxy`), and direct raw `HostRequest::Board` frames —
 //!   plus persistence across `MiniHost::restart()` and fail-closed teardown after `task finish`.
@@ -668,27 +668,21 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
     let BoardReply::LogPage { messages, .. } = *log_reply else { panic!("expected LogPage reply") };
     let real_msg_id = messages[0].id.clone();
 
-    // --- A. COUNSEL MCP CATALOG & RAW RPC HARD-REFUSAL ---
+    // --- A. COUNSEL MCP CATALOG & RAW RPC AUTHORIZATION ---
     let mut counsel_mcp = counsel_pane.spawn_mcp_member().await;
-    assert!(
-        counsel_mcp.tool_names.iter().any(|t| t == "memory_search"),
-        "Counsel MCP must expose memory_search: {:?}",
-        counsel_mcp.tool_names
-    );
-    assert!(
-        !counsel_mcp.tool_names.iter().any(|t| t == "memory_save"),
-        "Counsel MCP must OMIT memory_save: {:?}",
-        counsel_mcp.tool_names
-    );
-    assert!(
-        !counsel_mcp.tool_names.iter().any(|t| t == "memory_withdraw"),
-        "Counsel MCP must OMIT memory_withdraw: {:?}",
-        counsel_mcp.tool_names
-    );
+    for op in ["memory_search", "memory_save", "memory_withdraw"] {
+        assert!(counsel_mcp.tool_names.iter().any(|t| t == op), "missing {op}: {:?}", counsel_mcp.tool_names);
+    }
+    let saved =
+        counsel_mcp.call("memory_save", json!({"kind":"finding", "topic":"gap", "summary":"Testing gap"})).await;
+    assert!(!saved.is_error, "{}", saved.text);
+    let own = extract_memory_handle(&saved.text);
+    let withdrawn = counsel_mcp.call("memory_withdraw", json!({"handle":own})).await;
+    assert!(!withdrawn.is_error, "{}", withdrawn.text);
     let counsel_withdraw = counsel_mcp.call("memory_withdraw", json!({"handle": "M-1"})).await;
     assert!(
-        counsel_withdraw.is_error && counsel_withdraw.error_code.as_deref() == Some("UNKNOWN_TOOL"),
-        "Counsel MCP memory_withdraw must be refused as UNKNOWN_TOOL: {}",
+        counsel_withdraw.is_error && counsel_withdraw.error_code.as_deref() == Some("BOARD_REFUSED"),
+        "Counsel cannot withdraw a Chief entry: {}",
         counsel_withdraw.text
     );
     let counsel_search = counsel_mcp.call("memory_search", json!({"query": "CANARY_ALPHA_FINDING"})).await;
@@ -699,7 +693,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
     assert!(!counsel_show_t2.is_error, "{}", counsel_show_t2.text);
     assert!(!counsel_show_t2.text.contains("Checks:"), "Counsel must not see Checks: {}", counsel_show_t2.text);
 
-    // Raw HostRequest::Board Counsel writes hard-refused (`NOT_ALLOWED`).
+    // Raw RPC does not bypass the ownership or project-only restrictions.
     let mem_contrib = MemoryContribution {
         kind: MemoryKind::Finding,
         topic: MemoryTopic::Gap,
@@ -710,11 +704,11 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
         verdict: None,
         supersedes: None,
     };
-    assert_board_not_allowed(
+    assert!(matches!(
         board_call(&client, Some(&counsel_grant), Some(&slug), BoardCall::MemoryWithdraw { handle: "M-1".to_owned() })
             .await,
-        "Counsel MemoryWithdraw",
-    );
+        HostResponse::Error { code, .. } if code == "refused"
+    ));
     assert_board_not_allowed(
         board_call(
             &client,
@@ -728,7 +722,7 @@ async fn oe07_mcp_counsel_and_blind_isolation_across_cli_mcp_remote_proxy_and_ra
                 limitation: None,
                 attempt: None,
                 verdict: None,
-                task_id: None,
+                task_id: Some("T-1".to_owned()),
                 supersedes: None,
             },
         )
@@ -1830,15 +1824,15 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     let fe1_env = [("CF4_MEMBER", fe1_grant.as_str()), ("CF4_PROJECT", slug.as_str())];
     let mut fe1_mcp = fe1_pane.spawn_mcp_member().await;
 
-    // 2. MCP tool visibility: non-Counsel roles expose `memory_withdraw`; Counsel hides & refuses it.
-    for (name, tools) in [("chief", &chief_mcp.tool_names), ("d1", &d1_mcp.tool_names), ("fe1", &fe1_mcp.tool_names)] {
+    // 2. All seats expose withdrawal. Authority is checked against the entry.
+    for (name, tools) in [
+        ("chief", &chief_mcp.tool_names),
+        ("counsel1", &counsel_mcp.tool_names),
+        ("d1", &d1_mcp.tool_names),
+        ("fe1", &fe1_mcp.tool_names),
+    ] {
         assert!(tools.iter().any(|t| t == "memory_withdraw"), "{name} missing memory_withdraw: {tools:?}");
     }
-    assert!(
-        !counsel_mcp.tool_names.iter().any(|t| t == "memory_withdraw"),
-        "Counsel must omit memory_withdraw: {:?}",
-        counsel_mcp.tool_names
-    );
 
     // 3. Create remaining project topology:
     //    T-3: Earlier finished & accepted task by w1 (so w1 later holds T-6, NOT T-3)
@@ -2124,11 +2118,27 @@ async fn oe11_memory_maintenance_lifecycle_permission_matrix_cli_and_mcp_e2e() {
     assert_eq!(c, 0, "{err}");
     let m_w1_t6_d = extract_memory_handle(&out);
 
-    // 4. Counsel CLI & MCP refusal on `memory withdraw`.
+    // 4. Counsel can revise its own project entry across CLI and MCP, but cannot withdraw the Chief's.
+    let (c, out, err) = host
+        .run_cf4(
+            &["memory", "save", "--kind", "decision", "--topic", "choice", "--summary", "Counsel choice"],
+            &counsel_env,
+            "",
+        )
+        .await;
+    assert_eq!(c, 0, "{err}");
+    let own = extract_memory_handle(&out);
+    let revised = counsel_mcp
+        .call("memory_save", json!({"kind":"finding", "topic":"risk", "summary":"Revision", "supersedes":own}))
+        .await;
+    assert!(!revised.is_error, "{}", revised.text);
+    let (c, _, err) =
+        host.run_cf4(&["memory", "withdraw", &extract_memory_handle(&revised.text)], &counsel_env, "").await;
+    assert_eq!(c, 0, "{err}");
     let (c, _, err) = host.run_cf4(&["memory", "withdraw", &m_chief_unlinked], &counsel_env, "").await;
     assert_eq!(c, 1, "Counsel CLI memory withdraw must fail: {err}");
     let counsel_wd = counsel_mcp.call("memory_withdraw", json!({"handle": m_chief_unlinked})).await;
-    assert!(counsel_wd.is_error && counsel_wd.error_code.as_deref() == Some("UNKNOWN_TOOL"), "{}", counsel_wd.text);
+    assert!(counsel_wd.is_error && counsel_wd.error_code.as_deref() == Some("BOARD_REFUSED"), "{}", counsel_wd.text);
 
     // 5. `--blind` oracle-free refusal on CLI AND MCP (existing handle vs nonexistent handle produce identical error!).
     let (c1, _, e_wd_real) = host.run_cf4(&["memory", "withdraw", &m_chief_unlinked], &rev1_env, "").await;

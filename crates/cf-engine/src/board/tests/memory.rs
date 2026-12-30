@@ -217,8 +217,7 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
         )
     };
 
-    // 1. Counsel is hard-refused from saving project or task memory.
-    assert!(matches!(save_finding(&counsel, None, Some("Note."), None), Err(BoardError::NotAllowed(_))));
+    // 1. Counsel cannot save task memory.
     assert!(matches!(save_finding(&counsel, Some(t1.id), Some("Note."), None), Err(BoardError::NotAllowed(_))));
 
     // 2. Person and Chief may save project-wide or task-scoped; ack NEVER carries summary.
@@ -306,6 +305,70 @@ fn memory_permissions_counsel_archive_supersession_and_immutable_author_snapshot
     ));
     let person_archived = l.board.memory_search(&you, &archived, &MemorySearchQuery::default()).unwrap();
     assert!(!person_archived.hits.is_empty());
+}
+
+#[test]
+fn counsel_and_coordinator_save_project_memory_searchable_by_workers_and_attached_only_by_link() {
+    let t = demo();
+    let (board, project) = (&t.board, &t.project);
+    let task = given(&t);
+    board.inbox(&t.worker, project).unwrap();
+    let input = MemorySaveInput {
+        kind: MemoryKind::Decision,
+        topic: MemoryTopic::Choice,
+        summary: Some("Shared guidance"),
+        basis: None,
+        limitation: None,
+        attempt: None,
+        verdict: None,
+        task_id: None,
+        supersedes_seq: None,
+    };
+    let authors = [("advice", false), ("lead", true)].map(|(name, coordinator)| {
+        let seat = MemberSpec { is_consensus_coordinator: coordinator, ..spec(name, MemberRole::Counsel) };
+        board.member_hire(&Caller::Person, project, &seat, None, name, None).unwrap();
+        let caller = board.caller(Some(name)).unwrap();
+        let member = member_of(&caller);
+        assert!(member.role.is_counsel());
+        assert_eq!(member.is_consensus_coordinator, coordinator);
+        for invalid in [
+            MemorySaveInput { task_id: Some(task.id), ..input },
+            MemorySaveInput { kind: MemoryKind::Verification, verdict: Some(MemoryVerdict::Pass), ..input },
+        ] {
+            assert!(matches!(board.memory_save(&caller, project, &invalid), Err(BoardError::NotAllowed(_))));
+        }
+        let ack = board.memory_save(&caller, project, &input).unwrap();
+        assert_eq!((ack.scope, ack.source_task_id), (MemoryScope::Project, None));
+        let seq = cf_proto::parse_memory_label(&ack.handle).unwrap();
+        let row = board.ledger().memory_get_by_seq(project.id, seq).unwrap().unwrap();
+        assert_eq!((row.author_id, row.author_role.as_str()), (Some(member.id), "counsel"));
+        (caller, seq)
+    });
+    let query = MemorySearchQuery { query: Some("guidance"), ..Default::default() };
+    let hits = board.memory_search(&t.worker, project, &query).unwrap().hits;
+    assert_eq!(hits.len(), 2);
+    let context = || board.task_spec_context(project, task.id, text::Channel::Mcp).unwrap();
+    assert_eq!(context(), None);
+    let guide = NativeSpecCreateInput {
+        slug: "guide",
+        title: "Guide",
+        priority: cf_proto::NativeSpecPriority::Medium,
+        objective: "",
+        body_md: "",
+        milestones: &[],
+        criteria: &[],
+    };
+    board.native_spec_create(&t.chief, project, &guide).unwrap();
+    board.native_spec_link_task(&t.chief, project, guide.slug, task.id).unwrap();
+    assert!(!context().unwrap().contains("Shared guidance"));
+    for (author, seq) in &authors {
+        assert!(board.native_spec_link_memory(author, project, guide.slug, *seq).is_err());
+        board.native_spec_link_memory(&t.chief, project, guide.slug, *seq).unwrap();
+    }
+    assert_eq!(context().unwrap().matches("Shared guidance").count(), 2);
+    board.ledger().task_set_blind(task.id, true).unwrap();
+    assert_eq!(context(), None);
+    assert!(board.memory_search(&t.worker, project, &query).is_err());
 }
 
 #[test]
@@ -1363,10 +1426,34 @@ fn oe11_m5044_unified_permission_matrix_for_supersede_and_withdraw_across_all_ro
     board.accepted(sub_del.id).unwrap();
     board.task_delete(&you, &project, sub_del.id).unwrap();
 
-    // 1. Counsel: hard-refused NotAllowed on supersede & withdraw BEFORE reading any row.
-    for seq in [seq_of(&m_chief_proj.handle), 99_999] {
-        assert!(matches!(save(&counsel, None, "Counsel sup", Some(seq)), Err(BoardError::NotAllowed(_))));
-        assert!(matches!(board.memory_withdraw(&counsel, &project, seq), Err(BoardError::NotAllowed(_))));
+    // 1. Counsel and Coordinator may maintain their own entries only. Missing and unauthorized
+    // handles have the same refusal, even for an entry a manager already withdrew.
+    let seat = MemberSpec { is_consensus_coordinator: true, ..spec("lead", MemberRole::Counsel) };
+    board.member_hire(&you, &project, &seat, None, "pass-lead", None).unwrap();
+    let lead = board.caller(Some("pass-lead")).unwrap();
+    for (author, other) in [(&counsel, &lead), (&lead, &counsel)] {
+        let own = save(author, None, "Own note", None).unwrap();
+        let revised = save(author, None, "Revision", Some(seq_of(&own.handle))).unwrap();
+        assert_eq!(revised.supersedes, Some(own.handle));
+        let seq = seq_of(&revised.handle);
+        let withdrawn = board.memory_withdraw(author, &project, seq).unwrap();
+        assert_eq!(withdrawn.withdrawn_by_name, member_of(author).name);
+        let sibling = save(other, None, "Sibling note", None).unwrap();
+        let denied_sup = |seq| save(author, None, "Override", Some(seq)).unwrap_err().to_string();
+        let denied_wd = |seq| board.memory_withdraw(author, &project, seq).unwrap_err().to_string();
+        for entry in [&m_owner_proj, &m_chief_proj, &m_w2_on_chief_task, &sibling] {
+            let seq = seq_of(&entry.handle);
+            assert_eq!(denied_sup(seq), denied_sup(99_999));
+            assert_eq!(denied_wd(seq), denied_wd(99_999));
+        }
+        for manager in [&you, &chief] {
+            let note = save(author, None, "Correction needed", None).unwrap();
+            save(manager, None, "Corrected", Some(seq_of(&note.handle))).unwrap();
+            let note = save(author, None, "Outdated", None).unwrap();
+            let seq = seq_of(&note.handle);
+            board.memory_withdraw(manager, &project, seq).unwrap();
+            assert_eq!(board.memory_withdraw(other, &project, seq).unwrap_err().to_string(), denied_wd(99_999));
+        }
     }
 
     // 2. Chief: CAN supersede & withdraw team-authored entries (Chief, Worker, detached), NEVER Owner-authored!

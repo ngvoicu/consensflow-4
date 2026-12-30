@@ -1641,7 +1641,7 @@ impl Board {
         memory: Option<&MemoryContribution>,
     ) -> Result<Task, BoardError> {
         if memory.is_some() && matches!(caller, Caller::Member(m) if m.role.is_counsel()) {
-            return Err(BoardError::NotAllowed("Counsel cannot publish to project memory".to_owned()));
+            return Err(BoardError::NotAllowed("Counsel cannot save task memory".to_owned()));
         }
         let Caller::Member(member) = caller else {
             return refused("a task is finished by the team member that holds it");

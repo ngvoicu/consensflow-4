@@ -926,6 +926,8 @@ fn every_role_has_accurate_descriptions_without_stale_wording() {
                     "routine_list",
                     "routine_draft",
                     "memory_search",
+                    "memory_save",
+                    "memory_withdraw",
                     "spec_list",
                     "spec_get",
                 ]
@@ -1180,6 +1182,41 @@ fn memory_tools_offer_only_current_fields_and_reject_retired_inputs() {
             }
             let error = call_for(MemberRole::Worker, tool, &args).unwrap_err();
             assert_eq!(error.code, CatalogError::INVALID_ARGUMENT, "{tool}: {args}");
+        }
+    }
+}
+
+#[test]
+fn counsel_and_coordinator_can_save_and_withdraw_only_project_memory_through_the_catalog() {
+    for seat in [MemberRole::Counsel.into(), BriefRole::ConsensusParticipant, BriefRole::ConsensusCoordinator] {
+        let tools = tools_for(seat);
+        let tool = |name| tools.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        let save = tool("memory_save");
+        let properties = &save["inputSchema"]["properties"];
+        assert_eq!(properties["kind"]["enum"], json!(["decision", "finding"]));
+        assert!(properties.get("task_id").is_none() && properties.get("verdict").is_none());
+        assert!(properties.get("supersedes").is_some());
+        assert_eq!(
+            tool("memory_search")["inputSchema"]["properties"]["kind"]["enum"],
+            json!(["decision", "finding", "verification"])
+        );
+        for op in ["memory_save", "memory_withdraw"] {
+            let description = tool(op)["description"].as_str().unwrap();
+            assert!(description.contains("your own") && description.contains("active Consensus or Routine rounds"));
+        }
+        let args = json!({"kind":"decision", "topic":"choice", "supersedes":"M-1"});
+        assert!(matches!(call_for(seat, "memory_save", &args).unwrap(),
+            BoardCall::MemorySave { task_id: None, supersedes: Some(handle), .. } if handle == "M-1"));
+        assert_eq!(
+            call_for(seat, "memory_withdraw", &json!({"handle":"M-2"})).unwrap(),
+            BoardCall::MemoryWithdraw { handle: "M-2".to_owned() },
+        );
+        for invalid in [
+            json!({"kind":"finding", "topic":"risk", "task_id":"T-1"}),
+            json!({"kind":"verification", "topic":"test"}),
+            json!({"kind":"verification", "topic":"test", "verdict":"pass"}),
+        ] {
+            assert_eq!(call_for(seat, "memory_save", &invalid).unwrap_err().code, CatalogError::INVALID_ARGUMENT);
         }
     }
 }
@@ -1598,10 +1635,6 @@ fn t1500_b5_p11_mcp_memory_validation_never_echoes_values_and_history_wording_is
         let err = call_for(MemberRole::Chief, "memory_withdraw", &missing).unwrap_err();
         assert_eq!(err.code, CatalogError::MISSING_ARGUMENT, "{missing}: {err:?}");
     }
-    // Counsel is refused `memory_withdraw` as `UNKNOWN_TOOL`.
-    let counsel_err = call_for(MemberRole::Counsel, "memory_withdraw", &json!({ "handle": "M-1" })).unwrap_err();
-    assert_eq!(counsel_err.code, CatalogError::UNKNOWN_TOOL, "{counsel_err:?}");
-
     // Verify `memory_search` MCP schema explicitly states `--history` semantics.
     let tools = tools_for(MemberRole::Chief);
     let mem_search = tools.as_array().unwrap().iter().find(|t| t["name"] == "memory_search").unwrap();

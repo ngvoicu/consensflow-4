@@ -33,11 +33,13 @@ For an agent on the team
                   [--task <T-n>] [--supersedes <M-n>]
                                       save an explicit project-scoped CF4 Memory entry (plain-text summary
                                       at most 1024 UTF-8 bytes; keep secrets, tokens, and provider
-                                      quota/diagnostics out; Counsel cannot publish)
+                                      quota/diagnostics out). Counsel and the Consensus Coordinator
+                                      may save project decisions or findings only, without --task.
+                                      They may supersede or withdraw only their own entries. Their
+                                      writes pause during any active Consensus or Routine round.
   cf4 memory withdraw <M-n>           withdraw an outdated or mistaken CF4 Memory entry from default
-                                      search while keeping it auditable in history (never deletes
-                                      history; Counsel cannot withdraw; denied on blind or
-                                      unclassified tasks)
+                                      search while keeping it auditable in history (denied on blind
+                                      or unclassified tasks)
   cf4 spec list [--status active|paused|completed|archived]
                                       this project's specs, with progress derived from their
                                       criteria and linked tasks

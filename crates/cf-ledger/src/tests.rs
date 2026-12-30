@@ -5523,6 +5523,87 @@ fn memory_cancel_delete_withdraw_conflicts_and_spec_current_memory_links() {
     assert_eq!(active.iter().map(|m| m.seq).collect::<Vec<_>>(), [m_sup_new.seq, m_done.seq]);
 }
 
+#[test]
+fn counsel_memory_is_searchable_and_linkable_but_never_automatic_even_after_a_fork() {
+    use cf_proto::{
+        MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, NativeSpecPriority,
+        NativeSpecStatus,
+    };
+
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("one", "One", "/one", 1).unwrap().id;
+    let save = |name, role, coordinator| {
+        let author = store.member_add(&member(project, name, role, name), 2).unwrap();
+        if coordinator {
+            store.member_set_consensus(author.id, true, false).unwrap();
+        }
+        store
+            .memory_add(&NewMemoryRecord {
+                project_id: project,
+                author_id: Some(author.id),
+                author_name: name,
+                author_role: author.role.word(),
+                created_at_ms: 3,
+                origin: MemoryOrigin::Save,
+                scope: MemoryScope::Project,
+                source_task_id: None,
+                kind: MemoryKind::Finding,
+                topic: MemoryTopic::Risk,
+                summary: Some(name),
+                limitation: MemoryLimitation::Unknown,
+                basis: MemoryBasis::Reported,
+                task_outcome: None,
+                attempt: None,
+                verdict: None,
+                supersedes_id: None,
+            })
+            .unwrap()
+    };
+    let chief = save("chief", MemberRole::Chief, false);
+    let counsel = save("c1", MemberRole::Counsel, false);
+    let coordinator = save("lead", MemberRole::Counsel, true);
+    let check = |id| {
+        let task = store.task_add(id, "Work", "", 4).unwrap();
+        let seqs = |rows: Vec<MemoryRecord>| rows.into_iter().map(|m| m.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(store.memory_list_project(id).unwrap()), [coordinator.seq, counsel.seq, chief.seq]);
+        assert_eq!(seqs(store.memory_current_for_project(id, 1).unwrap()), [chief.seq]);
+        assert_eq!(store.memory_current_count(id).unwrap(), 1);
+        assert_eq!(seqs(store.task_context_memory(id, task.id, true).unwrap()), [chief.seq]);
+    };
+    check(project);
+    // Neither a new role for the same member nor a detached author changes the published role.
+    store.member_set_roles(counsel.author_id.unwrap(), &[MemberRole::Worker]).unwrap();
+    check(project);
+    let fork = store.project_add("two", "Two", "/one", 5).unwrap().id;
+    store.memory_clone_project(project, fork).unwrap();
+    check(fork);
+    assert_eq!(store.memory_get_by_seq(fork, coordinator.seq).unwrap().unwrap().author_id, None);
+
+    let spec = store
+        .spec_create(&NewProjectSpec {
+            project_id: project,
+            slug: "guide",
+            title: "Guide",
+            status: NativeSpecStatus::Active,
+            priority: NativeSpecPriority::Medium,
+            objective: "",
+            body_md: "",
+            milestones_json: "[]",
+            criteria: &[],
+            now_ms: 6,
+        })
+        .unwrap();
+    for row in [&counsel, &coordinator] {
+        assert!(store.spec_link_memory(project, spec.id, row.seq).unwrap());
+    }
+    let linked = store.spec_current_memory(project, spec.id).unwrap();
+    assert_eq!(
+        linked.into_iter().map(|e| (e.record.seq, e.explicit_link)).collect::<Vec<_>>(),
+        [(counsel.seq, true), (coordinator.seq, true)]
+    );
+    check(project);
+}
+
 /// A spec shows the current records of its directly linked tasks, derived as
 /// it is read, beside what is linked to it by hand: each record once, with where it came from;
 /// never copied into `spec_memory_links`, never across projects (`T-1916`).

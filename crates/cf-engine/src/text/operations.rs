@@ -329,18 +329,27 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         mcp_name: "memory_save",
         cli_verb: &["memory", "save"],
-        forms: &[form(
-            NotCounsel,
-            "cf4 memory save --kind decision|finding|verification \
-             --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
-             [--limitation <l>] [--verdict <v>] [--task T-n] [--supersedes M-n]",
-            "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.",
-        )],
+        forms: &[
+            form(
+                CounselOnly,
+                "cf4 memory save --kind decision|finding \
+                 --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
+                 [--limitation <l>] [--supersedes M-n]",
+                "Save one shared project lesson. Exclude secrets and diagnostics.",
+            ),
+            form(
+                NotCounsel,
+                "cf4 memory save --kind decision|finding|verification \
+                 --topic requirement|choice|change|risk|test|gap [--summary \"<text>\" | --summary - | --file <path>] \
+                 [--limitation <l>] [--verdict <v>] [--task T-n] [--supersedes M-n]",
+                "Save one lesson, stated first. Tasks see only about 200 characters. Exclude secrets and diagnostics.",
+            ),
+        ],
     },
     Operation {
         mcp_name: "memory_withdraw",
         cli_verb: &["memory", "withdraw"],
-        forms: &[form(NotCounsel, "cf4 memory withdraw <M-n>", "Hide from search, retain history.")],
+        forms: &[form(All, "cf4 memory withdraw <M-n>", "Hide from search, retain history.")],
     },
     // Native Specs: every member reads them on demand; the Chief keeps them.
     Operation {

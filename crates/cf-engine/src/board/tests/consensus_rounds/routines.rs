@@ -482,6 +482,61 @@ fn the_next_run_goes_on_from_the_last_that_told_something() {
     assert_eq!((first.len(), first[0].round, more), (1, Some(1), false));
 }
 
+#[test]
+fn counsel_memory_writes_pause_until_both_manual_and_routine_rounds_end() {
+    let group = Group::new(&["c1"], &["c2"]);
+    let (board, project) = (&group.board, &group.project);
+    let input = MemorySaveInput {
+        kind: cf_proto::MemoryKind::Finding,
+        topic: cf_proto::MemoryTopic::Risk,
+        summary: Some("Project finding"),
+        basis: None,
+        limitation: None,
+        attempt: None,
+        verdict: None,
+        task_id: None,
+        supersedes_seq: None,
+    };
+    let save =
+        |who: &Caller, supersedes_seq| board.memory_save(who, project, &MemorySaveInput { supersedes_seq, ..input });
+    let seats = ["lead", "c1", "c2"].map(|name| {
+        let who = group.who(name);
+        let saved = save(&who, None).unwrap();
+        (who, cf_proto::parse_memory_label(&saved.handle).unwrap())
+    });
+    let paused = || {
+        let before = board.ledger().memory_list_project(project.id).unwrap();
+        for (who, seq) in &seats {
+            for why in [
+                refusal(save(who, None)),
+                refusal(save(who, Some(*seq))),
+                refusal(board.memory_withdraw(who, project, *seq)),
+            ] {
+                assert!(why.contains("memory writes are paused") && why.contains("round is active"), "{why}");
+            }
+            assert!(!board.memory_search(who, project, &MemorySearchQuery::default()).unwrap().hits.is_empty());
+        }
+        assert_eq!(board.ledger().memory_list_project(project.id).unwrap(), before);
+    };
+    group.asks("Which store?");
+    paused();
+    group.runs(&["c2"], false);
+    paused();
+    let other = started(board, &project.dir, Some("Other project"), "other-chief");
+    let advice = board.member_add(&YOU, &other, "c1", MemberRole::Counsel, "pi", None, &[], "other-c1").unwrap();
+    board.memory_save(&Caller::Member(advice), &other, &input).unwrap();
+    save(&YOU, None).unwrap();
+    save(&group.who("chief"), None).unwrap();
+    group.all_reply(&["c1"]);
+    board.consensus_close(&group.who("lead"), project, Some(1), Some("SQLite")).unwrap();
+    paused(); // Only an uncoordinated routine is still active.
+    group.all_reply(&["c2"]);
+    for (who, seq) in &seats {
+        board.memory_withdraw(who, project, *seq).unwrap();
+        save(who, None).unwrap();
+    }
+}
+
 /// A routine's round and the Coordinator's own go on side by side. A call that may mean either says
 /// so, and one that names a round is about that one.
 #[test]

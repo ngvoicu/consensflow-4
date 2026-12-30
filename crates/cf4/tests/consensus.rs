@@ -101,6 +101,40 @@ fn text_of(answer: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn coordinator_memory_is_project_only_and_pauses_for_every_counsel_during_a_round() {
+    let g = Group::new().await;
+    let lead = g.seat("lead", None).await;
+    let save = ["memory", "save", "--kind", "finding", "--topic", "risk", "--summary", "Needs review"];
+    let saved = g.ok(Some(&lead), &save, "").await;
+    assert!(saved.contains("M-1"), "{saved}");
+    for args in [
+        &["memory", "save", "--kind", "finding", "--topic", "risk", "--task", "T-1"][..],
+        &["memory", "save", "--kind", "verification", "--topic", "test", "--verdict", "pass"],
+    ] {
+        let (code, _, err) = g.cf4(Some(&lead), args, "").await;
+        assert!(code == 1 && err.contains("Counsel"), "{args:?} {err}");
+    }
+
+    g.ok(Some(&lead), &["consensus", "ask", "Private question?"], "").await;
+    let writes =
+        [("memory_save", json!({"kind":"decision", "topic":"choice"})), ("memory_withdraw", json!({"handle":"M-1"}))];
+    for seat in [&lead, &g.seat("c1", None).await, &g.seat("c3", None).await] {
+        let (_, answers) = g.tools(seat, &writes).await;
+        for answer in answers {
+            assert_eq!(answer["isError"], true, "{answer}");
+            let reason = text_of(&answer);
+            assert!(reason.contains("memory writes are paused") && !reason.contains("Private question"), "{reason}");
+        }
+    }
+    g.ok(None, &["consensus", "summarize-now"], "").await;
+    g.ok(Some(&lead), &["consensus", "close", "Closed."], "").await;
+    let (_, answers) = g.tools(&lead, &writes).await;
+    assert!(text_of(&answers[0]).contains("Saved M-2"), "{answers:?}");
+    assert!(text_of(&answers[1]).contains("Withdrew M-1"), "{answers:?}");
+    g.host.stop().await;
+}
+
+#[tokio::test]
 async fn a_round_runs_over_cf4_and_a_host_restart() {
     let mut g = Group::new().await;
     let (lead, c1, c2) = (g.seat("lead", None).await, g.seat("c1", None).await, g.seat("c2", None).await);

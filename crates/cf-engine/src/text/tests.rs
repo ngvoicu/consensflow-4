@@ -309,8 +309,19 @@ fn role_labels_are_accurate() {
 
 #[test]
 fn member_commands_match_the_role_visibility_matrix() {
-    let common =
-        ["inbox_read", "role_read", "task_show", "say", "memory_search", "spec_list", "spec_get", "browser", "desktop"];
+    let common = [
+        "inbox_read",
+        "role_read",
+        "task_show",
+        "say",
+        "memory_search",
+        "memory_save",
+        "memory_withdraw",
+        "spec_list",
+        "spec_get",
+        "browser",
+        "desktop",
+    ];
     let standing = ["board_show", "history"];
     let counsel =
         ["messages_log", "message_revise", "consensus_show", "consensus_reply", "routine_list", "routine_draft"];
@@ -327,7 +338,6 @@ fn member_commands_match_the_role_visibility_matrix() {
         "spec_accept",
         "spec_link",
     ];
-    let contributors = ["ask", "memory_save", "memory_withdraw"];
     let mut all = std::collections::BTreeSet::new();
     for role in MemberRole::ALL {
         let mut expected = common.to_vec();
@@ -335,15 +345,14 @@ fn member_commands_match_the_role_visibility_matrix() {
             MemberRole::Chief => {
                 expected.extend(standing);
                 expected.extend(chief);
-                expected.extend(contributors);
+                expected.push("ask");
             }
             MemberRole::Counsel => {
                 expected.extend(standing);
                 expected.extend(counsel);
             }
             _ => {
-                expected.push("task_finish");
-                expected.extend(contributors);
+                expected.extend(["task_finish", "ask"]);
             }
         }
         let mut ops: Vec<_> = commands_for_capabilities(role, true, true).iter().map(|c| c.op).collect();
@@ -1418,6 +1427,32 @@ fn coordinator_brief(channel: Channel) -> String {
     task_role_brief("lead", BriefRole::ConsensusCoordinator, channel, false, false, false)
 }
 
+#[test]
+fn all_counsel_briefs_offer_guarded_project_memory_writes() {
+    for seat in [MemberRole::Counsel.into(), BriefRole::ConsensusParticipant, BriefRole::ConsensusCoordinator] {
+        for channel in [Channel::Cli, Channel::Mcp] {
+            let brief = task_role_brief("c1", seat, channel, false, false, false);
+            for rule in [
+                "Save only project decisions or findings",
+                "task or verification entries",
+                "Supersede or withdraw only your own entries",
+                "Never write during any active round",
+            ] {
+                assert!(brief.contains(rule), "{seat:?} missing {rule}");
+            }
+            match channel {
+                Channel::Cli => {
+                    let save = brief.lines().find(|line| line.contains("cf4 memory save")).unwrap();
+                    assert!(save.contains("--kind decision|finding ") && save.contains("--supersedes"));
+                    assert!(!save.contains("--task") && !save.contains("--verdict"));
+                    assert!(brief.contains("cf4 memory withdraw <M-n>"));
+                }
+                Channel::Mcp => assert!(brief.contains("`memory_save`") && brief.contains("`memory_withdraw`")),
+            }
+        }
+    }
+}
+
 /// The Coordinator is a Counsel with a role file of its own: a Counsel's commands and its own,
 /// the shared rule and the sub-agent guard, in the same order.
 #[test]
@@ -1538,7 +1573,7 @@ fn approved_consensus_coordinator_prompt_holds_every_rule_of_its_role() {
         "at most once per user turn, and only with the Counsels concerned",
         "Account for every numbered point of every Counsel",
         "Show participation, agreement, the recommendation and the user's decision apart",
-        "Never write CF4 Memory",
+        "Never copy a synthesis automatically",
         "never assign work",
     ] {
         assert!(brief.contains(rule), "lacks {rule:?}:\n{brief}");
@@ -1959,30 +1994,23 @@ fn memory_when_to_use_cues_and_browser_command_scoping_across_roles_and_channels
 
             for browser_enabled in [false, true] {
                 let brief = role_brief_for("m1", role, channel, browser_enabled);
-                // Memory cues: search once for every role; save once for non-Counsel, zero for Counsel.
+                // Every role can search and save. Counsel receives the project-only form.
                 assert_eq!(
                     brief.matches(SEARCH_CUE).count(),
                     1,
                     "{role:?}/{channel:?}/browser={browser_enabled} search cue count:\n{brief}"
                 );
                 assert_eq!(
-                    brief.matches(SAVE_CUE).count(),
-                    usize::from(!is_counsel),
+                    brief.matches(if is_counsel { "Save one shared project lesson." } else { SAVE_CUE }).count(),
+                    1,
                     "{role:?}/{channel:?}/browser={browser_enabled} save cue count:\n{brief}"
                 );
-                if !is_counsel {
-                    let withdraw_marker = match channel {
-                        Channel::Cli => "cf4 memory withdraw <M-n>",
-                        Channel::Mcp => "- `memory_withdraw` — ",
-                    };
-                    assert!(brief.contains(withdraw_marker), "{role:?}/{channel:?} missing memory_withdraw:\n{brief}");
-                } else {
-                    assert!(
-                        !brief.contains("memory withdraw") && !brief.contains("memory_withdraw"),
-                        "Counsel must never receive memory_withdraw:\n{brief}"
-                    );
-                }
-                if channel == Channel::Cli && (role.takes_tasks() || role == MemberRole::Chief) {
+                let withdraw_marker = match channel {
+                    Channel::Cli => "cf4 memory withdraw <M-n>",
+                    Channel::Mcp => "- `memory_withdraw` — ",
+                };
+                assert!(brief.contains(withdraw_marker), "{role:?}/{channel:?} missing memory_withdraw:\n{brief}");
+                if channel == Channel::Cli {
                     assert!(
                         brief.contains("[--supersedes M-n]"),
                         "{role:?} CLI brief missing [--supersedes M-n]:\n{brief}"
