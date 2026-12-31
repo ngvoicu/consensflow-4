@@ -417,11 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn grok_alone_is_not_told_in_an_error_and_opens_no_screen_for_new() {
+    fn grok_alone_is_not_told_in_an_error_and_new_clear_open_no_screen() {
         for harness in crate::all() {
             let grok = harness.id() == "grok";
             assert_eq!(harness.may_tell_in_error(), !grok, "{}", harness.id());
-            let commands: &[&str] = if grok { &["/new", "/clear"] } else { &[] };
+            let commands: &[&str] = match harness.id() {
+                "grok" | "codex" => &["/new", "/clear"],
+                "agy" => &["/clear", "/new"],
+                "claude" => &["/clear", "/new", "/reset"],
+                _ => &[],
+            };
             assert_eq!(harness.no_screen_commands(), commands, "{}", harness.id());
         }
     }

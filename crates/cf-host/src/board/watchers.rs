@@ -828,7 +828,12 @@ impl BoardRuntime {
             }
             let was_idle_seen = live.telling.idle_seen();
             let was_in_turn = live.telling.in_turn();
+            let was_at_work = live.telling.at_work();
             let turn_ended = live.telling.status(self.uptime_ms().as_u64(), state);
+            // A changed status can also close an open prompt before its next hook.
+            if live.telling.at_work() && !was_at_work {
+                slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
+            }
             // Its harness is up: the conversation it was started on is one to come back to.
             // Kept in the store (after dropping `slots`), for a host that comes after this one.
             if live.telling.idle_seen() {
@@ -851,7 +856,6 @@ impl BoardRuntime {
                 }
                 live.session_used = true;
                 slot.dismissed = None;
-                slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
                 slot.rate_limited = false;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;

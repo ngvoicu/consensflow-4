@@ -34,7 +34,8 @@
 //!
 //! The board is the team member's alone, not its sub-agents'. Claude Code and Muse Code let the
 //! sub-agents of a terminal call the MCP servers of that terminal, and say whose call each is to a
-//! `PreToolUse` hook alone: `cf4 session-role --guard` denies a sub-agent's, and asks no host.
+//! `PreToolUse` hook alone. `cf4 session-role --guard` denies a sub-agent's call locally.
+//! It tells the host when Claude Code's own agent is about to use the desktop.
 //!
 //! Devin takes a hook for one run only in place of the person's own settings, and Claude Code a
 //! `--settings` in place of another: the launch carries the person's own with it, read at each
@@ -281,6 +282,13 @@ pub fn mid_turn_text(count: u64) -> Option<String> {
 pub fn mid_turn_answer(event: &[u8], said: &str) -> Option<String> {
     let event = own_event(event).filter(|event| !starts_turn(event))?;
     (!said.is_empty()).then(|| adding(&event, "PostToolUse", said))
+}
+
+/// Claude Code can wake for a task notification without submitting a prompt.
+/// Desktop needs the turn marked before its first call can be admitted.
+pub fn is_desktop_pre_tool_use(event: &[u8]) -> bool {
+    own_event(event)
+        .is_some_and(|event| event_name(&event) == Some("PreToolUse") && event["tool_name"] == "mcp__cf-board__desktop")
 }
 
 /// What `cf4 session-role --guard` prints before a call of one of the board's tools, or of Grok Build's

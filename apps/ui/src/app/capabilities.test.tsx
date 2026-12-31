@@ -1319,8 +1319,51 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
     expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(fixesOf(page, "browserUse")).toEqual([]);
     expect(button(page, "Repair runtime")).toBeUndefined();
     expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+  });
+
+  it("shows detail and manualPrerequisite on a Ready runtime when npm is missing for Lighthouse, with no Repair button or auto-install", async () => {
+    const missingLighthouseNoNpm = "Page checks with Lighthouse are not installed. npm was not found on this host.";
+    const needsNpm = "Install npm on this host (it usually comes with Node.js) so ConsensFlow can install Lighthouse.";
+    const host = capabilitiesHost({
+      runtime: { ...READY_RUNTIME, canAutoProvision: false, manualPrerequisite: needsNpm, detail: missingLighthouseNoNpm },
+      settings: { browserUse: "consensflow" },
+    });
+    const page = await openCapabilities(host);
+    expect(opsOf(host)).toEqual(["hostCapabilitiesGet"]);
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
+    expect(hostSaid(page, "browserUse")).toBe(missingLighthouseNoNpm);
+    expect(fixesOf(page, "browserUse")).toEqual([needsNpm]);
+    expect(button(page, "Repair runtime")).toBeUndefined();
+    expect(buttonsOf(page)).toEqual(["Open CF4 browser", "Run checks"]);
+
+    // Switching from Native to ConsensFlow saves cleanly without attempting auto-provision.
+    clear();
+    const fresh = capabilitiesHost({
+      runtime: { ...READY_RUNTIME, canAutoProvision: false, manualPrerequisite: needsNpm, detail: missingLighthouseNoNpm },
+    });
+    const picked = await openCapabilities(fresh);
+    await press(option(picked, "browserUse", "consensflow"));
+    expect(opsOf(fresh)).toEqual(["hostCapabilitiesGet", "hostCapabilitiesSet"]);
+    expect(statusOf(picked)).toBe("Saved. Browser Use on Local is now ConsensFlow.");
+    expect(chipOf(picked, "browserUse")?.textContent).toBe("Ready");
+    expect(hostSaid(picked, "browserUse")).toBe(missingLighthouseNoNpm);
+    expect(fixesOf(picked, "browserUse")).toEqual([needsNpm]);
+    expect(button(picked, "Repair runtime")).toBeUndefined();
+
+    // Empty detail alongside manualPrerequisite renders no blank detail paragraph.
+    clear();
+    const emptyDetail = await openCapabilities(
+      capabilitiesHost({
+        runtime: { ...READY_RUNTIME, canAutoProvision: false, manualPrerequisite: needsNpm, detail: "" },
+        settings: { browserUse: "consensflow" },
+      }),
+    );
+    expect(hostSaid(emptyDetail, "browserUse")).toBeNull();
+    expect(fixesOf(emptyDetail, "browserUse")).toEqual([needsNpm]);
   });
 
   it("shows detail and Repair runtime on a Ready runtime with canAutoProvision true, and sends hostBrowserProvision on click", async () => {
@@ -1357,33 +1400,107 @@ describe("Settings → Capabilities: ConsensFlow's browser runtime", () => {
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
   });
 
-  it("keeps Ready with failure-retry detail and Repair runtime when Lighthouse install fails", async () => {
+  it("keeps Ready with failure-retry detail and Repair runtime when Lighthouse install fails, without announcing Ready success", async () => {
+    const missingLighthouse = "Page checks with Lighthouse are not installed. Repair runtime adds them.";
     const retryHint = "Lighthouse could not be installed: network error. The browser works. Repair runtime tries again.";
+    const needsNpm = "Install npm on this host (it usually comes with Node.js) so ConsensFlow can install Lighthouse.";
+    const missingNpmDetail = "The browser works. Page checks with Lighthouse are not installed.";
+    let nextProvision: "retryHint" | "missingNpm" | "refuse" | "clean" = "retryHint";
     const host = capabilitiesHost({
-      runtime: { ...READY_RUNTIME, canAutoProvision: true, detail: retryHint },
+      runtime: { ...READY_RUNTIME, canAutoProvision: true, detail: missingLighthouse },
       settings: { browserUse: "consensflow" },
     });
     const bridge: Bridge = {
       onEvent: host.bridge.onEvent,
       request: async (req) => {
+        if (req.op === "hostBrowserProvision" && nextProvision === "refuse") {
+          host.refuseNext("hostBrowserProvision", "npm exited with code 1");
+          host.become({ ...READY_RUNTIME, canAutoProvision: true, detail: retryHint });
+        }
         const answer = await host.bridge.request(req);
-        return req.op === "hostBrowserProvision" && answer.kind === "hostCapabilities"
-          ? { ...answer, view: { ...answer.view, browserRuntime: { ...READY_RUNTIME, canAutoProvision: true, detail: retryHint } } }
-          : answer;
+        if (req.op === "hostBrowserProvision" && answer.kind === "hostCapabilities") {
+          if (nextProvision === "retryHint") {
+            return { ...answer, view: { ...answer.view, browserRuntime: { ...READY_RUNTIME, canAutoProvision: true, detail: retryHint } } };
+          }
+          if (nextProvision === "missingNpm") {
+            return {
+              ...answer,
+              view: { ...answer.view, browserRuntime: { ...READY_RUNTIME, canAutoProvision: false, manualPrerequisite: needsNpm, detail: missingNpmDetail } },
+            };
+          }
+        }
+        return answer;
       },
     };
-    const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" />);
+    const said: string[] = [];
+    const page = await mount(<CapabilitiesSection bridge={bridge} hostLabel="Local" onSaid={(words) => said.push(words)} />);
+    const footerStatus = () => page.querySelector('.settings-foot [role="status"]')?.textContent ?? null;
+    const footerAlert = () => page.querySelector('[role="alert"]')?.textContent ?? null;
+
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
-    expect(hostSaid(page, "browserUse")).toBe(retryHint);
+    expect(hostSaid(page, "browserUse")).toBe(missingLighthouse);
     expect(button(page, "Repair runtime")?.disabled).toBe(false);
 
+    // 1. Repair returns state: "ready" with Lighthouse failure detail -> alert failure, never announce Ready success.
     await press(button(page, "Repair runtime"));
     expect(opsOf(host)).toEqual(["hostCapabilitiesGet", "hostBrowserProvision"]);
     expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
     expect(chipOf(page, "browserUse")?.dataset.tone).toBe("ok");
     expect(hostSaid(page, "browserUse")).toBe(retryHint);
     expect(button(page, "Repair runtime")?.disabled).toBe(false);
+    expect(footerAlert()).toBe(retryHint);
+    expect(footerStatus()).toBe("");
+    expect(said).toEqual([]);
+
+    // 2. Repair fails (!answer.ok) and recovery GET still reports ready + retry detail -> alert answer.why, never announce Ready success.
+    nextProvision = "refuse";
+    await press(button(page, "Repair runtime"));
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(hostSaid(page, "browserUse")).toBe(retryHint);
+    expect(footerAlert()).toBe("Could not repair browser runtime: npm exited with code 1");
+    expect(footerStatus()).toBe("");
+    expect(said).toEqual([]);
+
+    // 3. Repair returns clean ready (no detail, no manualPrerequisite, canAutoProvision: false) -> announces Ready success.
+    nextProvision = "clean";
+    await press(button(page, "Repair runtime"));
+    expect(chipOf(page, "browserUse")?.textContent).toBe("Ready");
+    expect(hostSaid(page, "browserUse")).toBeNull();
+    expect(button(page, "Repair runtime")).toBeUndefined();
+    expect(footerAlert()).toBeNull();
+    expect(footerStatus()).toBe("ConsensFlow browser runtime is ready on Local.");
+    expect(said).toEqual(["ConsensFlow browser runtime is ready on Local."]);
+
+    // 4. Repair returns state: "ready" with manualPrerequisite + detail (npm missing) -> alert failure, never announce Ready success.
+    clear();
+    nextProvision = "missingNpm";
+    const noNpmSaid: string[] = [];
+    const noNpmHost = capabilitiesHost({
+      runtime: { ...READY_RUNTIME, canAutoProvision: true, detail: missingLighthouse },
+      settings: { browserUse: "consensflow" },
+    });
+    const noNpmBridge: Bridge = {
+      onEvent: noNpmHost.bridge.onEvent,
+      request: async (req) => {
+        const answer = await noNpmHost.bridge.request(req);
+        return req.op === "hostBrowserProvision" && answer.kind === "hostCapabilities"
+          ? {
+              ...answer,
+              view: { ...answer.view, browserRuntime: { ...READY_RUNTIME, canAutoProvision: false, manualPrerequisite: needsNpm, detail: missingNpmDetail } },
+            }
+          : answer;
+      },
+    };
+    const noNpmPage = await mount(<CapabilitiesSection bridge={noNpmBridge} hostLabel="Local" onSaid={(words) => noNpmSaid.push(words)} />);
+    await press(button(noNpmPage, "Repair runtime"));
+    expect(chipOf(noNpmPage, "browserUse")?.textContent).toBe("Ready");
+    expect(hostSaid(noNpmPage, "browserUse")).toBe(missingNpmDetail);
+    expect(fixesOf(noNpmPage, "browserUse")).toEqual([needsNpm]);
+    expect(button(noNpmPage, "Repair runtime")).toBeUndefined();
+    expect(noNpmPage.querySelector('[role="alert"]')?.textContent).toBe(missingNpmDetail);
+    expect(noNpmPage.querySelector('.settings-foot [role="status"]')?.textContent).toBe("");
+    expect(noNpmSaid).toEqual([]);
   });
 
   it("has the host install the runtime the moment ConsensFlow is picked for Browser Use, says so while it runs, and shows it ready", async () => {

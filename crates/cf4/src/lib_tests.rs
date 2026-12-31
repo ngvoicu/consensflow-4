@@ -1854,7 +1854,7 @@ fn the_guard_hook_denies_a_sub_agents_board_call_with_no_host() {
     let guard = |event: &str| {
         cf4_with(&none, &[("CF4_MEMBER", "rg-w1"), ("CF4_ROLE", "worker")], &["session-role", "--guard"], event)
     };
-    for tool in ["mcp__cf-board__inbox_read", "mcp__cf_board__inbox_read"] {
+    for tool in ["mcp__cf-board__inbox_read", "mcp__cf_board__inbox_read", "mcp__cf-board__desktop"] {
         let parent = format!(r#"{{"hook_event_name":"PreToolUse","session_id":"s-1","tool_name":"{tool}"}}"#);
         assert_eq!(guard(&parent), (0, String::new(), String::new()), "{parent}");
         let child = parent.replace('}', r#","agent_id":"a-1"}"#);
@@ -1866,6 +1866,46 @@ fn the_guard_hook_denies_a_sub_agents_board_call_with_no_host() {
     for event in ["", "not json"] {
         assert_eq!(guard(event), (0, String::new(), String::new()), "{event:?}");
     }
+}
+
+/// A task notification can start a Claude turn with no UserPromptSubmit.
+/// Desktop checks the turn before PostToolUse can report it.
+#[cfg(unix)]
+#[test]
+fn the_guard_marks_only_the_roots_desktop_call_as_a_turn_before_dispatch() {
+    const SILENT: (u8, String, String) = (0, String::new(), String::new());
+    let shell = [("CF4_MEMBER", "rg-chief"), ("CF4_ROLE", "chief"), ("CF4_SESSION_FROM", "OWN"), ("OWN", "s-1")];
+    let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let host = socket_host_telling(Does::Answers, 1, tell);
+    let guard =
+        |event: &serde_json::Value| cf4_with(&host.socket, &shell, &["session-role", "--guard"], &event.to_string());
+    let desktop = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "mcp__cf-board__desktop", "session_id": "s-1",
+    });
+    let mut child = desktop.clone();
+    child["agent_id"] = "child".into();
+    let (code, out, err) = guard(&child);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let denied: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(all(&mut heard).is_empty());
+    for (field, value) in [
+        ("tool_name", "mcp__cf-board__inbox_read"),
+        ("tool_name", "mcp__cf-board__desktop_other"),
+        ("hook_event_name", "PostToolUse"),
+    ] {
+        let mut other = desktop.clone();
+        other[field] = value.into();
+        assert_eq!(guard(&other), SILENT);
+        assert!(all(&mut heard).is_empty());
+    }
+
+    let child_env = [shell.as_slice(), &[("CF4_ROOT_SESSION_FROM", "ROOT"), ("ROOT", "s-root")]].concat();
+    assert_eq!(cf4_with(&host.socket, &child_env, &["session-role", "--guard"], &desktop.to_string()), SILENT);
+    assert!(all(&mut heard).is_empty());
+    assert_eq!(guard(&desktop), SILENT);
+    assert!(matches!(&all(&mut heard)[..], [HostRequest::Board { call: BoardCall::Started, session: None, .. }]));
+    host.serving.join().unwrap();
 }
 
 /// `m-5570`: `cf4 session-role --permission-timeout` handles both main-session and

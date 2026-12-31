@@ -135,7 +135,7 @@ pub(super) struct StandingBrowserSession {
     chrome: Mutex<Option<TrackedChild>>,
     adapter: Mutex<Option<Arc<PipeBrowserSession>>>,
     phase: Mutex<Phase>,
-    /// Chrome's last known port. Its file says `0` again, and Connect needs it once more.
+    /// Where Chrome listens, as long as it does. Its file says `0` again, and Connect needs it once more.
     endpoint: Mutex<Option<Endpoint>>,
     /// The owner pressed Connect.
     connect_again: Mutex<bool>,
@@ -207,7 +207,7 @@ impl StandingBrowserSession {
         // The owner may have turned the switch off and on since the last time.
         self.look_for_port();
         let Some(Endpoint { port, path }) = lock(&self.endpoint).clone() else {
-            return Err(BrowserEngineError::Unavailable("Chrome has no port yet".to_owned()));
+            return Err(BrowserEngineError::NotListening("Chrome has no port yet".to_owned()));
         };
         let (reports, events) = mpsc::channel();
         let adapter = {
@@ -313,12 +313,19 @@ impl OwnedBrowserSession for StandingBrowserSession {
                         *phase = Phase::Connected(events);
                         return StandingEvent::Connected;
                     }
-                    Err(BrowserEngineError::Refused(_)) => {
-                        *phase = Phase::Unconnected;
-                        return StandingEvent::Disconnected;
-                    }
                     // Nothing listens there any more, or another program does: the port was old.
-                    Err(_) => *phase = Phase::Port { until: Some(Instant::now()) },
+                    Err(BrowserEngineError::NotListening(_)) => {
+                        *lock(&self.endpoint) = None;
+                        *phase = Phase::Port { until: Some(Instant::now()) };
+                    }
+                    // Chrome is still there, and does not write its port again: its owner said no, closed
+                    // the window that asked them, or the connection broke.
+                    Err(_) => {
+                        *phase = Phase::Unconnected;
+                        if !self.closing.load(Ordering::SeqCst) {
+                            return StandingEvent::Disconnected;
+                        }
+                    }
                 },
                 Phase::Connected(events) => match events.recv_timeout(LOOK_EVERY) {
                     Ok(AdapterEvent::OwnerTab { key, what }) => {

@@ -2435,29 +2435,25 @@ impl BoardRuntime {
         }
     }
 
-    /// Sets the member's live turn state (`Working` vs `Idle`) in integration tests while
-    /// preserving the exact same `desktop_turn_seq` and turn-end fencing semantics as `watchers.rs`.
+    /// Simulate a Working or Idle report for desktop tests. A repeated Working
+    /// report at an open prompt does not begin another agent turn.
     #[cfg(all(test, unix))]
     pub(crate) fn set_desktop_in_turn_for_test(&self, member_id: i64, task_id: Option<i64>, in_turn: bool) {
         let rev = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = PaneKey { member: member_id, task: task_id };
-            let ended = if let Some(slot) = self.slots().get_mut(&key) {
-                if let Some(live) = slot.live.as_mut() {
-                    let was_in_turn = live.telling.in_turn();
-                    let next = if in_turn { ProgramState::Working } else { ProgramState::Idle };
-                    let _ = live.telling.status(self.uptime_ms().as_u64(), Some(next));
-                    if live.telling.in_turn() && !was_in_turn {
-                        slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
-                    }
-                    was_in_turn && !live.telling.in_turn()
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            ended.then(|| self.desktop.fence_member(member_id, task_id, "turn ended"))
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else { return };
+            let Some(live) = slot.live.as_mut() else { return };
+            let was_at_work = live.telling.at_work();
+            let next = if in_turn { ProgramState::Working } else { ProgramState::Idle };
+            live.telling.status(self.uptime_ms().as_u64(), Some(next));
+            let at_work = live.telling.at_work();
+            if at_work && !was_at_work {
+                slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
+            }
+            drop(slots);
+            (was_at_work && !at_work).then(|| self.desktop.fence_member(member_id, task_id, "turn ended"))
         };
         if let Some(rev) = rev {
             let _ = rev.wait_sync(Some(&self.rt));
@@ -2547,68 +2543,47 @@ impl BoardRuntime {
         })
     }
 
-    /// Captures the live pane root and all sibling pane roots for a desktop caller while holding
-    /// `self.turn`, WITHOUT touching MCP link state or firing `Bound`/`Fault` transitions.
-    #[allow(clippy::too_many_arguments)]
-    fn snapshot_desktop_peer_roots(
+    /// Validate the same pane and active agent turn under `self.turn` on both
+    /// sides of the peer ancestry walk. Background work can outlive that turn.
+    fn desktop_live_turn(
         &self,
-        member_id: i64,
-        task_id: Option<i64>,
+        key: PaneKey,
         grant_run_gen: i64,
         grant_token: &str,
         member_name: &str,
         pinned_pane_id: Option<&str>,
         expected_turn_epoch: Option<u64>,
-    ) -> Result<(String, cf_process::tree::Root, Vec<cf_process::tree::Root>), BoardError> {
+    ) -> Result<crate::desktop::board_bridge::DesktopLiveAuth, BoardError> {
         if self.is_closing() {
             return Err(BoardError::Refused("host is shutting down: desktop call refused".to_owned()));
         }
-        let key = PaneKey { member: member_id, task: task_id };
-        let pane_id = {
-            let slots = self.slots();
-            let Some(slot) = slots.get(&key) else {
-                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
-            };
-            let Some(live) = slot.live.as_ref() else {
-                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
-            };
-            if let Some(pinned) = pinned_pane_id {
-                if live.pane_id != pinned {
-                    return Err(BoardError::Refused(format!(
-                        "{member_name}'s terminal pane changed: desktop call refused"
-                    )));
-                }
-            }
-            if live.grant != grant_token || live.run_gen().is_some_and(|live_gen| live_gen != grant_run_gen) {
-                return Err(BoardError::Refused(format!(
-                    "{member_name}'s previous terminal run is gone: desktop call refused"
-                )));
-            }
-            if !live.telling.in_turn() {
-                return Err(BoardError::Refused(format!(
-                    "@{member_name} is not in an active turn: desktop call refused"
-                )));
-            }
-            if let Some(expected_epoch) = expected_turn_epoch {
-                if slot.desktop_turn_seq != expected_epoch {
-                    return Err(BoardError::Refused(format!(
-                        "@{member_name}'s turn ended before desktop call dispatched: desktop call refused"
-                    )));
-                }
-            }
-            live.pane_id.clone()
-        };
-        if !self.panes.get(&pane_id).is_some_and(|pane| pane.snapshot().alive) {
-            return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
+        let gone = || BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused"));
+        let slots = self.slots();
+        let slot = slots.get(&key).ok_or_else(gone)?;
+        let live = slot.live.as_ref().ok_or_else(gone)?;
+        if pinned_pane_id.is_some_and(|p| live.pane_id != p) {
+            return Err(BoardError::Refused(format!("{member_name}'s terminal pane changed: desktop call refused")));
         }
-        let programs = self.programs();
-        let Some(target_root) = programs.known.iter().find(|p| p.pane_id == pane_id).map(|p| p.program.clone()) else {
-            return Err(BoardError::NotAllowed(format!(
-                "peer ancestry for @{member_name}'s terminal could not be verified: desktop call refused"
+        if live.grant != grant_token || live.run_gen().is_some_and(|live_gen| live_gen != grant_run_gen) {
+            return Err(BoardError::Refused(format!(
+                "{member_name}'s previous terminal run is gone: desktop call refused"
             )));
-        };
-        let other_roots = programs.known.iter().filter(|p| p.pane_id != pane_id).map(|p| p.program.clone()).collect();
-        Ok((pane_id, target_root, other_roots))
+        }
+        if !live.telling.at_work() {
+            return Err(BoardError::Refused(format!("@{member_name} is not in an active turn: desktop call refused")));
+        }
+        let turn_epoch = slot.desktop_turn_seq;
+        if expected_turn_epoch.is_some_and(|epoch| epoch != turn_epoch) {
+            return Err(BoardError::Refused(format!(
+                "@{member_name}'s turn ended before desktop call dispatched: desktop call refused"
+            )));
+        }
+        let pane_id = live.pane_id.clone();
+        drop(slots);
+        if !self.panes.get(&pane_id).is_some_and(|pane| pane.snapshot().alive) {
+            return Err(gone());
+        }
+        Ok(crate::desktop::board_bridge::DesktopLiveAuth { pane_id, turn_epoch })
     }
 
     /// Verifies BOTH OS peer-ancestry (reusing the exact same two-phase lock-free process walk as
@@ -2632,18 +2607,27 @@ impl BoardRuntime {
         pinned_pane_id: Option<&str>,
         expected_turn_epoch: Option<u64>,
     ) -> Result<crate::desktop::board_bridge::DesktopLiveAuth, BoardError> {
-        // Phase 1: brief `self.turn` snapshot of target pane root + sibling roots.
-        let (target_pane_id, target_root, other_roots) = {
+        // Phase 1: pin the turn before releasing the lock, even on first admission.
+        let key = PaneKey { member: member_id, task: task_id };
+        let (auth, target_root, other_roots) = {
             let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.snapshot_desktop_peer_roots(
-                member_id,
-                task_id,
+            let auth = self.desktop_live_turn(
+                key,
                 grant_run_gen,
                 grant_token,
                 member_name,
                 pinned_pane_id,
                 expected_turn_epoch,
-            )?
+            )?;
+            let programs = self.programs();
+            let Some(target) = programs.known.iter().find(|p| p.pane_id == auth.pane_id) else {
+                return Err(BoardError::NotAllowed(format!(
+                    "peer ancestry for @{member_name}'s terminal could not be verified: desktop call refused"
+                )));
+            };
+            let others: Vec<_> =
+                programs.known.iter().filter(|p| p.pane_id != auth.pane_id).map(|p| p.program.clone()).collect();
+            (auth, target.program.clone(), others)
         };
 
         // Phase 2: lock-free OS process-tree ancestry proof (mirrors `member_link/verify.rs:155-164`).
@@ -2726,52 +2710,22 @@ impl BoardRuntime {
             }
         }
 
-        let key = PaneKey { member: member_id, task: task_id };
-        let turn_epoch = {
-            let slots = self.slots();
-            let Some(slot) = slots.get(&key) else {
-                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
-            };
-            let Some(live) = slot.live.as_ref() else {
-                return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
-            };
-            if live.pane_id != target_pane_id || pinned_pane_id.is_some_and(|p| live.pane_id != p) {
-                return Err(BoardError::Refused(format!(
-                    "{member_name}'s terminal pane changed: desktop call refused"
-                )));
-            }
-            if live.grant != grant_token || live.run_gen().is_some_and(|live_gen| live_gen != grant_run_gen) {
-                return Err(BoardError::Refused(format!(
-                    "{member_name}'s previous terminal run is gone: desktop call refused"
-                )));
-            }
-            if !live.telling.in_turn() {
-                return Err(BoardError::Refused(format!(
-                    "@{member_name} is not in an active turn: desktop call refused"
-                )));
-            }
-            let epoch = slot.desktop_turn_seq;
-            if let Some(expected_epoch) = expected_turn_epoch {
-                if epoch != expected_epoch {
-                    return Err(BoardError::Refused(format!(
-                        "@{member_name}'s turn ended before desktop call dispatched: desktop call refused"
-                    )));
-                }
-            }
-            epoch
-        };
-
-        if !self.panes.get(&target_pane_id).is_some_and(|pane| pane.snapshot().alive) {
-            return Err(BoardError::Refused(format!("{member_name}'s terminal is gone: desktop call refused")));
-        }
+        self.desktop_live_turn(
+            key,
+            grant_run_gen,
+            grant_token,
+            member_name,
+            Some(&auth.pane_id),
+            Some(auth.turn_epoch),
+        )?;
         // Re-verify the exact OS root hasn't changed since Phase 2 (mirrors `member_link/verify.rs:169-172`).
-        if self.pane_program(&target_pane_id).as_ref() != Some(&target_root) {
+        if self.pane_program(&auth.pane_id).as_ref() != Some(&target_root) {
             return Err(BoardError::NotAllowed(format!(
                 "peer ancestry for @{member_name}'s terminal changed during verification: desktop call refused"
             )));
         }
 
-        Ok(crate::desktop::board_bridge::DesktopLiveAuth { pane_id: target_pane_id, turn_epoch })
+        Ok(auth)
     }
 
     /// What a restart of this host would cut, across all its projects (`UPD-17`). Every live

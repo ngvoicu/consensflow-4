@@ -886,6 +886,9 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             buf
         }
     };
+    let mark_turn = || {
+        on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::Started).await.ok());
+    };
     match mode {
         SessionRoleMode::StatusLine | SessionRoleMode::StopFailure => {
             use cf_base::time::{Clock, SystemClock};
@@ -903,7 +906,12 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
             return;
         }
         SessionRoleMode::Guard => {
-            return print_answer(out, cf_harness::session_role::pre_tool_use_answer(&event).as_deref());
+            let answer = cf_harness::session_role::pre_tool_use_answer(&event);
+            if answer.is_none() && !run_by_a_sub_agent(env) && cf_harness::session_role::is_desktop_pre_tool_use(&event)
+            {
+                mark_turn();
+            }
+            return print_answer(out, answer.as_deref());
         }
         SessionRoleMode::Stop => {
             let answer = cf_harness::agy::stop_answer(&event);
@@ -935,7 +943,7 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
                 });
                 print_answer(out, said.as_deref());
             } else if cf_harness::session_role::is_first_invocation(&event) {
-                on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::Started).await.ok());
+                mark_turn();
             }
             return;
         }

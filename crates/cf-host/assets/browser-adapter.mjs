@@ -32,7 +32,7 @@
 //   errors).
 // - Screenshots cover sensitive fields before the capture. Pixels are otherwise unredacted.
 // - A site that refuses or challenges this browser is reported, never worked around. No action
-//   reaches a bot check.
+//   reaches a bot check, be it the whole page or a known vendor's frame in it.
 // - Layer 3 diagnostics invoke real local `lighthouse` when installed (returning `unavailable`
 //   instead of synthetic scores when absent) and real `largest-contentful-paint` entries only.
 // - Exits cleanly on stdin EOF (parent-death containment) or SIGTERM/SIGINT/SIGHUP.
@@ -124,8 +124,13 @@ const KNOWN_ACTION_KINDS = new Set([
 ]);
 /** Actions that a site could take for a person's answer to its bot check. */
 const ACTS_ON_PAGE = new Set(["click", "fill", "fillFields", "press", "upload", "download"]);
-const BOT_CHECK_TEXT =
-  "This page is a bot check. ConsensFlow does not answer it. Use request-login (MCP requestLogin) with this address so that the owner can, or use another source.";
+const BOT_CHECK_ADVICE =
+  "ConsensFlow does not answer it. Use request-login (MCP requestLogin) with this address so that the owner can, or use another source.";
+const BOT_CHECK_TEXT = `This page is a bot check. ${BOT_CHECK_ADVICE}`;
+const EMBEDDED_BOT_CHECK_TEXT = `That would go to a bot check in this page. ${BOT_CHECK_ADVICE}`;
+/** Where the frames come from that sites embed for reCAPTCHA, hCaptcha and Cloudflare Turnstile. */
+const BOT_CHECK_FRAME_RE =
+  /^https:\/\/(?:(?:www|recaptcha)\.(?:google\.com|recaptcha\.net)\/recaptcha\/|(?:[\w-]+\.)*hcaptcha\.com\/|challenges\.cloudflare\.com\/)/;
 const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 800 });
 const DEFAULT_COLOR_SCHEME = "light";
 const FILE_CHOOSER_WAIT_MS = 5000;
@@ -133,13 +138,16 @@ const DOWNLOAD_START_WAIT_MS = 6000;
 const DOWNLOAD_FINISH_WAIT_MS = 15000;
 /** How long a page may take to name its frames before a download from it is refused. */
 const DOWNLOAD_PAGE_WAIT_MS = 2000;
-/** With the three waits above this stays below the host's limit for one action (`PERFORM_TIMEOUT`). */
+/** Windows refuses to move a file that a virus scanner still reads. */
+const DOWNLOAD_MOVE_WAIT_MS = 2000;
+/** With the four waits above this stays below the host's limit for one action (`PERFORM_TIMEOUT`). */
 const DOWNLOAD_TURN_WAIT_MS = 8000;
 /** Linux allows 255 bytes, and Windows 260 characters for the whole path. */
 const MAX_DOWNLOAD_NAME_BYTES = 160;
 const MAX_DOWNLOAD_EXTENSION_BYTES = 16;
 /** How long a frame may take to say what it holds before a picture covers it whole. */
 const FRAME_ANSWER_WAIT_MS = 5000;
+const CONTROL_ANSWER_WAIT_MS = 1500;
 /** How long Chrome may take to open a tab it was asked for. */
 const NEW_TAB_WAIT_MS = 10000;
 const STRAY_CLOSE_WAIT_MS = 1000;
@@ -190,6 +198,7 @@ const POST_CLICK_REASON_MESSAGES = Object.freeze({
   single_file_only: "This control takes one file at a time; nothing was uploaded.",
   no_download: "The control was clicked but no download started.",
   download_failed: "The download started but did not finish in time; nothing was saved.",
+  download_mixed_up: "Another file with the same name was saved at that moment, so this one was not kept. Try again.",
 });
 
 const PRESS_FOCUS_REASON_MESSAGES = Object.freeze({
@@ -696,6 +705,10 @@ function makeStaleTargetResult(kind, reason, tabRef, page, st) {
     STALE_REASON_MESSAGES[safeReason],
     makeFailure(`${safeStep}: ${safeReason}`, st),
   );
+}
+
+function refuseBotCheck(why, tabRef, page, st) {
+  return makeActionFailure(tabRef, currentPageSafeUrl(page, isStanding()), why, makeFailure("bot_check", st));
 }
 
 function makePressFocusRefusal(reason, tabRef, page, st) {
@@ -1293,11 +1306,84 @@ async function closeScope(scope) {
   await closeStrays();
 }
 
-/** Classifies the main document's answer from its status and the headers bot-check vendors document. */
+/**
+ * Classifies the main document's answer from its status and the headers that Cloudflare and AWS WAF send when the
+ * whole page is their check. A check that is only a part of the page shows here in no way: see `aimsAtBotCheck`
+ * and `isBotCheckWhere`.
+ */
 function classifySiteBlock(status, headers) {
   const mitigation = String(headers["cf-mitigated"] || headers["x-amzn-waf-action"] || "").toLowerCase();
   if (mitigation === "challenge" || mitigation === "captcha") return { challenge: true };
   return status === 403 || status === 429 ? { challenge: false, status } : null;
+}
+
+/** Whether `frame`, or one around it, is a bot check that its page embeds. */
+function isInBotCheck(frame) {
+  for (let at = frame; at?.parentFrame(); at = at.parentFrame()) {
+    if (BOT_CHECK_FRAME_RE.test(at.url())) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether `action` names a control of a bot check embedded in the page, or sends keys while one has the focus.
+ * A control around a check shows only where the click would go: see `clickPrepared`.
+ */
+async function aimsAtBotCheck(action, page, st) {
+  if (!page.frames().some(isInBotCheck)) return false;
+  const targets = action.fields ?? [action];
+  const refs = targets.map((target) => target.element_ref ?? target.elementRef).filter(Boolean);
+  if (refs.length === 0) return isBotCheckWhere(page, hasFocus);
+  return (await Promise.all(refs.map((ref) => frameOfControl(ref, page, st)))).some(isInBotCheck);
+}
+
+/** Whether `isThere` holds for a bot check embedded in the page. One that does not say so counts, unless it is gone. */
+async function isBotCheckWhere(page, isThere) {
+  const checks = page.frames().filter((frame) => isInBotCheck(frame) && !isInBotCheck(frame.parentFrame()));
+  const answers = checks.map(
+    async (frame) => (await orNullWithin(CONTROL_ANSWER_WAIT_MS, isShownWhere(frame, isThere))) ?? !frame.isDetached(),
+  );
+  return (await Promise.all(answers)).some(Boolean);
+}
+
+/** Whether `isThere` holds for the element that shows `frame`, and for those that show the frames around it. */
+async function isShownWhere(frame, isThere) {
+  for (let at = frame; at.parentFrame(); at = at.parentFrame()) {
+    const shownBy = await at.frameElement();
+    const isIt = await isThere(shownBy);
+    await shownBy.dispose();
+    if (!isIt) return false;
+  }
+  return true;
+}
+
+/** Whether an element has the focus of the document it is in. */
+function hasFocus(element) {
+  return element.evaluate((el) => el.getRootNode().activeElement === el);
+}
+
+/** Whether a click at `point` of the page's view would go to an element, and not to one that covers it. */
+async function isClickedAt(element, point) {
+  const box = await element.boundingBox();
+  if (!box) return false;
+  const isOnTop = (el, { x, y }) => {
+    const { left, top } = el.getBoundingClientRect();
+    return el.getRootNode().elementFromPoint(left + x, top + y) === el;
+  };
+  return element.evaluate(isOnTop, { x: point.x - box.x, y: point.y - box.y });
+}
+
+/** The frame of an observed control. Null when the control is gone, which the action itself reports. */
+async function frameOfControl(elRef, page, st) {
+  const { entry } = resolveEntry(elRef, st);
+  if (!entry) return null;
+  const lookUp = async () => {
+    const control = await page.getByRef(entry.pwRef).elementHandle({ timeout: CONTROL_ANSWER_WAIT_MS });
+    const frame = await control.ownerFrame();
+    await control.dispose();
+    return frame;
+  };
+  return lookUp().catch(() => null);
 }
 
 function siteBlockNotice(block) {
@@ -1371,8 +1457,10 @@ async function connectStanding(pw, { endpoint, browserPid }) {
     context = null;
     await browser?.close().catch(() => {});
     if (err?.cf4Code) throw err;
-    const isRefusal = !browser && /\b403\b/.test(err?.message);
-    throw makeTypedError(isRefusal ? "connect-refused" : "connect-stale", "Chrome did not let this program in");
+    // Only these two say that Chrome is not there. After its owner's no (403), a window they closed instead of
+    // answering, or a connection that broke, Chrome still listens at this port, and does not tell it again.
+    const isGone = !browser && /ECONNREFUSED|\b404\b/.test(err?.message);
+    throw makeTypedError(isGone ? "connect-stale" : "connect-refused", "Chrome did not let this program in");
   }
 }
 
@@ -3087,9 +3175,8 @@ async function armFillGuardOnElement(loc, token) {
 }
 
 async function disarmFillGuardAcrossFrames(page, token) {
-  const frames = typeof page.frames === "function" ? page.frames() : [page];
   let result = null;
-  for (const fr of frames) {
+  for (const fr of page.frames()) {
     try {
       const snap = await fr.evaluate(
         ({ symKey, tok }) => {
@@ -3449,19 +3536,24 @@ async function preparePointerTarget(kind, elRef, tabRef, page, st) {
   return ready.ok ? { ok: true, obs, entry, ready } : refuse(ready.reason);
 }
 
-/** Clicks a prepared target at its verified point, or refuses if hovering it changed what is there. */
+/** Clicks a prepared target at its verified point, or refuses if hovering it changed what is there, or if a bot check inside it is. */
 async function clickPrepared(kind, target, tabRef, page, st, setDispatched) {
-  if (hasExplicitMouse(page)) {
+  const canUseMouse = hasExplicitMouse(page);
+  if (canUseMouse) {
     const hover = await verifyPointHoverStability(page, target.obs, target.entry, target.ready, {
       verifyOpts: POINTER_VERIFY_OPTS,
       occludedReason: "pre_dispatch_failed",
     });
     if (!hover.ok) return { ok: false, result: makeStaleTargetResult(kind, hover.reason, tabRef, page, st) };
-    setDispatched(true);
+  }
+  if (await isBotCheckWhere(page, (shownBy) => isClickedAt(shownBy, target.ready.topPoint))) {
+    return { ok: false, result: refuseBotCheck(EMBEDDED_BOT_CHECK_TEXT, tabRef, page, st) };
+  }
+  setDispatched(true);
+  if (canUseMouse) {
     await page.mouse.down();
     await page.mouse.up();
   } else {
-    setDispatched(true);
     await page.getByRef(target.entry.pwRef).click({ timeout: 2000 });
   }
   setDispatched(false);
@@ -3629,8 +3721,8 @@ function safeDownloadName(suggested) {
   return (shortName + shortExt).replace(/[.\s]+$/, "") || "download";
 }
 
-/** Waits for the file that `click` starts in an isolated browser, and saves it in `dir`. */
-async function downloadFromPage(dir, page, click) {
+/** Waits for the file that `click` starts in an isolated browser, and saves it in `downloadDir`. */
+async function downloadFromPage({ downloadDir }, page, click) {
   let download = null;
   const keep = (started) => (download ??= started);
   page.on("download", keep);
@@ -3642,7 +3734,7 @@ async function downloadFromPage(dir, page, click) {
     page.off("download", keep);
   }
   const fileName = safeDownloadName(download.suggestedFilename());
-  const saving = download.saveAs(path.join(dir, fileName)).then(() => true);
+  const saving = download.saveAs(path.join(downloadDir, fileName)).then(() => true);
   const saved = await orNullWithin(DOWNLOAD_FINISH_WAIT_MS, saving);
   await (saved ? download.delete() : download.cancel()).catch(() => {});
   return saved ? { fileName } : { failure: "download_failed" };
@@ -3678,13 +3770,13 @@ const downloadMutex = oneAtATime();
  * folder for everybody, so agents borrow it one at a time, and only for as long as it takes. Whoever
  * would wait too long for their turn clicks nothing: the host would have given up on them by then.
  */
-async function downloadInto(dir, page, click) {
+async function downloadInto(folders, page, click) {
   let isTheirTurn = false;
   let hasLeft = false;
   const turn = downloadMutex(async () => {
     if (hasLeft) return null;
     isTheirTurn = true;
-    return borrowDownloadFolder(dir, page, click);
+    return borrowDownloadFolder(folders, page, click);
   });
   await orNullWithin(DOWNLOAD_TURN_WAIT_MS, turn);
   if (isTheirTurn) return turn;
@@ -3692,11 +3784,41 @@ async function downloadInto(dir, page, click) {
   return { notClicked: "another_download" };
 }
 
-/** Saves the file in `dir`. It counts only with proof that this page, or one it opened, started it and that Chrome finished it. */
-async function borrowDownloadFolder(dir, page, click) {
+/** Whether both paths lead to one file. The disk decides: most take `A.csv` and `a.csv` for the same name. */
+function isSameFile(one, other) {
+  const [a, b] = [one, other].map(fileAt);
+  return Boolean(a && b) && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Null when there is none, as for a name too long for the disk: Chrome cancels such a download, and shortens nothing. */
+function fileAt(at) {
+  try {
+    return fs.statSync(at, { bigint: true });
+  } catch {
+    return null;
+  }
+}
+
+function tryToMove(from, to) {
+  try {
+    fs.renameSync(from, to);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lets Chrome save in `incomingDir`, and moves the file to `downloadDir`, which is new and empty. It counts only with
+ * proof that this page, or one it opened, started it and that Chrome finished it. Whatever else Chrome saves in that
+ * moment stays where it is: it is somebody else's, most likely the owner's, and Chrome's own list leads them to it.
+ */
+async function borrowDownloadFolder({ incomingDir, downloadDir }, page, click) {
   const session = await browser.newBrowserCDPSession();
   let frames = null;
   let file = null;
+  let isLent = true;
+  const namesOfOthers = [];
   try {
     frames = await context.newCDPSession(page);
     const watching = frames.send("Page.enable").then(() => true);
@@ -3711,27 +3833,31 @@ async function borrowDownloadFolder(dir, page, click) {
     session.on("Target.targetCreated", ({ targetInfo }) => {
       if (ours.has(targetInfo.openerId)) ours.add(targetInfo.targetId);
     });
-    session.on("Browser.downloadWillBegin", ({ frameId, guid }) => {
+    session.on("Browser.downloadWillBegin", ({ frameId, guid, suggestedFilename }) => {
       if (!file && ours.has(frameId)) file = { guid, state: "inProgress" };
+      else if (isLent && !ours.has(frameId)) namesOfOthers.push(suggestedFilename);
     });
     session.on("Browser.downloadProgress", ({ guid, state, filePath }) => {
       if (guid === file?.guid) Object.assign(file, { state, path: filePath });
     });
     await session.send("Target.setDiscoverTargets", { discover: true });
-    await session.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dir, eventsEnabled: true });
+    await session.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: incomingDir, eventsEnabled: true });
     const clicked = await click();
     if (!clicked.ok) return { refusal: clicked.result };
     if (!(await until(() => file, DOWNLOAD_START_WAIT_MS))) return { failure: "no_download" };
     // This file keeps its folder. The owner's next one goes to theirs again.
     await session.send("Browser.setDownloadBehavior", { behavior: "default", eventsEnabled: true });
+    isLent = false;
     if (!(await until(() => file.state !== "inProgress", DOWNLOAD_FINISH_WAIT_MS))) {
       await session.send("Browser.cancelDownload", { guid: file.guid }).catch(() => {});
     }
     if (file.state !== "completed" || !file.path) return { failure: "download_failed" };
-    const saved = path.basename(file.path);
+    const saved = path.join(incomingDir, path.basename(file.path));
+    // Chrome writes two files of one name over each other, and says that both are complete.
+    if (namesOfOthers.some((name) => isSameFile(path.join(incomingDir, name), saved))) return { failure: "download_mixed_up" };
     const fileName = safeDownloadName(saved);
-    if (fileName !== saved) fs.renameSync(path.join(dir, saved), path.join(dir, fileName));
-    return { fileName };
+    const isMoved = await until(() => tryToMove(saved, path.join(downloadDir, fileName)), DOWNLOAD_MOVE_WAIT_MS);
+    return isMoved ? { fileName } : { failure: "download_failed" };
   } finally {
     await session.send("Browser.setDownloadBehavior", { behavior: "default" }).catch(() => {});
     letGoOf(session);
@@ -3739,14 +3865,14 @@ async function borrowDownloadFolder(dir, page, click) {
   }
 }
 
-async function handleDownload(action, tabRef, page, st, isAuth, setDispatched, downloadDir) {
+async function handleDownload(action, tabRef, page, st, isAuth, setDispatched, folders) {
   const elRef = action.element_ref ?? action.elementRef;
   const click = async () => {
     const target = await preparePointerTarget("download", elRef, tabRef, page, st);
     return target.ok ? clickPrepared("download", target, tabRef, page, st, setDispatched) : target;
   };
   const save = isStanding() ? downloadInto : downloadFromPage;
-  const { notClicked, refusal, failure, fileName } = await save(downloadDir, page, click);
+  const { notClicked, refusal, failure, fileName } = await save(folders, page, click);
   if (notClicked) return { done: true, result: makeStaleTargetResult("download", notClicked, tabRef, page, st) };
   if (refusal) return { done: true, result: refusal };
   recordChange(st, isAuth, `downloaded from ${elRef}`);
@@ -4233,8 +4359,11 @@ async function handlePerform(params) {
   const { tabRef, page } = await ensureActivePage(scope);
   const st = tabState.get(tabRef);
   await st.prepared;
-  if (st.siteBlock?.challenge && ACTS_ON_PAGE.has(kind)) {
-    return makeActionFailure(tabRef, currentPageSafeUrl(page, isAuth), BOT_CHECK_TEXT, makeFailure("bot_check", st));
+  if (ACTS_ON_PAGE.has(kind)) {
+    const isWholePage = Boolean(st.siteBlock?.challenge);
+    if (isWholePage || (await aimsAtBotCheck(action, page, st))) {
+      return refuseBotCheck(isWholePage ? BOT_CHECK_TEXT : EMBEDDED_BOT_CHECK_TEXT, tabRef, page, st);
+    }
   }
   let dispatched = false;
   const setDispatched = (v) => {
@@ -4266,7 +4395,7 @@ async function handlePerform(params) {
         outcome = await handleUpload(action, tabRef, page, st, isAuth, setDispatched);
         break;
       case "download":
-        outcome = await handleDownload(action, tabRef, page, st, isAuth, setDispatched, params.downloadDir);
+        outcome = await handleDownload(action, tabRef, page, st, isAuth, setDispatched, params);
         break;
       case "fill":
         outcome = await handleFill(action, tabRef, page, st, isAuth, setDispatched);

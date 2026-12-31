@@ -44,8 +44,8 @@ impl BoardRuntime {
         let Caller::Member(member) = caller else { return };
         let opened = match call {
             BoardCall::PromptOpen => true,
-            // Only --mid-turn sends Started without a session. A session can start or
-            // compact at the prompt without the agent beginning another turn.
+            // --mid-turn and the desktop guard send Started without a session.
+            // A session can start or compact without the agent beginning another turn.
             BoardCall::Started if session.is_none() => false,
             BoardCall::MidTurnCheck
             | BoardCall::TeamNews { compacted: false, starts: false, ends: false, told: None }
@@ -54,9 +54,12 @@ impl BoardRuntime {
             _ => return,
         };
         let key = self.key_of_caller(member);
+        // PromptOpen is a read-only call, so dispatch holds no turn lock. Fence
+        // desktop access under that lock, as for a turn ended by a status report.
+        let turn = opened.then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let mut slots = self.slots();
-        let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut());
-        let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) else { return };
+        let Some(slot) = slots.get_mut(&key) else { return };
+        let Some(live) = slot.live.as_mut().filter(|live| Some(live.grant.as_str()) == pass) else { return };
         if opened {
             if !live.telling.prompt_opened(self.uptime_ms().as_u64()) {
                 return;
@@ -64,12 +67,21 @@ impl BoardRuntime {
             // Preserve the receipt for recovery before either delivery or a new turn
             // retires the replay. A notification can start a turn without a board line.
             live.read_before_prompt = live.read_in_reported_turn();
-        } else if !live.telling.turn_began() {
-            return;
-        } else if live.early_read.is_none() {
-            live.read_this_turn = None;
+        } else {
+            if !live.telling.turn_began() {
+                return;
+            }
+            slot.desktop_turn_seq = slot.desktop_turn_seq.wrapping_add(1);
+            if live.early_read.is_none() {
+                live.read_this_turn = None;
+            }
         }
         drop(slots);
+        let rev = opened.then(|| self.desktop.fence_member(key.member, key.task, "turn ended"));
+        drop(turn);
+        if let Some(rev) = rev {
+            let _ = rev.wait_sync(Some(&self.rt));
+        }
         self.announce(member.id);
     }
 

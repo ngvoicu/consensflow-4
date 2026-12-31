@@ -585,6 +585,12 @@ impl Harness for Codex {
         Some(env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("config.toml"))
     }
 
+    /// Starting a fresh thread with `/new` (or `/clear`) leaves Codex at an open prompt in `Idle`
+    /// without emitting a status transition or hook until the next message is sent.
+    fn no_screen_commands(&self) -> &'static [&'static str] {
+        &["/new", "/clear"]
+    }
+
     /// Its rollouts, a file each in the folder of the day its thread began; whose a thread is,
     /// by the folder its first line (`session_meta`) says it runs in. A child agent's is none.
     fn session_scan(&self) -> Option<crate::scan::SessionScan> {

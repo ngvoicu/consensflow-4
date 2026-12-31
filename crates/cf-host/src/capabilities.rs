@@ -494,6 +494,7 @@ fn collect_host_scan(
     let mut runtime_identity = browser_runtime.clone();
     if runtime_identity.state == BrowserRuntimeState::Ready {
         runtime_identity.can_auto_provision = false;
+        runtime_identity.manual_prerequisite = None;
         runtime_identity.detail = None;
     }
     fp_parts.push(("browser_runtime_status", format!("{runtime_identity:?}")));
@@ -2093,8 +2094,8 @@ done
         assert_eq!(row_of(&after_restart, "claude", CapabilityKind::BrowserUse).state, HarnessCapabilityState::Enabled);
     }
 
-    /// Keep a separate log of feature-list invocations. On a rejection only
-    /// memory_tool is unsupported, so the other flags should survive.
+    /// Count only flagged feature-list probes. The unflagged control succeeds.
+    /// Only memory_tool is rejected, so the other flags should survive.
     #[cfg(unix)]
     fn codex_for_launch(bin: &Path, combined: ProbeOutcome, record: &str) {
         let probe = match combined {
@@ -2108,6 +2109,7 @@ done
             &format!(
                 r#"#!/bin/sh
 case "$*" in
+    "features list") exit 0 ;;
     *" features list")
         printf '%s\n' "$*" >> "$0.probes"
         {probe}

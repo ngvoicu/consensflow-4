@@ -79,6 +79,17 @@ impl Stub {
         log.lines().map(str::to_owned).collect()
     }
 
+    /// The files in the browser's folder `name`, and what each one holds.
+    fn files_in(&self, name: &str) -> Vec<(String, String)> {
+        let dirs = std::fs::read_dir(self.home.path().join("browser").join(name)).unwrap();
+        let files = dirs.flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap());
+        let named = files.map(|file| {
+            let file = file.unwrap();
+            (file.file_name().into_string().unwrap(), std::fs::read_to_string(file.path()).unwrap())
+        });
+        named.collect()
+    }
+
     /// Where Chrome was told to save files.
     fn folder_changes(&self) -> Vec<String> {
         self.log().into_iter().filter(|line| line.starts_with("downloads")).collect()
@@ -170,9 +181,11 @@ fn the_adapter_connects_as_told_and_says_why_it_could_not() {
     assert_eq!(stub.log(), [connected.as_str(), "let go"]);
 
     let refusal = |chrome: &str| connect_adapter(&stub.engine, &stub.env, chrome).err().unwrap();
-    assert!(matches!(refusal("refuses"), BrowserEngineError::Refused(_)), "its owner did not allow it");
-    for chrome in ["is-gone", "4243-is-another-program"] {
-        assert!(!matches!(refusal(chrome), BrowserEngineError::Refused(_)), "{chrome}: nobody was asked");
+    for chrome in ["is-gone", "listens-nowhere", "4243-is-another-program"] {
+        assert!(matches!(refusal(chrome), BrowserEngineError::NotListening(_)), "{chrome}: nobody was asked");
+    }
+    for chrome in ["refuses", "4242-hangs-up", "4242-breaks-off"] {
+        assert!(matches!(refusal(chrome), BrowserEngineError::Refused(_)), "{chrome}: Chrome is still there");
     }
 }
 
@@ -457,6 +470,7 @@ fn a_download_without_a_file_of_its_own_gives_the_folder_back_to_the_owner() {
     for (how, says) in [
         ("closes-in-that-moment", "authenticated browser action failed"),
         ("only-owner-downloads", "no download started"),
+        ("owner-downloads-the-same-name", "Another file with the same name"),
         ("breaks-off", "did not finish"),
         ("click-fails", "download"),
     ] {
@@ -467,12 +481,84 @@ fn a_download_without_a_file_of_its_own_gives_the_folder_back_to_the_owner() {
         assert_eq!(stub.folder_changes().last().map(String::as_str), Some("downloads default"), "{how}");
     }
     let _ = session.close(5_000);
-    let kept: Vec<_> = std::fs::read_dir(stub.home.path().join("browser/downloads"))
-        .unwrap()
-        .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
-        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
-        .collect();
-    assert_eq!(kept, ["the owner's"], "a file the owner started in that moment stays");
+    assert_eq!(stub.files_in("downloads"), []);
+}
+
+/// Agents may upload everything in the folder of their downloads, and old files there are removed.
+#[test]
+fn what_the_owner_downloads_at_that_moment_stays_whole_and_away_from_agents() {
+    let Some(stub) = Stub::new() else { return };
+    let (session, _events) = stub.connect("4242");
+    let shortened = format!("{}.csv", "a".repeat(156));
+    let ways = [
+        ("owner-downloads", "report.csv", Some("private.csv")),
+        ("owner-downloads-a-long-name", &shortened, Some(&shortened)),
+        ("owner-downloads-a-name-too-long-for-the-disk", "report.csv", None),
+    ];
+    for (how, name, of_the_owner) in ways {
+        let address = format!("https://a.test/{how}");
+        let page = act(&session, 1, open(&address));
+        let saved = act(&session, 1, BrowserAction::Download { element_ref: link_in(&page) }).download.unwrap();
+        assert_eq!((saved.file_name.as_str(), std::fs::read_to_string(&saved.path).unwrap()), (name, address.clone()));
+
+        assert_eq!(stub.files_in("downloads"), [(name.to_owned(), address)], "{how}");
+        let of_the_owner: Vec<_> =
+            of_the_owner.map(|name| (name.to_owned(), "the owner's".to_owned())).into_iter().collect();
+        assert_eq!(stub.files_in("incoming"), of_the_owner, "{how}");
+        for folder in ["downloads", "incoming"] {
+            std::fs::remove_dir_all(stub.home.path().join("browser").join(folder)).unwrap();
+        }
+    }
+    let _ = session.close(5_000);
+}
+
+/// Sites put them into ordinary pages, whose own controls agents go on using.
+#[test]
+fn a_bot_check_inside_a_page_is_left_to_the_owner_too() {
+    let Some(stub) = Stub::new() else { return };
+    let (standing, _events) = stub.connect("4242");
+    let isolated = stub.engine.start(isolated_launch("stub")).unwrap();
+    for session in [&standing as &dyn OwnedBrowserSession, isolated.as_ref()] {
+        let step = |action: &BrowserAction| {
+            let result = session.perform_in_scope(0, action).unwrap();
+            result.failure.map(|failure| (failure.failing_step, result.observation))
+        };
+        let page = act(session, 0, open("https://a.test/link-in-the-captcha"));
+        assert!(!page.observation.contains("Blocked"), "{}", page.observation);
+        let link = link_in(&page);
+        for action in [
+            BrowserAction::Click { element_ref: link.clone() },
+            BrowserAction::Press { key: "Space".to_owned(), element_ref: Some(link.clone()) },
+            BrowserAction::Fill { element_ref: link.clone(), value: "x".to_owned() },
+            BrowserAction::Upload { element_ref: link.clone(), paths: vec!["/etc/hosts".to_owned()] },
+            BrowserAction::Download { element_ref: link },
+        ] {
+            let (failed, says) = step(&action).unwrap();
+            assert_eq!(failed, "bot_check", "{action:?}");
+            assert!(says.contains("go to a bot check in this page") && says.contains("request-login"), "{says}");
+        }
+        assert_eq!(step(&press("Tab")), None, "the focus is outside of it");
+
+        // Its page is not a check: only keys that would go into one are refused there.
+        let page = act(session, 0, open("https://a.test/captcha-with-the-focus/downloads-nothing"));
+        act(session, 0, BrowserAction::Click { element_ref: link_in(&page) });
+        assert_eq!(step(&press("a")).unwrap().0, "bot_check");
+
+        // A link that has one inside it, where the click would go.
+        let page = act(session, 0, open("https://a.test/link-around-the-captcha"));
+        let link = link_in(&page);
+        for action in [
+            BrowserAction::Click { element_ref: link.clone() },
+            BrowserAction::Upload { element_ref: link.clone(), paths: vec!["/etc/hosts".to_owned()] },
+            BrowserAction::Download { element_ref: link },
+        ] {
+            assert_eq!(step(&action).unwrap().0, "bot_check", "{action:?}");
+        }
+        // One that something covers, like a cookie notice, gets no click.
+        let page = act(session, 0, open("https://a.test/link-around-the-captcha-under-a-cover/downloads-nothing"));
+        act(session, 0, BrowserAction::Click { element_ref: link_in(&page) });
+        let _ = session.close(5_000);
+    }
 }
 
 #[test]

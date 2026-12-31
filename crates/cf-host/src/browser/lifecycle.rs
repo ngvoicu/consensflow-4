@@ -28,6 +28,10 @@ const PAUSE_FOR_AGENT: Duration = Duration::from_secs(60);
 pub(super) const PAUSE_FOR_OWNER: Duration = Duration::from_secs(5 * 60);
 const TRANSITION_RETRY: Duration = Duration::from_millis(20);
 
+const PAGE_NOT_OPENED: &str = "The sign-in page could not be opened. Choose Show browser to try again.";
+const DESKTOP_IN_USE: &str =
+    "An agent is using the desktop, so the sign-in page was not opened. Choose Show browser to try again.";
+
 pub(super) const NO_BROWSER_FOR_AGENTS: &str = "This host has no browser for signed-in pages yet. Its owner sees what to install. Use isolated browsing meanwhile.";
 
 #[derive(Clone, Copy)]
@@ -179,13 +183,12 @@ impl BrowserCore {
         self.auth.pause_desktop_until(self.now_ms().saturating_add(pause_ms));
     }
 
-    /// Pauses desktop agents for something the owner is doing right now. One that does not stop in
-    /// time changes nothing for the owner.
-    pub(super) fn pause_desktop(&self, transition: &mut AuthTransition<'_>, pause: Duration) {
+    /// Pauses desktop agents for something the owner is doing right now. `false` when one still works,
+    /// here or in another CF4 home. That matters before CF4 puts a page in front. It changes nothing
+    /// for what the owner sees already.
+    pub(super) fn pause_desktop(&self, transition: &mut AuthTransition<'_>, pause: Duration) -> bool {
         self.pause_desktop_for(pause);
-        if self.auth.protects(self.now_ms()) {
-            self.interrupt_desktop_before_login(transition);
-        }
+        !self.auth.protects(self.now_ms()) || self.interrupt_desktop_before_login(transition)
     }
 
     fn retry_pending_cleanup(&self) -> Result<(), OpenRefused> {
@@ -266,8 +269,11 @@ impl BrowserCore {
             }
             StandingEvent::Connected => {
                 let connected = self.auth.connected(generation, now_ms).is_some();
-                if connected && self.auth.front().is_some() {
-                    self.pause_desktop(&mut transition, PAUSE_FOR_AGENT);
+                if let Some(front) = self.auth.front().filter(|_| connected) {
+                    // The owner may have taken longer to allow this than desktop agents wait.
+                    if !self.pause_desktop(&mut transition, PAUSE_FOR_AGENT) {
+                        self.give_up_front(&front, DESKTOP_IN_USE);
+                    }
                 }
                 drop(transition);
                 if connected {
@@ -321,19 +327,24 @@ impl BrowserCore {
             other => other,
         };
         if let Some(front) = front {
-            let error = match session.show_owner_tab(front.key(), front.url()) {
-                Ok(()) => None,
+            match session.show_owner_tab(front.key(), front.url()) {
+                Ok(()) => self.auth.set_login_request_open_error_by_id(front.key(), None, self.now_ms()),
                 // The browser reports its end, or the loss of its connection, by itself.
                 Err(BrowserEngineError::SessionClosed(_) | BrowserEngineError::Cancelled(_)) => return,
                 Err(_) => {
-                    self.auth.clear_front(front.key());
+                    self.give_up_front(&front, PAGE_NOT_OPENED);
                     drop(self.auth_transition());
-                    Some("The sign-in page could not be opened. Choose Show browser to try again.".to_owned())
                 }
-            };
-            self.auth.set_login_request_open_error_by_id(front.key(), error, self.now_ms());
+            }
         }
         self.release_finished_front();
+    }
+
+    /// Keeps `front` in front no more, because of `why`. Its sign-in request says so, and waits for
+    /// its owner to choose Show browser. Desktop agents go on when the next transition ends.
+    fn give_up_front(&self, front: &Front, why: &str) {
+        self.auth.clear_front(front.key());
+        self.auth.set_login_request_open_error_by_id(front.key(), Some(why.to_owned()), self.now_ms());
     }
 
     /// Stops keeping a page in front whose sign-in request is over, and lets desktop agents go on.

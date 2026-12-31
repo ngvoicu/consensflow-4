@@ -213,6 +213,12 @@ impl Harness for Agy {
         }
     }
 
+    /// Clearing or starting a fresh conversation leaves agy at an open prompt in `Idle` without
+    /// emitting a status transition or `SessionStart` hook.
+    fn no_screen_commands(&self) -> &'static [&'static str] {
+        &["/clear", "/new"]
+    }
+
     /// `--model`, `--effort` (`agy --help`).
     /// agy 1.5.28 and later give the conversation's title, which stays as it is, as the line of
     /// their OSC 7501 `working` status (`BUC-04`): it says nothing of what agy is doing.

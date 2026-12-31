@@ -115,12 +115,22 @@ pub(crate) fn accepts_flags(env: &Env, path: &Path, args: &[&str]) -> ProbeOutco
     if let Some(probe) = probes().iter().find(|probe| same(probe) && probe.at.elapsed() < PROBE_KEPT) {
         return probe.outcome;
     }
-    let Ok(Some(code)) = crate::quota::program_at(env, path).args(args.iter().copied()).ended_within(PROBE_BOUND)
-    else {
-        // A timeout or spawn failure says nothing about flag support. Retry on the next launch.
-        return ProbeOutcome::Unknown;
+    let exit_code = |args: &[&str]| {
+        crate::quota::program_at(env, path).args(args.iter().copied()).ended_within(PROBE_BOUND).ok().flatten()
     };
-    let outcome = if code == 0 { ProbeOutcome::Supported } else { ProbeOutcome::Unsupported };
+    let outcome = match exit_code(args) {
+        Some(0) => ProbeOutcome::Supported,
+        Some(code) if code > 0 => {
+            // A broken Codex config can reject every invocation. Confirm a rejection
+            // against a fresh unflagged run before dropping any blind launch protection.
+            if matches!(args, [_, .., "features", "list"]) && exit_code(&["features", "list"]) != Some(0) {
+                return ProbeOutcome::Unknown;
+            }
+            ProbeOutcome::Unsupported
+        }
+        // A signal, timeout or spawn failure says nothing about support. Ask again next launch.
+        _ => return ProbeOutcome::Unknown,
+    };
     let mut probes = probes();
     probes.retain(|probe| !same(probe) && probe.at.elapsed() < PROBE_KEPT);
     probes.push(Probe {
@@ -162,17 +172,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_signal_or_broken_configuration_cannot_establish_codex_flag_support() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
+        let args = ["--disable", "memories", "features", "list"];
+        for (name, script) in [("signal", r#"[ "$*" = "features list" ] || kill -TERM $$"#), ("config", "exit 1")] {
+            let program = tmp.path().join(name);
+            install_probe(&program, script);
+            assert_eq!(accepts_flags(&env, &program, &args), Unknown, "{name}");
+            install_probe(&program, "exit 0");
+            assert_eq!(accepts_flags(&env, &program, &args), Supported, "should retry {name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn codex_feature_probes_cache_each_spelling_separately() {
         let tmp = tempfile::tempdir().unwrap();
         let env = Env::from_pairs([("PATH", "/usr/bin:/bin")]);
         let program = tmp.path().join("codex");
-        install_probe(&program, r#"[ "$*" = '--disable memories features list' ]"#);
+        install_probe(&program, r#"[ "$*" = 'features list' ] || [ "$*" = '--disable memories features list' ]"#);
         let accepts = |feature| accepts_flags(&env, &program, &["--disable", feature, "features", "list"]);
         assert_eq!(accepts("memories"), Supported);
         assert_eq!(accepts("memory_tool"), Unsupported);
-        install_probe(&program, r#"[ "$*" != '--disable memories features list' ]"#);
+        // A successful control on the last probe cannot vouch for a later configuration.
+        install_probe(&program, "exit 1");
         assert_eq!(accepts("memories"), Supported);
         assert_eq!(accepts("memory_tool"), Unsupported);
+        assert_eq!(accepts("external_agent_memory_import"), Unknown);
+        install_probe(&program, "exit 0");
         assert_eq!(accepts("external_agent_memory_import"), Supported);
     }
 

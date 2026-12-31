@@ -27,6 +27,9 @@ use super::BrowserShutdownState;
 /// Filename of the non-secret host-restart recovery manifest under `<browser_root>/`.
 pub const OWNED_PROCESSES_FILE: &str = "owned-processes.json";
 
+/// How long a browser that a crashed host left running gets to quit by itself.
+const LEFT_BROWSER_QUIT_WAIT: Duration = Duration::from_secs(2);
+
 /// Global serialization lock protecting atomic updates to `owned-processes.json` files.
 fn manifest_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -465,15 +468,20 @@ pub fn graceful_close_tracked_child(tracked: &mut TrackedChild, until: Instant) 
         return;
     }
     if let Some(id) = tracked.identity.as_ref() {
-        #[cfg(unix)]
-        let _ = send_signal_to_same_process(id, false);
-        #[cfg(windows)]
-        if let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) {
-            let _ = windows_post_wm_close_for_pid(live.pid);
-        }
+        ask_to_quit(id);
     }
     while is_tracked_child_running(tracked) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Asks this one process to quit, and none of its helpers.
+fn ask_to_quit(id: &cf_process::identity::Identity) {
+    #[cfg(unix)]
+    let _ = send_signal_to_same_process(id, false);
+    #[cfg(windows)]
+    if let Some(live) = live_same_process(id.pid, Some(id.unique), Some(id.version)) {
+        let _ = windows_post_wm_close_for_pid(live.pid);
     }
 }
 
@@ -841,6 +849,11 @@ where
             // Verified kernel-process identity matching works even when `boot_id` is absent
             // (and refreshes macOS post-`exec` `idversion` when `unique` matches).
             if let Some(live) = live_same_process(rec.pid, Some(unique), Some(version)) {
+                if rec.kind == OwnedProcessKind::StandingBrowser {
+                    // Its helpers write its cookies, so they may not end before it has asked them to.
+                    ask_to_quit(&live);
+                    wait_until_gone(rec.pid, unique, version, LEFT_BROWSER_QUIT_WAIT);
+                }
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let tree_res = if let Some(started) = rec.started_at.as_ref().filter(|s| !s.is_empty()) {
                     let root = cf_process::tree::Root {

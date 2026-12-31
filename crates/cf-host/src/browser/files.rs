@@ -10,6 +10,9 @@ use super::process::ensure_private_dir;
 use super::sanitize::verify_path_under_root;
 
 const DOWNLOADS_DIR: &str = "downloads";
+/// Where Chrome saves while an agent has its one download folder. What its owner downloads in that
+/// moment lands here too. It is theirs: no agent may upload it, and nothing here removes it.
+const INCOMING_DIR: &str = "incoming";
 /// How long a downloaded file is kept. It outlives its browser session, so a teammate can still
 /// read it.
 const DOWNLOAD_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -73,19 +76,43 @@ fn folder_id(folder: &Path) -> std::io::Result<(u64, u64)> {
     Ok((u64::from(info.dwVolumeSerialNumber), number))
 }
 
-/// Where downloads are kept. Refused when it is a link, which would lead outside the browser's
-/// folder to files that are not ours to delete.
+/// Where downloads are kept.
 fn downloads_dir(browser_root: &Path) -> Result<PathBuf, String> {
-    let dir = browser_root.join(DOWNLOADS_DIR);
+    folder_in(browser_root, DOWNLOADS_DIR)
+}
+
+/// The browser's folder `name`. Refused when it is a link, which would lead outside to files that
+/// are not ours to delete.
+fn folder_in(browser_root: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = browser_root.join(name);
     verify_path_under_root(browser_root, &dir)?;
     Ok(dir)
 }
 
-/// A new private folder for one download, so that no file ever replaces another.
-pub(super) fn create_download_dir(browser_root: &Path) -> Result<PathBuf, String> {
-    let dir = downloads_dir(browser_root)?.join(uuid::Uuid::new_v4().simple().to_string());
-    ensure_private_dir(&dir).map_err(|err| format!("failed to create a download folder: {err}"))?;
-    Ok(dir)
+/// The folders of one download, both new and private, so that no file ever replaces another.
+pub(super) struct DownloadDirs {
+    /// Where the owner's Chrome saves until the file is proven to be the agent's.
+    pub incoming: PathBuf,
+    /// Where the agent finds it.
+    pub kept: PathBuf,
+}
+
+impl DownloadDirs {
+    pub(super) fn create(browser_root: &Path) -> Result<Self, String> {
+        let create_in = |parent: &str| {
+            let dir = folder_in(browser_root, parent)?.join(uuid::Uuid::new_v4().simple().to_string());
+            ensure_private_dir(&dir).map_err(|err| format!("failed to create a download folder: {err}"))?;
+            Ok::<_, String>(dir)
+        };
+        Ok(Self { incoming: create_in(INCOMING_DIR)?, kept: create_in(DOWNLOADS_DIR)? })
+    }
+
+    /// Removes the folders that stayed empty.
+    pub(super) fn remove_empty(&self) {
+        for dir in [&self.incoming, &self.kept] {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 }
 
 /// The file the browser saved as `file_name` in `dir`, or nothing when it is not one this host
@@ -143,12 +170,13 @@ mod tests {
         let report = write(home.path().join("report.csv"));
         let cookies = write(root.join("host-profile").join("Cookies"));
         let downloaded = write(root.join(DOWNLOADS_DIR).join("CANARY.csv"));
+        let of_the_owner = write(DownloadDirs::create(&root).unwrap().incoming.join("private.csv"));
 
         let whole = readable_upload_paths(&[report.clone(), downloaded], &root).unwrap();
         assert_eq!(whole[0], text(Path::new(&report).canonicalize().unwrap()));
         assert_eq!(whole.len(), 2);
 
-        for bad in [text(home.path().join("CANARY-missing")), text(home.path().to_path_buf()), cookies] {
+        for bad in [text(home.path().join("CANARY-missing")), text(home.path().to_path_buf()), cookies, of_the_owner] {
             let why = readable_upload_paths(&[report.clone(), bad.clone()], &root).unwrap_err();
             assert!(why.starts_with("path[1]") && !why.contains("CANARY") && !why.contains(&bad), "{why}");
         }
@@ -164,7 +192,7 @@ mod tests {
     #[test]
     fn a_download_is_reported_only_when_it_is_the_file_that_was_asked_for() {
         let root = tempfile::tempdir().unwrap();
-        let dir = create_download_dir(root.path()).unwrap();
+        let dir = DownloadDirs::create(root.path()).unwrap().kept;
         std::fs::write(dir.join("report.csv"), b"a,b").unwrap();
         let saved = saved_download(&dir, "report.csv").unwrap();
         assert_eq!((saved.file_name.as_str(), saved.size_bytes), ("report.csv", 3));
@@ -199,15 +227,31 @@ mod tests {
     }
 
     #[test]
-    fn only_old_downloads_are_pruned() {
+    fn only_old_downloads_of_agents_are_pruned() {
         let root = tempfile::tempdir().unwrap();
         prune_downloads(root.path());
-        let (old, recent) = (create_download_dir(root.path()).unwrap(), create_download_dir(root.path()).unwrap());
-        let long_ago = recent.metadata().unwrap().modified().unwrap() - DOWNLOAD_KEPT_FOR - Duration::from_secs(60);
-        set_dir_modified(&old, long_ago);
+        let [old, recent] = [(); 2].map(|()| DownloadDirs::create(root.path()).unwrap());
+        let now = recent.kept.metadata().unwrap().modified().unwrap();
+        for dir in [&old.kept, &old.incoming] {
+            std::fs::write(dir.join("report.csv"), b"a,b").unwrap();
+            set_dir_modified(dir, now - DOWNLOAD_KEPT_FOR - Duration::from_secs(60));
+        }
         prune_downloads(root.path());
-        assert!(!old.exists() && recent.exists());
+        assert!(!old.kept.exists() && recent.kept.exists());
+        clear_downloads(root.path()).unwrap();
+        assert!(!recent.kept.exists());
+        assert!(old.incoming.join("report.csv").is_file(), "it is the owner's");
     }
+
+    #[test]
+    fn only_empty_folders_of_a_download_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = DownloadDirs::create(root.path()).unwrap();
+        std::fs::write(dirs.incoming.join("private.csv"), b"a,b").unwrap();
+        dirs.remove_empty();
+        assert!(!dirs.kept.exists() && dirs.incoming.join("private.csv").is_file());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_private_folder_is_known_by_its_other_name_too() {
@@ -240,7 +284,7 @@ mod tests {
         std::os::unix::fs::symlink(&own, root.join(DOWNLOADS_DIR)).unwrap();
 
         prune_downloads(&root);
-        assert!(clear_downloads(&root).is_err() && create_download_dir(&root).is_err());
+        assert!(clear_downloads(&root).is_err() && DownloadDirs::create(&root).is_err());
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1, "nothing is added or removed");
     }
 }

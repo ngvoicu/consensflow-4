@@ -76,19 +76,22 @@ fn a_host_killed_outright_takes_its_terminals_with_it_and_not_a_command_in_a_ses
     assert!(is_running(command));
 }
 
+#[cfg(target_os = "macos")]
+fn recorded_processes(scene: &Scene, member: &str) -> Vec<cf_ledger::SeenProcess> {
+    let store = store_of(scene);
+    let project = store.projects().unwrap().remove(0);
+    let member = store.member_by_name(project.id, member).unwrap().unwrap();
+    store.member_processes(member.id).unwrap()
+}
+
 /// The processes running now that the scene's store says are of a member's terminals: by
 /// what was written down while they lived and by the rule the host itself goes by, as a
 /// host that comes later finds them.
 #[cfg(target_os = "macos")]
 fn running_and_written_down_as(scene: &Scene, member: &str) -> Vec<u32> {
     use cf_process::identity;
-    let store = store_of(scene);
-    let project = store.projects().unwrap().remove(0);
-    let member = store.member_by_name(project.id, member).unwrap().unwrap();
     let boot = identity::boot().unwrap();
-    let seen: Vec<identity::Seen> = store
-        .member_processes(member.id)
-        .unwrap()
+    let seen: Vec<identity::Seen> = recorded_processes(scene, member)
         .into_iter()
         .filter(|row| row.boot == boot)
         .map(|row| identity::Seen { unique: row.unique, version: row.version })
@@ -158,13 +161,18 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     assert!(is_running(command) && is_running(stranger));
 }
 
-/// Whether the store holds a process of this number as one of a member's terminals'.
+/// A macOS exec changes the version without changing the pid. Wait for the
+/// host to record the program now running, even if it already saw its shell.
 #[cfg(target_os = "macos")]
 fn is_written_down_as(scene: &Scene, member: &str, pid: u32) -> bool {
-    let store = store_of(scene);
-    let project = store.projects().unwrap().remove(0);
-    let member = store.member_by_name(project.id, member).unwrap().unwrap();
-    store.member_processes(member.id).unwrap().iter().any(|row| row.pid == pid)
+    let Some(now) = cf_process::identity::of(pid) else { return false };
+    recorded_processes(scene, member).iter().any(|row| row.pid == pid && row.version == now.version)
+}
+
+/// A claim that nothing was recorded must still catch an earlier exec or a process that exited.
+#[cfg(target_os = "macos")]
+fn has_recorded_pid(scene: &Scene, member: &str, pid: u32) -> bool {
+    recorded_processes(scene, member).iter().any(|row| row.pid == pid)
 }
 
 /// Someone else's process, working in `folder`: the person's own, say, started from a
@@ -578,7 +586,7 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     wait(10, "the command to run", || number_in(&left).is_some());
     let command = number_in(&left).unwrap();
     assert!(is_running(shell) && is_running(command));
-    assert!(!is_written_down_as(&scene, "w1", command));
+    assert!(!has_recorded_pid(&scene, "w1", command));
 
     scene.open_again(&STAND_IN);
     {
@@ -588,10 +596,7 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     wait(20, "the shell to be ended", || !is_running(shell));
     scene.wait_task("T-1", TaskState::Done);
     assert!(is_running(command), "what nobody saw start was ended");
-    let store = store_of(&scene);
-    let member = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
-    let rows = store.member_processes(member.id).unwrap();
-    let of_command: Vec<_> = rows
+    let of_command: Vec<_> = recorded_processes(&scene, "w1")
         .iter()
         .filter(|row| row.pid == command)
         .map(|row| (row.terminal, row.closed, row.task_id, row.left_alone_said))
@@ -646,8 +651,9 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
     std::fs::write(at("request"), format!("{}\n", scene.project.display())).unwrap();
     wait(10, "the person's job to run", || number_in(&at("job.pid")).is_some());
     wait(10, "the dispatcher to end", || of(dispatcher.pid).is_none());
+    assert!(has_recorded_pid(&scene, "w1", dispatcher.pid));
     let job = of(number_in(&at("job.pid")).unwrap()).unwrap();
-    assert!(!is_written_down_as(&scene, "w1", job.pid));
+    assert!(!has_recorded_pid(&scene, "w1", job.pid));
     let picture = at_work_in_the_folder_and_written_down_for_none_of(&scene, &["w1"]);
     assert!(picture.iter().any(|one| one.unique == job.unique));
 
@@ -660,9 +666,15 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
     assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no team member");
     let expected = format!("possible leftover left alone, still running: perl (pid {}) from T-1", job.pid);
     // The note is written as w1's terminal ends, which may come a moment after its task is done.
-    wait(10, "w1's note of the job left alone", || {
-        member_shown(&scene, "w1").note.as_deref() == Some(expected.as_str())
-    });
+    let deadline = Instant::now() + Duration::from_secs(10) * LOADED;
+    loop {
+        let note = member_shown(&scene, "w1").note;
+        if note.as_deref() == Some(expected.as_str()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for w1's note {expected:?}, saw {note:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -878,7 +890,7 @@ fn what_a_terminal_left_starts_after_it_is_gone_is_written_down_for_nobody() {
     let job = number_in(&job_at).unwrap();
     // Many write-downs' time.
     std::thread::sleep(Duration::from_secs(2));
-    assert!(!is_written_down_as(&scene, "w1", job), "what a gone terminal's leftover started was written down as w1's");
+    assert!(!has_recorded_pid(&scene, "w1", job), "what a gone terminal's leftover started was written down as w1's");
 }
 
 #[cfg(target_os = "macos")]
@@ -1081,7 +1093,7 @@ my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 
     wait(10, "parent exited", || number_in(&child).is_some() && !is_running(number_in(&left).unwrap()));
     let pid = number_in(&child).unwrap();
     let parent = number_in(&left).unwrap();
-    assert!(!is_written_down_as(&scene, "chief", pid));
+    assert!(!has_recorded_pid(&scene, "chief", pid));
     let running = member_shown(&scene, "chief").running;
     assert!(running);
     scene.kill_host();
@@ -1124,9 +1136,7 @@ put('job0.pid',$$); sleep 30;"#,
     );
     scene.cf4(&["task", "new", "One", "--brief", "Run.", "--to", "w1"]);
     wait(15, "batch recorded", || {
-        let store = store_of(&scene);
-        let member = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
-        let rows = store.member_processes(member.id).unwrap();
+        let rows = recorded_processes(&scene, "w1");
         files.iter().all(|f| number_in(f).is_some_and(|pid| rows.iter().any(|r| r.pid == pid)))
     });
     let parent = number_in(&files[0]).unwrap();
@@ -1337,7 +1347,7 @@ fn a_server_one_member_started_does_not_get_another_members_job_ended() {
     assert!(is_running(job), "w2's job was ended as w1's");
     assert!(!out.join("job-ended").exists());
     assert!(is_running(served), "the server, left by a terminal the board ended itself, was ended");
-    assert!(!is_written_down_as(&scene, "w1", job), "w2's job was written down as w1's");
+    assert!(!has_recorded_pid(&scene, "w1", job), "w2's job was written down as w1's");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
     // And nothing of w2's job is on w1's line: not its number, not its command line.
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
@@ -1746,10 +1756,7 @@ fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and
     wait(10, "the job to run", || number_in(&job_at).is_some());
     let job = number_in(&job_at).unwrap();
     std::thread::sleep(Duration::from_secs(2));
-    let store = store_of(&scene);
-    let project = store.projects().unwrap().remove(0);
-    let member = store.member_by_name(project.id, "w1").unwrap().unwrap();
-    let rows = store.member_processes(member.id).unwrap();
+    let rows = recorded_processes(&scene, "w1");
     let of =
         |pid: u32| rows.iter().filter(|row| row.pid == pid).map(|row| (row.terminal, row.closed)).collect::<Vec<_>>();
     assert!(of(job).is_empty(), "the job was written down: {:?}", of(job));

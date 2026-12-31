@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::hash::Hash;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", windows))]
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 #[cfg(any(target_os = "macos", windows))]
 use std::time::Instant;
 use std::time::{Duration, UNIX_EPOCH};
@@ -166,20 +167,69 @@ pub(crate) enum NodeVersionCheck {
     Invalid,
 }
 
-fn node_version_cache() -> &'static Mutex<HashMap<BinaryMetaKey, NodeVersionCheck>> {
-    static CACHE: OnceLock<Mutex<HashMap<BinaryMetaKey, NodeVersionCheck>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn node_version_cache() -> &'static CheckCache<BinaryMetaKey, NodeVersionCheck> {
+    static CACHE: OnceLock<CheckCache<BinaryMetaKey, NodeVersionCheck>> = OnceLock::new();
+    CACHE.get_or_init(CheckCache::default)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VendorInfo {
     browser: VerifiedVendorBrowser,
     chrome_major: Option<u32>,
 }
 
-fn vendor_signature_cache() -> &'static Mutex<HashMap<VendorCacheKey, Option<VendorInfo>>> {
-    static CACHE: OnceLock<Mutex<HashMap<VendorCacheKey, Option<VendorInfo>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn vendor_signature_cache() -> &'static CheckCache<VendorCacheKey, Option<VendorInfo>> {
+    static CACHE: OnceLock<CheckCache<VendorCacheKey, Option<VendorInfo>>> = OnceLock::new();
+    CACHE.get_or_init(CheckCache::default)
+}
+
+/// What one look at a program found out.
+#[derive(Debug, PartialEq, Eq)]
+enum Checked<T> {
+    /// It stays true until the program's file changes.
+    Confirmed(T),
+    /// A step of the check did not start, took too long, or was ended by a signal. This is the
+    /// answer for now only: the next caller looks again.
+    Transient(T),
+}
+
+/// Answers of [`Checked::Confirmed`] checks, each for one state of a program's file.
+struct CheckCache<K, T>(Mutex<HashMap<K, T>>);
+
+impl<K, T> Default for CheckCache<K, T> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + Hash, T: Clone> CheckCache<K, T> {
+    const MOST: usize = 128;
+
+    fn get_or_check(&self, key: K, check: impl FnOnce(&K) -> Checked<T>) -> T {
+        if let Some(known) = self.entries().get(&key) {
+            return known.clone();
+        }
+        // Without the lock: other programs are not kept waiting for this one.
+        match check(&key) {
+            Checked::Confirmed(answer) => {
+                self.insert(key, answer.clone());
+                answer
+            }
+            Checked::Transient(answer) => answer,
+        }
+    }
+
+    fn insert(&self, key: K, answer: T) {
+        let mut entries = self.entries();
+        if entries.len() >= Self::MOST {
+            entries.clear();
+        }
+        entries.insert(key, answer);
+    }
+
+    fn entries(&self) -> MutexGuard<'_, HashMap<K, T>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 fn binary_meta_key(path: &Path) -> Option<BinaryMetaKey> {
@@ -260,6 +310,8 @@ pub(crate) fn hash_file_meta(hasher: &mut Sha256, label: &str, path: Option<&Pat
 // Offline Vendor Provenance Verification (`VerifiedVendorBrowser`)
 // ---------------------------------------------------------------------------
 
+/// What a program wrote to both streams. `None` when it did not start, did not end by itself within
+/// `limit`, or could not be read whole.
 #[cfg(any(target_os = "macos", windows))]
 fn run_program_capture_within(program: &cf_process::Program, limit: Duration) -> Option<cf_process::Finished> {
     const MAX_CAPTURE_BYTES: usize = 64 * 1024;
@@ -305,11 +357,16 @@ fn run_program_capture_within(program: &cf_process::Program, limit: Duration) ->
             }
         }
     };
-    let rem_out = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
-    let stdout = out_rx.recv_timeout(rem_out).unwrap_or_default();
-    let rem_err = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500));
-    let stderr = err_rx.recv_timeout(rem_err).unwrap_or_default();
-    Some(cf_process::Finished { code: status.code(), stdout, stderr })
+    let whole = |stream: mpsc::Receiver<Vec<u8>>| {
+        stream.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(500))).ok()
+    };
+    Some(cf_process::Finished { code: Some(status.code()?), stdout: whole(out_rx)?, stderr: whole(err_rx)? })
+}
+
+/// What a program printed. `None` when it did not start, did not end by itself within `limit`, or
+/// could not be read whole.
+fn printed_by(program: &cf_process::Program, limit: Duration) -> Option<cf_process::Finished> {
+    program.printed_within(limit).ok()?.filter(|done| done.code.is_some())
 }
 
 /// Verifies macOS `codesign -dv --verbose=2` metadata: requires Apple Developer ID chain,
@@ -536,22 +593,8 @@ pub(crate) fn check_google_chrome(path: &Path) -> Result<SignedInChrome, NoSigne
 /// (Google Chrome, Microsoft Edge, Brave Browser). Proves BOTH signer AND browser product identity;
 /// never trusts unsigned scripts, arbitrary binaries, or non-browser signed apps (e.g. Teams).
 fn vendor_info(path: &Path) -> Option<VendorInfo> {
-    let key = vendor_cache_key(path)?;
-    {
-        let cache = vendor_signature_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&hit) = cache.get(&key) {
-            return hit;
-        }
-    }
-
-    let verified = verify_vendor_signed_browser_uncached(&key.original, &key.canon);
-
-    let mut cache = vendor_signature_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= 128 {
-        cache.clear();
-    }
-    cache.insert(key, verified);
-    verified
+    vendor_signature_cache()
+        .get_or_check(vendor_cache_key(path)?, |key| verify_vendor_signed_browser_uncached(&key.original, &key.canon))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
@@ -567,20 +610,31 @@ fn parse_chrome_major(version: &str) -> Option<u32> {
     major.parse().ok().filter(|n| *n > 0)
 }
 
+/// The version of the verified Google Chrome at `canon`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn read_chrome_major(canon: &Path) -> Option<u32> {
+fn read_chrome_major(canon: &Path) -> Checked<Option<u32>> {
     #[cfg(target_os = "macos")]
-    let program = cf_process::Program::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleShortVersionString", "raw"])
-        .arg(canon.parent()?.parent()?.join("Info.plist"));
+    let program = {
+        let Some(contents) = canon.parent().and_then(Path::parent) else {
+            return Checked::Confirmed(None);
+        };
+        cf_process::Program::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw"])
+            .arg(contents.join("Info.plist"))
+    };
     // Only the verified, root-owned Chrome ELF reaches here, never a launcher script.
     #[cfg(target_os = "linux")]
     let program = cf_process::Program::new(canon).arg("--version");
-    let output = program.printed_within(VERSION_CHECK_TIMEOUT).ok()??;
-    if !output.success() {
-        return None;
+    chrome_major_printed_by(&program, VERSION_CHECK_TIMEOUT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn chrome_major_printed_by(program: &cf_process::Program, limit: Duration) -> Checked<Option<u32>> {
+    match printed_by(program, limit) {
+        Some(done) if done.success() => Checked::Confirmed(parse_chrome_major(&String::from_utf8_lossy(&done.stdout))),
+        Some(_) => Checked::Confirmed(None),
+        None => Checked::Transient(None),
     }
-    parse_chrome_major(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[cfg(any(windows, test))]
@@ -589,36 +643,41 @@ fn windows_chrome_major(stdout: &str) -> Option<u32> {
     parse_chrome_major(version)
 }
 
-fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Option<VendorInfo> {
+fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Checked<Option<VendorInfo>> {
     #[cfg(target_os = "macos")]
     let browser = {
         let _ = original;
-        let verify_ok = matches!(
-            cf_process::Program::new("/usr/bin/codesign")
-                .args(["--verify", "--"])
-                .arg(canon)
-                .ended_within(VENDOR_VERIFY_TIMEOUT),
-            Ok(Some(0))
-        );
-        if !verify_ok {
-            return None;
+        let verify = cf_process::Program::new("/usr/bin/codesign").args(["--verify", "--"]).arg(canon);
+        match verify.outcome_within(VENDOR_VERIFY_TIMEOUT) {
+            cf_process::CommandOutcome::Exited(Some(0)) => {}
+            cf_process::CommandOutcome::Exited(Some(_)) => return Checked::Confirmed(None),
+            _ => return Checked::Transient(None),
         }
         let prog = cf_process::Program::new("/usr/bin/codesign").args(["-dv", "--verbose=2", "--"]).arg(canon);
-        let finished = run_program_capture_within(&prog, VENDOR_VERIFY_TIMEOUT)?;
+        let Some(finished) = run_program_capture_within(&prog, VENDOR_VERIFY_TIMEOUT) else {
+            return Checked::Transient(None);
+        };
         if !finished.success() {
-            return None;
+            return Checked::Confirmed(None);
         }
         let mut combined = String::from_utf8_lossy(&finished.stdout).into_owned();
         combined.push('\n');
         combined.push_str(&String::from_utf8_lossy(&finished.stderr));
-        parse_macos_codesign_output(&combined)?
+        parse_macos_codesign_output(&combined)
     };
     #[cfg(target_os = "linux")]
-    let browser = verify_linux_vendor_binary(original, canon)?;
+    let browser = verify_linux_vendor_binary(original, canon);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let chrome_major = if browser.label == "Google Chrome" { read_chrome_major(canon) } else { None };
-        Some(VendorInfo { browser, chrome_major })
+        let Some(browser) = browser else { return Checked::Confirmed(None) };
+        let info = |chrome_major| Some(VendorInfo { browser, chrome_major });
+        if browser.label != GOOGLE_CHROME {
+            return Checked::Confirmed(info(None));
+        }
+        match read_chrome_major(canon) {
+            Checked::Confirmed(major) => Checked::Confirmed(info(major)),
+            Checked::Transient(major) => Checked::Transient(info(major)),
+        }
     }
     #[cfg(windows)]
     {
@@ -627,19 +686,22 @@ fn verify_vendor_signed_browser_uncached(original: &Path, canon: &Path) -> Optio
         let prog = cf_process::Program::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CF4_VERIFY_VENDOR_PATH", canon);
-        let finished = run_program_capture_within(&prog, VENDOR_VERIFY_TIMEOUT)?;
+        let Some(finished) = run_program_capture_within(&prog, VENDOR_VERIFY_TIMEOUT) else {
+            return Checked::Transient(None);
+        };
         if !finished.success() {
-            return None;
+            return Checked::Confirmed(None);
         }
         let stdout = String::from_utf8_lossy(&finished.stdout);
-        let browser = parse_windows_authenticode_output(&stdout)?;
-        let chrome_major = if browser.label == "Google Chrome" { windows_chrome_major(&stdout) } else { None };
-        Some(VendorInfo { browser, chrome_major })
+        Checked::Confirmed(parse_windows_authenticode_output(&stdout).map(|browser| {
+            let chrome_major = if browser.label == GOOGLE_CHROME { windows_chrome_major(&stdout) } else { None };
+            VendorInfo { browser, chrome_major }
+        }))
     }
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (original, canon);
-        None
+        Checked::Confirmed(None)
     }
 }
 
@@ -714,36 +776,24 @@ fn parse_node_version(stdout: &str) -> Option<(u32, String)> {
 }
 
 /// Verifies `path` is a real Node.js `>= 20` executable via a bounded `node --version` check,
-/// cached in-memory by `(path, len, mtime_ns)`.
+/// whose confirmed answers are cached in-memory by `(path, len, mtime_ns)`.
 pub(crate) fn check_node_version(path: &Path) -> NodeVersionCheck {
     let Some(key) = binary_meta_key(path) else {
         return NodeVersionCheck::Invalid;
     };
-    {
-        let cache = node_version_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
-        }
-    }
+    node_version_cache().get_or_check(key, |key| node_version_printed_by(&key.path, VERSION_CHECK_TIMEOUT))
+}
 
-    let result = match cf_process::Program::new(path).arg("--version").printed_within(VERSION_CHECK_TIMEOUT) {
-        Ok(Some(finished)) if finished.success() => {
-            let stdout = String::from_utf8_lossy(&finished.stdout);
-            match parse_node_version(&stdout) {
-                Some((major, raw)) if major >= MIN_NODE_MAJOR_VERSION => NodeVersionCheck::Supported { raw },
-                Some((_, raw)) => NodeVersionCheck::TooOld { raw },
-                None => NodeVersionCheck::Invalid,
-            }
-        }
-        _ => NodeVersionCheck::Invalid,
+fn node_version_printed_by(path: &Path, limit: Duration) -> Checked<NodeVersionCheck> {
+    let Some(done) = printed_by(&cf_process::Program::new(path).arg("--version"), limit) else {
+        return Checked::Transient(NodeVersionCheck::Invalid);
     };
-
-    let mut cache = node_version_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= 128 {
-        cache.clear();
-    }
-    cache.insert(key, result.clone());
-    result
+    let version = if done.success() { parse_node_version(&String::from_utf8_lossy(&done.stdout)) } else { None };
+    Checked::Confirmed(match version {
+        Some((major, raw)) if major >= MIN_NODE_MAJOR_VERSION => NodeVersionCheck::Supported { raw },
+        Some((_, raw)) => NodeVersionCheck::TooOld { raw },
+        None => NodeVersionCheck::Invalid,
+    })
 }
 
 pub(crate) fn node_manual_prerequisite(issue: Option<&NodeIssue>) -> String {
@@ -758,8 +808,16 @@ pub(crate) fn node_manual_prerequisite(issue: Option<&NodeIssue>) -> String {
 }
 
 pub(crate) fn npm_manual_prerequisite() -> String {
+    npm_needed_to("set up its browser runtime")
+}
+
+pub(crate) fn npm_manual_prerequisite_for_lighthouse() -> String {
+    npm_needed_to("install Lighthouse")
+}
+
+fn npm_needed_to(purpose: &str) -> String {
     format!(
-        "Install npm alongside Node.js {MIN_NODE_MAJOR_VERSION} or newer on this host so ConsensFlow can set up its browser runtime automatically."
+        "Install npm alongside Node.js {MIN_NODE_MAJOR_VERSION} or newer on this host so ConsensFlow can {purpose} automatically."
     )
 }
 
@@ -1376,7 +1434,7 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let info = VendorInfo { browser: VerifiedVendorBrowser { label }, chrome_major };
-        vendor_signature_cache().lock().unwrap().insert(vendor_cache_key(path).unwrap(), Some(info));
+        vendor_signature_cache().insert(vendor_cache_key(path).unwrap(), Some(info));
     }
 
     #[test]
@@ -1415,6 +1473,62 @@ mod tests {
         pretend_verified(&path, "Google Chrome", Some(159));
         std::fs::write(&path, "unsigned replacement").unwrap();
         assert_eq!(shown(), (Unavailable, None, INSTALL_CHROME.to_owned()));
+    }
+
+    #[test]
+    fn only_confirmed_answers_are_remembered() {
+        let cache = CheckCache::default();
+        let looks = std::cell::Cell::new(0);
+        let look = |path: &str, answer: Checked<Option<u32>>| {
+            cache.get_or_check(path.to_owned(), |_| {
+                looks.set(looks.get() + 1);
+                answer
+            })
+        };
+        assert_eq!(look("chrome", Checked::Transient(None)), None);
+        assert_eq!(look("chrome", Checked::Transient(Some(0))), Some(0), "looked again");
+        assert_eq!(look("chrome", Checked::Confirmed(Some(159))), Some(159), "looked again");
+        assert_eq!(look("chrome", Checked::Transient(None)), Some(159));
+        assert_eq!(look("not-chrome", Checked::Confirmed(None)), None);
+        assert_eq!(look("not-chrome", Checked::Confirmed(Some(159))), None);
+        assert_eq!(looks.get(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_not_heard_to_its_end_says_nothing_for_good() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let program = |name: &str, does: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{does}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let limit = Duration::from_secs(10);
+        for (path, limit) in [
+            (program("slow", "exec sleep 30"), Duration::from_millis(100)),
+            (program("still-printing", "(sleep 2; echo v22.4.1) & exit 0"), Duration::from_millis(300)),
+            (program("killed", "kill -9 $$"), limit),
+            (tmp.path().join("missing"), limit),
+        ] {
+            let started = cf_process::Program::new(&path);
+            assert_eq!(chrome_major_printed_by(&started, limit), Checked::Transient(None), "{path:?}");
+            let version = node_version_printed_by(&path, limit);
+            assert_eq!(version, Checked::Transient(NodeVersionCheck::Invalid), "{path:?}");
+            #[cfg(target_os = "macos")]
+            assert_eq!(run_program_capture_within(&started, limit), None, "{path:?}");
+        }
+
+        let broken = program("broken", "exit 1");
+        assert_eq!(chrome_major_printed_by(&cf_process::Program::new(&broken), limit), Checked::Confirmed(None));
+        assert_eq!(node_version_printed_by(&broken, limit), Checked::Confirmed(NodeVersionCheck::Invalid));
+        let chrome = program("chrome", "echo Google Chrome 159.0.0.0");
+        assert_eq!(chrome_major_printed_by(&cf_process::Program::new(&chrome), limit), Checked::Confirmed(Some(159)));
+        let node = program("node", "echo v22.4.1");
+        let supported = NodeVersionCheck::Supported { raw: "v22.4.1".to_owned() };
+        assert_eq!(node_version_printed_by(&node, limit), Checked::Confirmed(supported));
     }
 
     #[test]
@@ -1461,11 +1575,11 @@ mod tests {
         let contents = tmp.path().join("Google Chrome.app/Contents");
         std::fs::create_dir_all(contents.join("MacOS")).unwrap();
         let exe = contents.join("MacOS/Google Chrome");
-        assert_eq!(read_chrome_major(&exe), None);
+        assert_eq!(read_chrome_major(&exe), Checked::Confirmed(None));
         std::fs::write(
             contents.join("Info.plist"),
             r#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>159.0.0.0</string></dict></plist>"#,
         ).unwrap();
-        assert_eq!(read_chrome_major(&exe), Some(159));
+        assert_eq!(read_chrome_major(&exe), Checked::Confirmed(Some(159)));
     }
 }

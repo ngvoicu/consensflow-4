@@ -19,8 +19,15 @@
 </ol>
 <script>
   const copy = document.getElementById("copy");
+  const address = document.getElementById("address");
+  // Leaves the address selected, so that the keyboard can copy it if this cannot either.
+  const copySelected = () => {
+    getSelection().selectAllChildren(address);
+    return document.execCommand("copy");
+  };
   copy.onclick = async () => {
-    await navigator.clipboard.writeText(document.getElementById("address").textContent);
-    copy.textContent = "Copied";
+    // A private display without a window manager gives this page no focus, and so no clipboard.
+    const isCopied = await navigator.clipboard.writeText(address.textContent).then(() => true, copySelected);
+    if (isCopied) copy.textContent = "Copied";
   };
 </script>

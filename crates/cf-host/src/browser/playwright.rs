@@ -27,8 +27,9 @@ use super::discovery::{
     bind_profile_to_google_chrome, build_clean_child_env, check_google_chrome, check_node_version,
     discover_google_chrome, find_lighthouse_module, find_managed_chromium, find_npm_runner, find_playwright_module,
     hash_file_meta, is_executable_file, is_nonempty_file, node_manual_prerequisite, npm_manual_prerequisite,
-    read_adjacent_package_version, read_expected_chromium_revision, verify_profile_of_google_chrome, DiscoveredRuntime,
-    NoSignedInChrome, NodeIssue, NodeVersionCheck, SignedInChrome, GOOGLE_CHROME, VENDOR_SIGNED_NOTICE,
+    npm_manual_prerequisite_for_lighthouse, read_adjacent_package_version, read_expected_chromium_revision,
+    verify_profile_of_google_chrome, DiscoveredRuntime, NoSignedInChrome, NodeIssue, NodeVersionCheck, SignedInChrome,
+    GOOGLE_CHROME, VENDOR_SIGNED_NOTICE,
 };
 #[cfg(test)]
 pub(crate) use super::discovery::{
@@ -36,7 +37,7 @@ pub(crate) use super::discovery::{
     parse_windows_authenticode_output, DiscoveredNpm,
 };
 pub use super::discovery::{VerifiedVendorBrowser, BROWSER_BINDING_FILE, MIN_NODE_MAJOR_VERSION};
-use super::files::{create_download_dir, prune_downloads, saved_download};
+use super::files::{prune_downloads, saved_download, DownloadDirs};
 use super::process::{
     ensure_private_dir, remove_owned_temp_dir, resolve_browser_root, spawn_tracked, stop_tracked_child_until,
     write_private_file_atomic, OwnedProcessKind, SpawnStdio, TrackedChild, TrackedSpawn,
@@ -419,19 +420,18 @@ impl PlaywrightLibraryEngine {
                 && rt.installed_lighthouse_version.as_deref() != Some(PINNED_LIGHTHOUSE_VERSION)
             {
                 let last_error = self.last_lighthouse_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let detail = match last_error.as_deref() {
-                    Some(hint) => format!(
+                let detail = match (last_error.as_deref(), &rt.npm_runner) {
+                    // Without npm there is no Repair runtime to choose, and an earlier failure no longer counts.
+                    (_, None) => "The browser works. Page checks with Lighthouse are not installed.".to_owned(),
+                    (Some(hint), Some(_)) => format!(
                         "Lighthouse could not be installed: {hint}. The browser works. Repair runtime tries again."
                     ),
-                    None => "Page checks with Lighthouse are not installed. Repair runtime adds them.".to_owned(),
+                    (None, Some(_)) => {
+                        "Page checks with Lighthouse are not installed. Repair runtime adds them.".to_owned()
+                    }
                 };
-                return build(
-                    BrowserRuntimeState::Ready,
-                    rt.npm_runner.is_some(),
-                    disposable_verified,
-                    None,
-                    Some(detail),
-                );
+                let prereq = rt.npm_runner.is_none().then(npm_manual_prerequisite_for_lighthouse);
+                return build(BrowserRuntimeState::Ready, prereq.is_none(), disposable_verified, prereq, Some(detail));
             }
             return build(BrowserRuntimeState::Ready, false, disposable_verified, None, None);
         }
@@ -1304,6 +1304,9 @@ impl PipeBrowserSession {
                             "refused" | "connect-refused" => {
                                 Err(BrowserEngineError::Refused("authenticated browser action refused".to_owned()))
                             }
+                            "connect-stale" | "connect-stranger" => Err(BrowserEngineError::NotListening(
+                                "authenticated browser is not at this port".to_owned(),
+                            )),
                             "tab-not-found" => {
                                 Err(BrowserEngineError::Refused("authenticated browser tab not found".to_owned()))
                             }
@@ -1352,17 +1355,19 @@ impl PipeBrowserSession {
     }
 
     fn download(&self, scope: u64, action: &BrowserAction) -> Result<BrowserActionResult, BrowserEngineError> {
-        let dir = create_download_dir(&self.browser_root)
+        let dirs = DownloadDirs::create(&self.browser_root)
             .map_err(|_| self.internal_error("the download folder could not be created"))?;
-        let params = serde_json::json!({ "scope": scope, "action": action, "downloadDir": dir });
+        let params = serde_json::json!({
+            "scope": scope,
+            "action": action,
+            "incomingDir": dirs.incoming,
+            "downloadDir": dirs.kept,
+        });
         let saved = self.call_perform(params, action).map(|(mut result, file_name)| {
-            result.download = file_name.and_then(|name| saved_download(&dir, &name));
+            result.download = file_name.and_then(|name| saved_download(&dirs.kept, &name));
             result
         });
-        if !saved.as_ref().is_ok_and(|result| result.download.is_some()) {
-            // Chrome may have put a file of its owner here in the meantime. That one stays.
-            let _ = std::fs::remove_dir(&dir);
-        }
+        dirs.remove_empty();
         saved
     }
 

@@ -333,6 +333,131 @@ async fn a_mid_turn_check_closes_the_prompt_when_no_start_hook_was_heard() {
 }
 
 #[tokio::test]
+async fn an_open_prompt_revokes_the_desktop_lease_and_its_waiters() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    use crate::desktop::session_lock::DESKTOP_LOCK_PATH_ENV;
+    use crate::lease::{LeaseAcquireRequest, LeaseError};
+
+    let t = Terminal::at_work(MemberRole::Worker).await;
+    let controller = t.rt.desktop().controller();
+    let lock = t._tmp.path().join("desktop.lock");
+    controller.configure_session_lock(&Env::from_pairs([(DESKTOP_LOCK_PATH_ENV, lock.as_os_str())]));
+    controller.seed_identity("host", "boot", "Test");
+    controller.supervise_arm(1, Some("host"), Some("boot"), None).unwrap();
+    let request = LeaseAcquireRequest {
+        host_id: "host".into(),
+        host_label: "Test".into(),
+        session_label: None,
+        project_id: t.project.id,
+        project_incarnation: t.rt.lookup_live_project_incarnation(&t.project).unwrap(),
+        project_slug: t.project.slug.clone(),
+        member_id: t.key.member,
+        member: "w1".into(),
+        task_db_id: t.key.task,
+        task_id: t.key.task.map(cf_proto::board::task_label),
+        run_gen: 1,
+        turn_epoch: t.rt.slots()[&t.key].desktop_turn_seq,
+        action_mode: None,
+        ttl_ms: None,
+    };
+    let slot = controller.acquire_op_slot(request.clone()).await.unwrap();
+    let mut waiter = std::pin::pin!(controller.acquire_op_slot(request));
+    assert!(waiter.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    t.calls(ENDED, BoardCall::PromptOpen).unwrap();
+    assert!(controller.snapshot().holder.is_some());
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert!(controller.snapshot().holder.is_none());
+    assert!(matches!(waiter.await, Err(LeaseError::Revoked)));
+    t.calls(CURRENT, BoardCall::Started).unwrap();
+    assert!(matches!(controller.begin_op(slot, "listApps", false), Err(LeaseError::Revoked)));
+}
+
+#[tokio::test]
+async fn desktop_calls_require_the_current_active_turn_even_when_working_never_ends() {
+    use cf_proto::{CapabilityMode, HarnessEffectiveIntegration};
+
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    let rt = &t.rt;
+    let project = rt.lookup_live_project_incarnation(&t.project).unwrap();
+    let program = t.pane.program().unwrap();
+    let pid = program.pid;
+    rt.programs().known.push(MemberProgram {
+        member_id: t.key.member,
+        pane_id: t.pane_id.clone(),
+        program,
+        identity: None,
+    });
+    rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow), None).unwrap();
+    rt.record_launched_capabilities(
+        t.key,
+        LaunchedCapabilities {
+            harness: "mock".into(),
+            revision: 1,
+            run_gen: 1,
+            effective_browser: HarnessEffectiveIntegration::Native,
+            effective_computer: HarnessEffectiveIntegration::ConsensFlow,
+            custom_args_browser_fallback: false,
+            custom_args_computer_fallback: false,
+        },
+    );
+    let verify = |epoch| {
+        rt.verify_desktop_peer_and_live_turn(
+            t.project.id,
+            "p",
+            project,
+            t.key.member,
+            "chief",
+            None,
+            1,
+            CURRENT,
+            pid,
+            Some(&t.pane_id),
+            epoch,
+        )
+    };
+    let first = verify(None).unwrap().turn_epoch;
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.reports(ProgramState::Working).await;
+    assert!(t.live(|live| live.telling.in_turn()));
+    assert!(verify(None).unwrap_err().to_string().contains("not in an active turn"));
+    assert!(verify(Some(first)).is_err());
+
+    // A background task can wake a standing seat without a prompt submission.
+    t.arrives("next");
+    assert!(matches!(
+        t.calls(CURRENT, BoardCall::MidTurnCheck),
+        Ok(BoardReply::MidTurn { count: 0, read_role: false })
+    ));
+    assert!(verify(Some(first)).unwrap_err().to_string().contains("turn ended"));
+    let next = verify(None).unwrap().turn_epoch;
+    assert_eq!(next, first + 1);
+    t.calls(CURRENT, BoardCall::MidTurnCheck).unwrap();
+    verify(Some(next)).unwrap();
+
+    // A changed status may be the first indication of a new turn.
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.reports(ProgramState::Blocked).await;
+    t.reports(ProgramState::Working).await;
+    assert!(verify(Some(next)).is_err());
+    assert_eq!(verify(None).unwrap().turn_epoch, next + 1);
+
+    // A shell left running cannot claim a turn by calling desktop. When desktop
+    // is Claude's first tool, its root PreToolUse hook marks the turn first.
+    let status = || rt.call_for_desktop(Some(pid), Some(CURRENT), Some("p"), BoardCall::DesktopStatus, None);
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    assert!(status().await.unwrap_err().to_string().contains("not in an active turn"));
+    t.calls(CURRENT, BoardCall::Started).unwrap();
+    assert!(matches!(status().await.unwrap().reply, BoardReply::DesktopStatus { .. }));
+    let current = verify(None).unwrap().turn_epoch;
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    rt.set_desktop_in_turn_for_test(t.key.member, t.key.task, true);
+    assert!(verify(None).is_err());
+    assert_eq!(rt.slots()[&t.key].desktop_turn_seq, current);
+}
+
+#[tokio::test]
 async fn accepting_a_finished_task_ends_its_terminal_with_background_work_at_the_prompt() {
     let t = Terminal::at_work(MemberRole::Worker).await;
     t.finish_task();

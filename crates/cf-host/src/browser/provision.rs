@@ -15,7 +15,8 @@ use cf_base::env::Env;
 
 use super::discovery::{
     build_clean_child_env, build_npm_invocation, find_playwright_cli, is_nonempty_file, lighthouse_package,
-    node_manual_prerequisite, npm_manual_prerequisite, DiscoveredNpm, DiscoveredRuntime, LIGHTHOUSE_COMPLETE,
+    node_manual_prerequisite, npm_manual_prerequisite, npm_manual_prerequisite_for_lighthouse, DiscoveredNpm,
+    DiscoveredRuntime, LIGHTHOUSE_COMPLETE,
 };
 use super::playwright::create_new_private_dir;
 use super::process::{
@@ -172,7 +173,7 @@ pub(crate) fn provision_lighthouse(
     timeout_override: Option<Duration>,
 ) -> Result<(), String> {
     let (Some(node_bin), Some(npm_runner)) = (&rt.node_bin, &rt.npm_runner) else {
-        return Err(npm_manual_prerequisite());
+        return Err(npm_manual_prerequisite_for_lighthouse());
     };
     let prefix = rt.browser_root.join("lighthouse");
     verify_path_under_root(&rt.browser_root, &prefix)?;

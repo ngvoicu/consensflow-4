@@ -3134,6 +3134,35 @@ done
         let _ = innocent.child.wait();
     }
 
+    /// Chrome's helpers write its cookies while it quits, which can take longer than a killed tree gets.
+    #[test]
+    fn a_browser_left_by_a_crashed_host_may_quit_by_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("cookies-saved");
+        let quits_slowly = format!(
+            "trap 'sleep 1.2; : > \"{}\"; exit 0' TERM; : > \"{}\"; while :; do sleep 0.05; done",
+            saved.display(),
+            tmp.path().join("started").display()
+        );
+        let mut left = spawn_tracked(TrackedSpawn {
+            kind: OwnedProcessKind::StandingBrowser,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), quits_slowly.into()],
+            cwd: None,
+            env: Vec::new(),
+            clear_env: false,
+            stdio: SpawnStdio::NullAll,
+            hide_window: true,
+            browser_root: tmp.path().join("browser"),
+            owned_temp_root: None,
+        })
+        .unwrap();
+        wait_until("the start", || tmp.path().join("started").exists());
+        assert_eq!(BrowserService::new().reconcile_orphans(tmp.path()), 1);
+        assert!(left.child.wait().unwrap().success(), "it was killed");
+        assert!(saved.exists());
+    }
+
     #[test]
     #[ignore = "runs as the pretended browser of the next test"]
     fn sits_in_the_place_of_a_browser() {
@@ -3423,6 +3452,8 @@ function makePage(id) {{
         {{ role: "textbox", name: "Email", ref: "e2", text: controls.e2.value, active: focusedRef === "e2" }},
       ];
     }},
+    frames() {{ return [this]; }},
+    parentFrame() {{ return null; }},
     getByRef(pwRef) {{
       const el = controls[pwRef];
       const selector = pwRef === "e1" ? "#submit-btn" : pwRef === "e2" ? "#email-input" : pwRef;
@@ -4426,6 +4457,8 @@ function makePage() {{
         url: el.getAttribute("href") || "",
       }}));
     }},
+    frames() {{ return [this]; }},
+    parentFrame() {{ return null; }},
     getByRef(pwRef) {{
       const el = refMap.get(pwRef);
       return {{
@@ -5073,6 +5106,8 @@ function makePage() {{
       return typeof state.getTree === "function" ? state.getTree() : [];
     }},
     getActiveEl() {{ return focusedRef ? state.els.get(focusedRef) : null; }},
+    frames() {{ return [this]; }},
+    parentFrame() {{ return null; }},
     getByRef(pwRef) {{
       const el = state.els.get(pwRef);
       return {{
@@ -5739,6 +5774,8 @@ function makePage() {{
         {{ role: "slider", name: "OddStep", ref: "e10", text: els.get("e10")?.value || "", active: focusedRef === "e10" }},
       ];
     }},
+    frames() {{ return [this]; }},
+    parentFrame() {{ return null; }},
     getByRef(pwRef) {{
       const el = els.get(pwRef);
       return {{
@@ -6704,17 +6741,35 @@ export default {{ chromium }};
         std::fs::write(&marker, "12.8.2").unwrap();
         std::fs::write(lighthouse.join("package.json"), r#"{"version":"13.0.0"}"#).unwrap();
         assert_eq!(engine.runtime_status_in_env(&env, true), st_ready, "wrong version");
+
+        // A repair that fails says so, and leaves the working runtime as it was.
+        std::fs::write(&sibling_npm, "#!/bin/sh\necho 'npm is offline' >&2\nexit 1\n").unwrap();
+        assert!(engine.provision_in_env(&env).unwrap().available);
+        let not_repaired = engine.runtime_status_in_env(&env, true);
+        assert_eq!(not_repaired.state, BrowserRuntimeState::Ready);
+        assert!(not_repaired.can_auto_provision && not_repaired.disposable_verified);
+        let why = not_repaired.detail.unwrap();
+        assert!(why.starts_with("Lighthouse could not be installed: ") && why.contains("npm is offline"), "{why}");
+        assert_eq!(engine.runtime_fingerprint_in_env(&env), fingerprint);
+        assert_eq!(engine.probe_in_env(&env), probe_exact);
+
+        // Without npm there is nothing to repair with, so nobody is sent to a button that is not there.
         std::fs::remove_file(sibling_npm).unwrap();
         let no_npm = engine.runtime_status_in_env(&env, true);
         assert_eq!(no_npm.state, BrowserRuntimeState::Ready);
         assert!(!no_npm.can_auto_provision);
-        assert_eq!(no_npm.detail, st_ready.detail);
+        let needed = no_npm.manual_prerequisite.unwrap();
+        assert!(
+            needed.starts_with("Install npm ") && needed.ends_with("can install Lighthouse automatically."),
+            "{needed}"
+        );
+        assert_eq!(no_npm.detail.as_deref(), Some("The browser works. Page checks with Lighthouse are not installed."));
 
         std::fs::write(lighthouse.join("package.json"), r#"{"version":"12.8.2"}"#).unwrap();
         let installed = engine.runtime_status_in_env(&env, true);
         assert_eq!(installed.state, BrowserRuntimeState::Ready);
         assert!(!installed.can_auto_provision);
-        assert_eq!(installed.detail, None);
+        assert_eq!((installed.detail, installed.manual_prerequisite), (None, None));
         assert_eq!(engine.runtime_fingerprint_in_env(&env), fingerprint);
         assert_eq!(engine.probe_in_env(&env), probe_exact);
     }

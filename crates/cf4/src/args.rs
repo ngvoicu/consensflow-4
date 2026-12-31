@@ -27,8 +27,8 @@ pub enum SessionRoleMode {
     Turn,
     /// `--mid-turn`: silently mark a turn's start or print how many messages wait between tool calls.
     MidTurn,
-    /// `--guard`: before a call of one of the board's tools, print that it is denied where a
-    /// sub-agent makes it, and nothing where the terminal's own agent does. Asks no host.
+    /// `--guard`: deny a sub-agent's board call, or silently mark the turn
+    /// before the terminal's own agent calls the desktop tool.
     Guard,
     /// `--stop`: tell the host when Claude Code or agy opens the prompt with work still running.
     /// For an agy turn ended by a model service 404, ask it to go on (`ITR-04`).

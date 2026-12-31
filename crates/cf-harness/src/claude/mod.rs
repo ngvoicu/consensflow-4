@@ -9,7 +9,7 @@
 pub mod quota;
 mod record;
 
-use crate::hook::{self, Asked, Syntax};
+use crate::hook::{Asked, Syntax};
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
     MemberLaunch, Named, ProbeOutcome, StatusSource,
@@ -78,8 +78,9 @@ const FLAGS: &[Flag] = &[
               turn, as it starts, what changed of the team since its conversation was last told \
               (the whole team, the first time), and a word to read its role brief first where its \
               session was not given it as it is now, whether the person typed or the board did; for \
-              whoever takes tasks, UserPromptSubmit and PostToolUse hooks (`cf4 session-role --mid-turn`) \
-              that mark the start without naming a session and say after a tool call how many messages wait. \
+              whoever takes tasks, UserPromptSubmit marks the start without naming a session. \
+              PostToolUse (`cf4 session-role --mid-turn`) marks turns started by background notifications \
+              and tells only those taking tasks how many messages wait. \
               A silent Stop hook (`cf4 session-role --stop`) reports an open prompt while background tasks \
               run. Replies are read from Claude Code's transcript. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. StopFailure reports refusals. The \
@@ -306,9 +307,9 @@ fn denies_prompts(said: &str) -> bool {
 /// tools from Claude Code's sub-agents, which share this terminal's MCP servers (their events
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
-/// (`ARCH-13`), and each launch the hook of its turns ([`hook::of_turns`]), whether its conversation
-/// is kept or not. A worker also reports a prompt submission before its first tool call. All
-/// launches report a prompt left open with background work at `Stop` ([`leaves_work_running`]).
+/// (`ARCH-13`). A task notification can start a turn without `UserPromptSubmit`, so every
+/// launch also reports `PostToolUse`. The host answers silently for standing seats.
+/// All launches report a prompt left open with background work at `Stop` ([`leaves_work_running`]).
 /// Claude Code 2.1.341 merges `--settings` hooks with the person's own user and project hooks:
 /// none of theirs is read, replaced or copied. It reads one `--settings` of a launch, the last
 /// (2.1.346, fresh and resumed): a member's own (`theirs`, `m-3430`) are these settings, with
@@ -378,17 +379,16 @@ fn settings_json(
     }
     let quiet = (member.conversation.is_some() || member.pre_turn).then_some(("SessionStart", "", Asked::Quiet));
     let unanswered = (!deny_prompts).then_some(("PermissionRequest", "", Asked::PermissionTimeout));
-    let worker_start = (!member.pre_turn).then_some(("UserPromptSubmit", "", Asked::MidTurn));
-    let (event, turns) = hook::of_turns(member);
+    let submit = if member.pre_turn { Asked::Turn } else { Asked::MidTurn };
     let syntax = if windows { Syntax::Exec } else { Syntax::Posix };
     let groups: Vec<_> = [
         ("Stop", "", Asked::Stop),
         ("StopFailure", "", Asked::StopFailure),
         ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard),
-        (event, "", turns),
+        ("UserPromptSubmit", "", submit),
+        ("PostToolUse", "", Asked::MidTurn),
     ]
     .into_iter()
-    .chain(worker_start)
     .chain(unanswered)
     .chain(quiet)
     .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
@@ -466,6 +466,12 @@ impl Harness for Claude {
             flags: &["-c", "--continue", "--fork-session", "--bg", "--background", "--no-session-persistence"],
             ..Default::default()
         }
+    }
+
+    /// `/clear` (and its aliases `/new`, `/reset`) reset the conversation directly at the prompt
+    /// without opening a modal screen.
+    fn no_screen_commands(&self) -> &'static [&'static str] {
+        &["/clear", "/new", "/reset"]
     }
 
     /// `--model`, `--effort` (`claude --help`).
@@ -1485,12 +1491,14 @@ mod tests {
     #[test]
     fn a_standing_seats_launch_adds_the_turns_hook_whether_its_conversation_is_kept_or_not() {
         let cf4 = Path::new("/Applications/ConsensFlow 4.app/cf4");
+        let user = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "his post" }] });
         let settings = |conversation: Option<Conversation<'_>>, windows| {
             let mut member = crate::tests::member_launch(&[], false);
             member.cf4 = cf4;
             member.conversation = conversation;
             member.pre_turn = true;
-            settings_json(&member, windows, Default::default(), &Default::default(), false)
+            let theirs = serde_json::json!({ "hooks": { "PostToolUse": [user] } });
+            settings_json(&member, windows, theirs.as_object().unwrap().clone(), &Default::default(), false)
         };
         let turn = |settings: &serde_json::Value| settings["hooks"]["UserPromptSubmit"].clone();
         let unkept = settings(None, false);
@@ -1503,14 +1511,32 @@ mod tests {
             }] }])
         );
         let kept = settings(Some(Conversation::TakeUp { name: "kept" }), false);
-        for settings in [&unkept, &kept] {
+        let windows = settings(None, true);
+        for settings in [&unkept, &kept, &windows] {
             assert_eq!(
                 hook_events(settings),
-                ["PermissionRequest", "PreToolUse", "SessionStart", "Stop", "StopFailure", "UserPromptSubmit"]
+                [
+                    "PermissionRequest",
+                    "PostToolUse",
+                    "PreToolUse",
+                    "SessionStart",
+                    "Stop",
+                    "StopFailure",
+                    "UserPromptSubmit"
+                ]
             );
+            let post = &settings["hooks"]["PostToolUse"];
+            assert_eq!(post[0]["matcher"], "");
+            assert_eq!(post[1], user);
         }
         assert_eq!(turn(&kept), turn(&unkept));
-        let windows = settings(None, true);
+        assert_eq!(
+            unkept["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "'/Applications/ConsensFlow 4.app/cf4' session-role --mid-turn"
+        );
+        let post = &windows["hooks"]["PostToolUse"][0]["hooks"][0];
+        assert_eq!(post["command"], cf4.to_string_lossy().as_ref());
+        assert_eq!(post["args"], serde_json::json!(["session-role", "--mid-turn"]));
         assert_eq!(turn(&windows)[0]["hooks"][0]["command"], cf4.to_string_lossy().as_ref());
         assert_eq!(turn(&windows)[0]["hooks"][0]["args"], serde_json::json!(["session-role", "--turn"]));
         // Its launch writes them where Claude Code reads them.

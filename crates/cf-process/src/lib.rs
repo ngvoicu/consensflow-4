@@ -243,13 +243,16 @@ impl Program {
 
 impl Program {
     /// As [`Program::ended_within`], keeping what it printed: `None` when it did not end within
-    /// `limit` (it is ended: it alone, not what it started). What it printed is read until its
-    /// output closes, or for a second more after it ended when something it started holds the
-    /// output open (a login file's agent), and never past `limit`. Its errors are not kept.
+    /// `limit` (it is ended: it alone, not what it started), or what it printed could not be read
+    /// whole by then. That is read until its output closes, or for a second more after it ended
+    /// when something it started holds the output open (a login file's agent). Its errors are not
+    /// kept.
     #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn printed_within(&self, limit: std::time::Duration) -> std::io::Result<Option<Finished>> {
         use std::io::Read as _;
+        use std::sync::mpsc::RecvTimeoutError;
         use std::time::{Duration, Instant};
+        const HELD_OPEN_WAIT: Duration = Duration::from_secs(1);
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         self.configure(&mut command);
@@ -284,11 +287,13 @@ impl Program {
             std::thread::sleep(Duration::from_millis(10));
         };
         let mut stdout = Vec::new();
-        while Instant::now() < give_up {
-            let wait = give_up.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
-            match printed.recv_timeout(wait) {
-                Ok(chunk) => stdout.extend(chunk),
-                Err(_) => break,
+        loop {
+            let left = give_up.saturating_duration_since(Instant::now());
+            match printed.recv_timeout(left.min(HELD_OPEN_WAIT)) {
+                Ok(chunk) if !left.is_zero() => stdout.extend(chunk),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if left >= HELD_OPEN_WAIT => break,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => return Ok(None),
             }
         }
         Ok(Some(Finished { code: status.code(), stdout, stderr: Vec::new() }))
@@ -595,6 +600,22 @@ mod tests {
             .printed_within(std::time::Duration::from_millis(300));
         assert!(slow.unwrap().is_none());
         assert!(began.elapsed() < std::time::Duration::from_secs(3), "{:?}", began.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_program_printed_is_never_cut_short_by_the_limit() {
+        use std::time::Duration;
+        // Its output is still open at the limit: more may come.
+        let more_to_come = Program::new("/bin/sh").args(["-c", "printf some; (sleep 2; printf more) & exit 0"]);
+        assert_eq!(more_to_come.printed_within(Duration::from_millis(300)).unwrap(), None);
+        // It ends about when the limit does, sometimes just before and sometimes just after.
+        let quick = Program::new("/bin/echo").arg("whole");
+        for limit in (0..60).map(Duration::from_millis) {
+            if let Some(done) = quick.printed_within(limit).unwrap() {
+                assert_eq!((done.code, done.stdout.as_slice()), (Some(0), b"whole\n".as_slice()), "{limit:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

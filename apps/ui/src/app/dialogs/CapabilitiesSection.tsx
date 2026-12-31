@@ -254,12 +254,16 @@ function BrowserReadiness({
   }
   // The host's own words where they tell what the window cannot: live install step detail once the
   // host reports provisioning (hiding stale pre-install detail before the first poll answers), why
-  // an install failed, why a ready runtime still offers repair (such as missing Lighthouse), or
-  // what it found of Node.js.
+  // an install failed, why a ready runtime still offers repair or needs a manual prerequisite (such
+  // as missing Lighthouse or npm), or what it found of Node.js.
   const means =
     runtime !== undefined &&
     state === runtime.state &&
-    (state === "ready" ? act !== undefined : state === "provisioning" || act === undefined || state === "failed")
+    runtime.detail !== undefined &&
+    runtime.detail !== "" &&
+    (state === "ready"
+      ? act !== undefined || runtime.manualPrerequisite !== undefined
+      : state === "provisioning" || act === undefined || state === "failed")
       ? runtime.detail
       : undefined;
   return (
@@ -1343,11 +1347,23 @@ export function CapabilitiesSection({
     if (now.ok) {
       took(now.view);
     }
-    const state = now.ok ? now.view.browserRuntime?.state : undefined;
-    if (state === "ready") {
+    const runtime = now.ok ? now.view.browserRuntime : undefined;
+    const state = runtime?.state;
+    const detail = runtime?.detail?.trim() ? runtime.detail : undefined;
+    const readyIncomplete =
+      state === "ready" &&
+      (runtimeAct(runtime) !== undefined || runtime?.manualPrerequisite !== undefined || detail !== undefined);
+    if (state === "ready" && !readyIncomplete) {
       const words = `ConsensFlow browser runtime is ready on ${hostLabel}.`;
       setOutcome({ ok: true, words });
       onSaid?.(words);
+    } else if (state === "ready") {
+      // The browser works, but an optional component (such as Lighthouse) still failed or needs
+      // manual setup: report the failure instead of announcing full readiness.
+      const words = !answer.ok
+        ? `Could not repair browser runtime: ${answer.why}`
+        : detail ?? runtime?.manualPrerequisite ?? `Browser runtime on ${hostLabel} still needs repair.`;
+      setOutcome({ ok: false, words });
     } else if (state !== "provisioning") {
       // One still going on is said as that, and read again until it has ended: it has not failed.
       setOutcome({ ok: false, words: `Not installed: ${answer.ok ? `the browser runtime on ${hostLabel} is not ready.` : answer.why}` });

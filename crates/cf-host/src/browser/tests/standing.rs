@@ -222,6 +222,34 @@ fn desktop_agents_wait_a_minute_for_an_agents_question_and_five_for_the_owners_o
     assert!(waits_for_owner(call.join().unwrap()));
 }
 
+/// The owner took longer to allow the browser than desktop agents wait, and one in another CF4 home
+/// has begun to work.
+#[test]
+fn a_sign_in_page_never_opens_over_desktop_work_of_another_home() {
+    let host = MockHost::new();
+    *host.state.owner_step.lock().unwrap() = Some(OwnerStep::Allow);
+    host.ask_for_login(&team().0, LOGIN);
+    host.wait_for(BrowserAuthState::AwaitingAllow);
+    let lock = host.home.path().join("desktop.lock");
+    let (peer, _request) = BrowserService::desktop_test_browser_in_session(&host.home.path().join("b"), &lock, || {});
+    assert!(peer.try_desktop_worker().is_none());
+    host.desktop_waits_for(MINUTE);
+    let worker = peer.try_desktop_worker().unwrap();
+
+    host.report(StandingEvent::Connected, BrowserAuthState::Ready);
+    let error = || host.status().pending_login_requests[0].open_error.clone();
+    wait_until("the reason on the card", || error().is_some_and(|why| why.contains("using the desktop")));
+    let show = HostRequest::BrowserAuthOpen { request_id: Some("login-1".to_owned()) };
+    assert_eq!(host.refused(show.clone()), "browser-cleanup-pending");
+    assert!(host.state.take_owner_log().is_empty(), "nothing came in front of the other home's work");
+
+    drop(worker);
+    host.owner(show);
+    assert_eq!(host.state.take_owner_log(), [format!("show login-1 {LOGIN}"), "window None".to_owned()]);
+    assert_eq!(error(), None);
+    assert!(peer.try_desktop_worker().is_none());
+}
+
 #[test]
 fn desktop_agents_go_on_as_soon_as_nobody_needs_the_page_any_more() {
     type End = fn(&MockHost);
@@ -428,7 +456,8 @@ mod with_chrome {
     use super::*;
 
     /// Notes how it was started. The first one stays, and a later one hands its page over to it. Tells
-    /// where it listens as the file `answers` says: with its process number, or with what is in there.
+    /// where it listens as the file `answers` says: with its process number (`PID` in there, or nothing
+    /// at all), or with what is in there.
     const CHROME: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 for argument in "$@"; do
@@ -441,7 +470,7 @@ if ! mkdir "$here/running" 2>/dev/null; then
 fi
 trap 'rmdir "$here/running"; exit 0' TERM
 if [ -e "$here/answers" ]; then
-  who=$(cat "$here/answers")
+  who=$(sed "s/PID/$$/" "$here/answers")
   cp "$profile/DevToolsActivePort" "$here/port-before"
   printf '40123\n/devtools/browser/%s' "${who:-$$}" > "$profile/new" && mv "$profile/new" "$profile/DevToolsActivePort"
 fi
@@ -613,10 +642,13 @@ while :; do sleep 0.05; done
     }
 
     #[test]
-    fn a_chrome_that_says_no_waits_for_its_owner_and_any_other_answer_leads_to_the_setup() {
+    fn a_chrome_that_is_there_waits_for_its_owner_and_one_that_is_not_leads_to_the_setup() {
         for (answers, state) in [
             ("refuses", BrowserAuthState::Disconnected),
+            ("PID-hangs-up", BrowserAuthState::Disconnected),
+            ("PID-breaks-off", BrowserAuthState::Disconnected),
             ("is-gone", BrowserAuthState::AwaitingSetup),
+            ("listens-nowhere", BrowserAuthState::AwaitingSetup),
             ("1-is-another-program", BrowserAuthState::AwaitingSetup),
         ] {
             let Some(host) = ChromeHost::set_up(Some(answers)) else { return };
@@ -624,6 +656,36 @@ while :; do sleep 0.05; done
             host.wait_for(state);
             assert_eq!(host.connections().len(), 1, "{answers}: asked once");
         }
+    }
+
+    /// Chrome writes its port once per start. A port forgotten too early leaves its owner in a setup
+    /// that they have done already.
+    #[test]
+    fn after_an_interrupted_question_connect_asks_the_same_chrome_again() {
+        for answers in ["PID-hangs-up-at-first", "PID-breaks-off-at-first"] {
+            let Some(host) = ChromeHost::set_up(Some(answers)) else { return };
+            host.open();
+            host.wait_for(BrowserAuthState::Disconnected);
+            assert_eq!(host.port_file(), "0");
+            host.open();
+            host.wait_for(BrowserAuthState::Ready);
+            let connections = host.connections();
+            assert_eq!((connections.len(), &connections[0]), (2, &connections[1]), "{answers}");
+        }
+    }
+
+    /// The owner turns the switch off, and on again later.
+    #[test]
+    fn a_port_that_is_gone_is_not_tried_again() {
+        let Some(host) = ChromeHost::set_up(Some("listens-nowhere")) else { return };
+        host.open();
+        host.wait_for(BrowserAuthState::AwaitingSetup);
+        host.open();
+        assert_eq!(host.connections().len(), 1);
+        let pid = host.svc.browser_pid().unwrap();
+        std::fs::write(host.profile().join("DevToolsActivePort"), format!("40124\n/devtools/browser/{pid}")).unwrap();
+        host.wait_for(BrowserAuthState::Ready);
+        assert!(host.connections()[1].starts_with(&format!("ws://127.0.0.1:40124/devtools/browser/{pid} ")));
     }
 
     #[test]

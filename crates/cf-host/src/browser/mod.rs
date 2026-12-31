@@ -172,6 +172,8 @@ pub enum BrowserEngineError {
     Cancelled(String),
     #[error("browser session closed: {0}")]
     SessionClosed(String),
+    #[error("browser does not listen: {0}")]
+    NotListening(String),
     #[error("browser engine error: {0}")]
     Internal(String),
 }
@@ -2261,7 +2263,9 @@ fn check_login_handover_supported(os: &str, env: &Env) -> Result<(), String> {
 
 fn safe_authenticated_engine_error(err: &BrowserEngineError) -> &'static str {
     match err {
-        BrowserEngineError::Unavailable(_) => "authenticated browser engine unavailable",
+        BrowserEngineError::Unavailable(_) | BrowserEngineError::NotListening(_) => {
+            "authenticated browser engine unavailable"
+        }
         BrowserEngineError::Unsupported(_) => "authenticated browser action unsupported",
         BrowserEngineError::Refused(_) => "authenticated browser action refused",
         BrowserEngineError::Timeout(_) => "authenticated browser session timed out",

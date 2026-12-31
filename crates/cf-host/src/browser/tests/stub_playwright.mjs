@@ -11,7 +11,9 @@ const TITLES = {
   "title-with-half-an-emoji": "Party \ud83c",
 };
 
-const log = (line) => fs.appendFileSync(new URL("./stub.log", import.meta.url), `${line}\n`);
+const LOG = new URL("./stub.log", import.meta.url);
+const log = (line) => fs.appendFileSync(LOG, `${line}\n`);
+const hasConnectedBefore = () => fs.existsSync(LOG) && fs.readFileSync(LOG, "utf8").includes("connect ");
 const soon = (work) => void setTimeout(work, 50);
 
 /** Everybody who listens to the running Chrome. */
@@ -42,6 +44,29 @@ function makeFrame(name, parent = null) {
   };
   parent?.children.push(name);
   return frame;
+}
+
+/** What sites embed to tell people from programs: a frame of the vendor, with the check in a frame of its own. */
+function embedBotCheck(page) {
+  // The link is in the middle of the page. A check that is not in the link is below it.
+  const box = { x: 0, y: page.does("link-around") ? 0 : 100, width: 10, height: 10 };
+  const isAt = (x, y) => x < box.x + box.width && y >= box.y && y < box.y + box.height;
+  const iframe = {
+    getBoundingClientRect: () => ({ left: box.x, top: box.y }),
+    getRootNode: () => ({
+      activeElement: page.does("with-the-focus") ? iframe : null,
+      elementFromPoint: (x, y) => (isAt(x, y) && !page.does("under-a-cover") ? iframe : null),
+    }),
+  };
+  const vendor = Object.assign(makeFrame("vendor", page.main), {
+    url: () => "https://challenges.cloudflare.com/turnstile/if/ov2/normal",
+    frameElement: async () => ({
+      boundingBox: async () => box,
+      evaluate: async (work, arg) => work(iframe, arg),
+      dispose: async () => {},
+    }),
+  });
+  return [vendor, Object.assign(makeFrame("check", vendor), { url: () => "about:srcdoc" })];
 }
 
 /** A document whose whole view is a component with a scrolling box inside it, seen only if it is open. */
@@ -92,12 +117,14 @@ function makeCdpSession(page) {
 
 /** The folder Chrome saves in. There is one for the whole browser. */
 let downloadFolder;
+/** The start of this name that is short enough to be kept, and so the name an agent's file gets. */
+const SHORTENED = `${"a".repeat(156)}.csv`;
 
 /** Chrome saves a file that says where it came from. */
 function chromeDownloads(frameId, name, content, { state = "completed", takes = 50 } = {}) {
   const guid = `${name}-${frameId}`;
   const filePath = path.join(downloadFolder, name);
-  tellDebuggers("Browser.downloadWillBegin", { frameId, guid });
+  tellDebuggers("Browser.downloadWillBegin", { frameId, guid, suggestedFilename: name });
   setTimeout(() => {
     if (state === "completed") fs.writeFileSync(filePath, content);
     tellDebuggers("Browser.downloadProgress", { guid, state, filePath });
@@ -134,7 +161,12 @@ class Page extends EventEmitter {
   emulateMedia = async () => {};
   addInitScript = async () => log(`script in ${this.at.split("#")[0]}`);
   ariaSnapshotJSON = async () => [{ role: "link", name: "Next", ref: "e1", active: true }];
-  getByRef = () => ({ evaluate: async () => LINK, click: async () => this.clicked() });
+  getByRef = () => ({
+    evaluate: async () => LINK,
+    click: async () => this.clicked(),
+    elementHandle: async () => ({ ownerFrame: async () => this.frameOfLink(), dispose: async () => {} }),
+  });
+  frameOfLink = () => (this.does("link-in-the-captcha") ? this.embedded.at(-1) : this.main);
   waitForEvent = (event) => new Promise((resolve) => this.once(event, resolve));
   requests = () => new Promise((resolve) => setTimeout(() => resolve(this.asked), 300));
 
@@ -145,6 +177,7 @@ class Page extends EventEmitter {
     if (this.does("silent-frame")) this.embedded = [makeFrame("silent", this.main), makeFrame("answering", this.main)];
     if (this.does("embedded-frame")) this.embedded = [Object.assign(makeFrame("embedded", this.main), { id: "embedded" })];
     if (this.does("beside-a-frame-that-hangs")) this.embedded = [Object.assign(makeFrame("stuck", this.main), { hangs: true })];
+    if (this.does("captcha")) this.embedded = embedBotCheck(this);
     this.hangs = this.does("waits-for-a-slow-site");
     this.answers(url);
     if (this.does("dies-soon")) soon(() => context.emit("close"));
@@ -197,9 +230,15 @@ class Page extends EventEmitter {
       from = "opened";
       tellDebuggers("Target.targetCreated", { targetInfo: { targetId: from, openerId: this.id } });
     }
-    if (this.does("owner-downloads")) chromeDownloads("owner", "private.csv", "the owner's");
+    const name = this.does("a-long-name") ? SHORTENED.replace("a.", `${"a".repeat(40)}.`) : "report.csv";
+    if (this.does("a-name-too-long-for-the-disk")) {
+      chromeDownloads("owner", `${"a".repeat(300)}.csv`, "", { state: "canceled" });
+    } else if (this.does("owner-downloads")) {
+      const ofOwner = this.does("the-same-name") ? name : this.does("a-long-name") ? SHORTENED : "private.csv";
+      chromeDownloads("owner", ofOwner, "the owner's");
+    }
     const state = this.does("breaks-off") ? "canceled" : "completed";
-    if (!this.does("only-owner")) chromeDownloads(from, "report.csv", this.at, { state, takes: this.does("takes-long") ? 11_000 : 50 });
+    if (!this.does("only-owner")) chromeDownloads(from, name, this.at, { state, takes: this.does("takes-long") ? 11_000 : 50 });
   }
 
   /** As `window.open` does. Playwright announces a page only after its first answer, and to its opener only if that is still there. */
@@ -292,13 +331,19 @@ const running = new Context();
 /** The one browser of this process: a running Chrome, or one that was launched. */
 let context = running;
 
-/** The address says how Chrome answers. A number is the one of its process. */
+/** The address says how Chrome answers. A number is the one of its process. What it does "at first" it does once. */
 async function connectOverCDP(endpoint, options) {
+  let how = endpoint.split("/").at(-1);
+  if (how.includes("at-first") && hasConnectedBefore()) how = how.split("-")[0];
   log(`connect ${endpoint} ${JSON.stringify(options)}`);
-  const how = endpoint.split("/").at(-1);
+  const fails = (why) => {
+    throw new Error(`browserType.connectOverCDP: WebSocket error: ${why}\nCall log:\n  - <ws connecting> ${endpoint}`);
+  };
   if (how.startsWith("asks")) await new Promise(() => {});
-  if (how.startsWith("refuses")) throw new Error("WebSocket error: unexpected server response: 403 Forbidden");
-  if (how.startsWith("is-gone")) throw new Error("WebSocket error: unexpected server response: 404 Not Found");
+  if (how.startsWith("refuses")) fails(`${endpoint} 403 Forbidden`);
+  if (how.startsWith("is-gone")) fails(`${endpoint} 404 Not Found`);
+  if (how.startsWith("listens-nowhere")) fails("connect ECONNREFUSED 127.0.0.1:9");
+  if (how.includes("hangs-up")) fails("socket hang up");
   if (!how.includes("without-tabs")) running.show(new Page("https://owner.test/mail"));
   const session = () =>
     new Debugger({
@@ -322,7 +367,11 @@ async function connectOverCDP(endpoint, options) {
         downloadFolder = downloadPath;
       },
     });
-  return { contexts: () => [running], newBrowserCDPSession: async () => session(), close: async () => log("let go") };
+  const newBrowserCDPSession = async () => {
+    if (how.includes("breaks-off")) throw new Error("Target page, context or browser has been closed");
+    return session();
+  };
+  return { contexts: () => [running], newBrowserCDPSession, close: async () => log("let go") };
 }
 
 export const chromium = {
