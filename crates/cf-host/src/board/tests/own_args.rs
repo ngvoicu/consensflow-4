@@ -177,7 +177,14 @@ async fn a_members_own_arguments_are_kept_as_given_and_dropped_from_its_launch_o
     let settings: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
     assert_eq!(settings["model"], "opus", "{settings}");
     assert_eq!(settings["permissions"]["defaultMode"], "bypassPermissions");
-    assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "his stop");
+    let stop = &settings["hooks"]["Stop"];
+    let board = &stop[0]["hooks"][0];
+    if cfg!(windows) {
+        assert_eq!(board["args"], serde_json::json!(["session-role", "--stop"]));
+    } else {
+        assert!(board["command"].as_str().unwrap().ends_with(" session-role --stop"));
+    }
+    assert_eq!(stop[1]["hooks"][0]["command"], "his stop");
     // Kept as they were.
     assert_eq!(member(&rt, &p, "w2").args, own);
 

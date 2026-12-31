@@ -1406,7 +1406,7 @@ fn a_hook_reads_an_event_past_what_it_takes_to_its_end_and_says_nothing() {
     let env = Env::from_pairs([("CF4_MEMBER", "rg-w1".to_owned()), ("HOME", dir.path().to_string_lossy().into())]);
     let output = "x".repeat(3 << 20);
     let event = format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"{output}"}}"#);
-    for mode in ["--mid-turn", "--turn", "--guard", "--stop-failure", "--status-line"] {
+    for mode in ["--mid-turn", "--turn", "--guard", "--stop", "--stop-failure", "--status-line"] {
         let args = ["session-role", mode].map(str::to_owned);
         let (mut unread, mut out, mut err) = (event.as_bytes(), Vec::new(), Vec::new());
         assert_eq!(run(&args, &env, dir.path(), &mut unread, &mut out, &mut err), 0, "{mode}");
@@ -1971,6 +1971,45 @@ fn the_stop_hook_has_agy_go_on_after_a_404_without_asking_the_host() {
         assert_eq!(stop(event), nothing, "{event:?}");
     }
     assert!(all(&mut heard).is_empty());
+}
+
+/// Claude Code 2.1.358 can keep reporting Working across both hooks. The worker's own
+/// conversation arguments may leave the session entirely in its hands.
+#[cfg(unix)]
+#[test]
+fn claude_worker_stop_and_prompt_submit_are_silent_and_sessionless() {
+    const SILENT: (u8, String, String) = (0, String::new(), String::new());
+    let shell = [("CF4_MEMBER", "rg-w1"), ("CF4_ROLE", "worker"), ("CF4_SESSION_FROM", "OWN"), ("OWN", "s-1")];
+    let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let host = socket_host_telling(Does::Answers, 2, tell);
+    let hook = |mode: &str, event: &serde_json::Value| {
+        assert_eq!(cf4_with(&host.socket, &shell, &["session-role", mode], &event.to_string()), SILENT);
+    };
+    let stop = serde_json::json!({
+        "hook_event_name": "Stop", "session_id": "s-1", "last_assistant_message": "private reply",
+        "background_tasks": [{"id": "b-1", "type": "shell", "status": "running"}], "session_crons": [],
+    });
+    let submit = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-1", "prompt": "go"});
+    let mut done = stop.clone();
+    done["background_tasks"][0]["status"] = "completed".into();
+    hook("--stop", &done);
+    for (mode, event) in [("--stop", &stop), ("--mid-turn", &submit)] {
+        let mut child = event.clone();
+        child["agent_id"] = "child".into();
+        hook(mode, &child);
+        assert!(all(&mut heard).is_empty());
+    }
+
+    hook("--stop", &stop);
+    hook("--mid-turn", &submit);
+    assert!(matches!(
+        &all(&mut heard)[..],
+        [
+            HostRequest::Board { call: BoardCall::PromptOpen, session: None, .. },
+            HostRequest::Board { call: BoardCall::Started, session: None, .. }
+        ]
+    ));
+    host.serving.join().unwrap();
 }
 
 /// agy keeps reporting work after a root turn leaves a command running. Only then does the

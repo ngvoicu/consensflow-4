@@ -322,6 +322,9 @@ struct LivePane {
     /// else, with whatever came beside it. Retired at turn end or on a fresh
     /// turn or delivery. A delayed Working belongs to an early read below.
     read_this_turn: Option<Brought>,
+    /// The last message read before a prompt opened during background work. Retry and
+    /// interruption still cover the whole Working interval, even across several prompts.
+    read_before_prompt: Option<i64>,
     /// Adopted once by Working unless another delivery is submitted first.
     early_read: Option<EarlyRead>,
     /// A later line was submitted. Stop replaying the old read but keep
@@ -500,6 +503,18 @@ fn is_passive_block(root: &cf_proto::Osc7501Record, passive: Option<&str>) -> bo
 }
 
 impl LivePane {
+    fn read_in_reported_turn(&self) -> Option<i64> {
+        self.read_this_turn.as_ref().and_then(Brought::kept).or(self.read_before_prompt)
+    }
+
+    /// Only a harness-reported end retires both the replay and its recovery evidence.
+    fn finish_turn_reads(&mut self) -> Option<i64> {
+        self.read_this_turn = None;
+        self.read_before_prompt = None;
+        self.early_read = None;
+        self.submitted_after.take()
+    }
+
     /// What its harness reports, as the board takes it ([`passive_block_taken`]).
     fn taken(&self, root: cf_proto::Osc7501Record) -> cf_proto::Osc7501Record {
         passive_block_taken(root, self.passive_permission_block, self.passive_taken, self.telling.in_turn())

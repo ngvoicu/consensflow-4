@@ -1,5 +1,5 @@
-//! agy 1.6.5 reports `working` while a background command, timer or sub-agent runs. Only hooks
-//! mark the turns in between. The board may deliver a message and must keep the terminal alive.
+//! agy 1.6.5 and Claude Code 2.1.358 can keep reporting `working` across turns during background
+//! work. The board may deliver a message and must keep the terminal alive.
 
 use cf_proto::Osc7501Record;
 
@@ -47,13 +47,17 @@ impl Terminal {
     }
 
     async fn reports(&self, state: ProgramState) {
+        self.reports_from("antigravity", state, None).await;
+    }
+
+    async fn reports_from(&self, app: &str, state: ProgramState, msg: Option<&str>) {
         let root = Osc7501Record {
             state,
             kind: None,
-            app: Some("antigravity".to_owned()),
+            app: Some(app.to_owned()),
             id: None,
             progress: None,
-            msg: None,
+            msg: msg.map(str::to_owned),
             blocked_seq: None,
         };
         self.pane.inject_fallback_status(root);
@@ -156,17 +160,139 @@ async fn messages_reach_an_open_prompt_one_a_turn_while_background_work_goes_on(
     t.turn_starts();
     assert_eq!(t.reads(), (vec!["second".to_owned()], false));
 
-    // A turn the person began at that prompt is given what the last was; the board's line after it
-    // brings the next message.
-    let third = t.arrives("third");
+    // The person starts a turn before the board can type a line.
+    t.arrives("third");
     t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
-    t.turn_starts();
-    assert_eq!(t.reads(), (vec!["second".to_owned()], true));
-    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
-    assert_eq!(t.told(), Some(third));
     t.turn_starts();
     assert_eq!(t.reads(), (vec!["third".to_owned()], false));
+    assert_eq!(t.reads(), (vec!["third".to_owned()], true));
     assert_eq!(t.pane.snapshot().root_status.map(|root| root.state), Some(ProgramState::Working));
+}
+
+#[tokio::test]
+async fn a_session_start_or_compaction_leaves_the_prompt_open_for_the_next_line() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    t.arrives("first");
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    let compact = BoardCall::TeamNews { told: None, compacted: true, starts: false, ends: false };
+    let start = BoardCall::TeamNews { told: None, compacted: false, starts: true, ends: false };
+    for (session, call) in [
+        (Some("current"), compact.clone()),
+        (None, compact),
+        (Some("cleared"), BoardCall::Started),
+        (Some("new"), start),
+    ] {
+        t.rt.handle(Some(CURRENT), Some("p"), session, None, call).unwrap();
+        assert!(t.live(|live| !live.telling.at_work() && live.read_this_turn.is_some()), "{session:?}");
+    }
+    let next = t.arrives("next");
+    assert_eq!(t.told(), Some(next));
+    t.turn_starts();
+    assert!(t.live(|live| live.telling.at_work()));
+    assert_eq!(t.reads(), (vec!["next".to_owned()], false));
+}
+
+/// A read before the open prompt is recovery evidence for the earlier turn alone.
+/// The board's next line can fail before the agent reads it.
+#[tokio::test]
+async fn an_error_before_reading_the_next_line_at_an_open_prompt_retries_only_an_ordinary_failure() {
+    use cf_engine::telling::ERROR_RETRY_DELAY_MS;
+
+    for case in ["ordinary", "refused", "rested"] {
+        let t = Terminal::at_work(MemberRole::Worker).await;
+        let first = t.arrives("first");
+        assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+        t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+        let second = t.arrives("second");
+        assert_eq!(t.told(), Some(second));
+        t.calls(CURRENT, BoardCall::Started).unwrap();
+        assert!(t.live(|live| live.read_before_prompt == Some(first) && live.telling.about_to_read()));
+
+        if case == "rested" {
+            assert!(!t.rt.error_streaks.record(t.key.member, CONSECUTIVE_ERROR_COOLDOWN_AFTER));
+        }
+        let refused = (case == "refused").then(|| refusal(cf_harness::record::Refused::Rate));
+        t.reports(ProgramState::Error).await;
+        let seq = t.live(|live| live.error_seq);
+        let stood = t.rt.uptime_ms().as_u64() + 3_000;
+        t.rt.error_stood_at(t.key, &t.pane_id, seq, Some("API Error".into()), (refused, None), || UptimeMs(stood));
+        assert_eq!(t.rt.next_unread(t.key), Some(second));
+        let mut telling = t.live(|live| live.telling.clone());
+        let due = stood + ERROR_RETRY_DELAY_MS;
+        if case == "ordinary" {
+            assert_eq!(telling.next(due - 1, Some(second), false), Step::Nothing);
+            assert_eq!(telling.next(due, Some(second), false), Step::TypeLine { upto: second });
+        } else {
+            // Even a later Idle must not restore ordinary delivery retries.
+            telling.status(stood + 1, Some(ProgramState::Idle));
+            assert_eq!(telling.next(due, Some(second), false), Step::Nothing, "{case}");
+            assert_eq!(telling.held(due, Some(second)), Some(cf_engine::Hold::Errored), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_worker_prompt_submit_stops_enter_retries_before_the_first_tool_call() {
+    let t = Terminal::at_work(MemberRole::Worker).await;
+    let ledger = t.rt.board.ledger();
+    ledger.task_set_blind(t.key.task.unwrap(), true).unwrap();
+    let first = t.arrives("first");
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.reports_from("claude-code", ProgramState::Working, Some("1 shell still running")).await;
+    assert_eq!(t.told(), Some(first));
+    t.calls(CURRENT, BoardCall::Started).unwrap();
+    // No next OSC state or tool use while the model thinks beyond the Enter grace.
+    let later = t.rt.uptime_ms().as_u64() + cf_engine::telling::TYPED_GRACE_MS + 1;
+    let mut telling = t.live(|live| live.telling.clone());
+    assert!(telling.at_work() && telling.about_to_read());
+    assert_eq!(telling.next(later, Some(first), false), Step::Nothing);
+    assert_eq!(telling.held(later, Some(first)), Some(cf_engine::Hold::Working));
+    assert_eq!(ledger.conversation_of(t.key.member, t.key.task).unwrap(), None);
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+}
+
+/// A notification may start a turn without UserPromptSubmit. Its first board call can
+/// itself be Inbox. Only the transition at the open prompt retires the previous replay.
+#[tokio::test]
+async fn a_worker_reads_fresh_at_an_open_prompt_even_without_board_input_or_a_start_hook() {
+    for start in [Some(BoardCall::Started), Some(BoardCall::MidTurnCheck), None] {
+        let t = Terminal::at_work(MemberRole::Worker).await;
+        t.arrives("first");
+        assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+        let second = t.arrives("second");
+        assert_eq!(t.reads(), (vec!["first".to_owned()], true));
+        t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+        t.calls(ENDED, BoardCall::Started).unwrap();
+        assert!(t.live(|live| !live.telling.at_work() && live.read_this_turn.is_some()));
+        if let Some(call) = start {
+            t.calls(CURRENT, call).unwrap();
+            assert!(t.live(|live| live.telling.at_work() && live.read_this_turn.is_none()));
+        }
+        assert_eq!(t.reads(), (vec!["second".to_owned()], false));
+        t.arrives("third");
+        t.calls(CURRENT, BoardCall::Started).unwrap();
+        assert_eq!(t.reads(), (vec!["second".to_owned()], true));
+        let marker = t.rt.board.ledger().turn_under_way(t.key.member).unwrap();
+        assert_eq!(marker, Some((10_000, Some(second), text::CutBy::Host.code())));
+        assert_eq!(t.live(LivePane::read_in_reported_turn), Some(second));
+        t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+        t.reports(ProgramState::Idle).await;
+        assert_eq!(t.live(LivePane::read_in_reported_turn), None);
+    }
+}
+
+#[tokio::test]
+async fn interruption_keeps_the_last_read_across_a_background_turn_without_new_mail() {
+    let t = Terminal::at_work(MemberRole::Chief).await;
+    let first = t.arrives("first");
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.turn_starts();
+    assert_eq!(t.reads(), (Vec::new(), false));
+    assert!(t.rt.end_pane(t.key));
+    let marker = t.rt.board.ledger().turn_under_way(t.key.member).unwrap();
+    assert_eq!(marker, Some((10_000, Some(first), text::CutBy::Person.code())));
 }
 
 /// A worker's sessionless start or, if that hook failed, its own first call must close
@@ -293,4 +419,16 @@ async fn an_open_prompt_does_not_rearm_failed_starts_or_start_a_stopped_seat() {
     assert!(rt.slots()[&held].live.is_none());
     assert!(rt.slots().get(&PaneKey::own(counsel.id)).is_none_or(|slot| slot.live.is_none()));
     assert!(rt.board.ledger().member(counsel.id).unwrap().unwrap().stopped);
+}
+
+#[tokio::test]
+async fn done_after_an_open_prompt_turn_still_counts_earlier_read_as_read_work() {
+    let t = Terminal::at_work(MemberRole::Worker).await;
+    t.arrives("first");
+    assert_eq!(t.reads(), (vec!["first".to_owned()], false));
+    t.calls(CURRENT, BoardCall::PromptOpen).unwrap();
+    t.calls(CURRENT, BoardCall::Started).unwrap();
+    assert!(t.live(|live| live.read_this_turn.is_none() && live.read_before_prompt.is_some()));
+    let end = t.rt.record_report(t.key, &t.pane_id, Some((ProgramState::Done, None))).expect("turn end");
+    assert!(end.read_work);
 }

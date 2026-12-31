@@ -36,9 +36,9 @@ pub(crate) enum Asked<'a> {
     Quiet,
     /// What changed of the team, as a turn starts (`BCC-05`).
     Turn,
-    /// How many messages wait, between the tool calls of a turn.
+    /// Mark a turn's start silently, or ask how many messages wait between tool calls.
     MidTurn,
-    /// Whether to go on, as an agy turn ends (`ITR-04`).
+    /// Report a prompt left open with background work, or ask agy to go on (`ITR-04`).
     Stop,
     /// Nothing: the host is told why a Claude Code turn failed.
     StopFailure,

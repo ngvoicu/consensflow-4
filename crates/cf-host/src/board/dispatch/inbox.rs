@@ -54,6 +54,8 @@ impl InboxRead {
             live.acked = acked;
         }
         if self.brought.as_ref().and_then(Brought::kept).is_some() {
+            // The new receipt supersedes any message from before the prompt.
+            live.read_before_prompt = None;
             live.submitted_after = None;
         }
         live.read_this_turn = self.brought;

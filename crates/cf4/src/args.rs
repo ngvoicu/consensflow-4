@@ -25,13 +25,13 @@ pub enum SessionRoleMode {
     /// `--turn`: as a turn starts, tell the host the session and print what changed of the team
     /// since the terminal was last told (`BCC-05`).
     Turn,
-    /// `--mid-turn`: between the tool calls of a turn, print how many messages wait (`m-8191`).
+    /// `--mid-turn`: silently mark a turn's start or print how many messages wait between tool calls.
     MidTurn,
     /// `--guard`: before a call of one of the board's tools, print that it is denied where a
     /// sub-agent makes it, and nothing where the terminal's own agent does. Asks no host.
     Guard,
-    /// `--stop`: as an agy turn ends, print that it goes on where the model service's 404 ended
-    /// it (`ITR-04`), or tell the host when the prompt opens with work still running.
+    /// `--stop`: tell the host when Claude Code or agy opens the prompt with work still running.
+    /// For an agy turn ended by a model service 404, ask it to go on (`ITR-04`).
     Stop,
     /// `--permission-timeout`: Claude Code `PermissionRequest` hook (`m-5570`); skips non-tool
     /// interactive prompts immediately, otherwise waits up to 120s (or test override in `1..=120s`)

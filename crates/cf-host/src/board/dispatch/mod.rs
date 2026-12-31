@@ -318,6 +318,11 @@ impl BoardRuntime {
             self.reprobe_unconfirmed_before_call(&mut turn, &caller, request.project, &call);
         }
 
+        // Inbox can itself be the first call at an open prompt. Close it before taking
+        // the replay snapshot below. Execution rechecks the line after any ledger wait.
+        request.check_line(self)?;
+        self.note_turn_by_hook(&caller, request.pass, request.session, &call);
+
         // The change, with its receipt.
         let mut changes = Changes::default();
         if let (Caller::Member(member), false) = (&caller, kind.looks) {
@@ -432,7 +437,6 @@ impl BoardRuntime {
         // Socket cancellation is independent of the turn, including while
         // waiting to enter the ledger transaction.
         running.request.check_line(self)?;
-        self.note_turn_by_hook(&running.caller, running.request.pass, &call);
         match call {
             BoardCall::ProjectLookup { .. }
             | BoardCall::ProjectStart { .. }

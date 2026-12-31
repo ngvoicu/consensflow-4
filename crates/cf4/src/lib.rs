@@ -908,7 +908,9 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         SessionRoleMode::Stop => {
             let answer = cf_harness::agy::stop_answer(&event);
             // Only turn starts name the session. Older hosts may ignore this call or close the line.
-            if answer.is_none() && cf_harness::agy::leaves_work_running(&event) {
+            if answer.is_none()
+                && (cf_harness::agy::leaves_work_running(&event) || cf_harness::claude::leaves_work_running(&event))
+            {
                 on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::PromptOpen).await.ok());
             }
             return print_answer(out, answer);
@@ -916,8 +918,8 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         // Grok Build's, in a task: that it runs is all it is for (its adapter's `hooks`). The host is
         // not told the session, which may be one left.
         SessionRoleMode::Quiet if cf_harness::session_role::is_stop(&event) => return,
-        // Agy runs this hook even when a worker's own conversation arguments omit --quiet.
-        // Mark the first model call without naming a session. Later calls ask what waits.
+        // A worker's Claude Code prompt submission or first agy model call marks a turn
+        // without naming a session, even without --quiet. Later steps ask what waits.
         SessionRoleMode::MidTurn => {
             if of_a_sub_agent(env, &event) {
                 return;

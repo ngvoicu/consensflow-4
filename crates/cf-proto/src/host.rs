@@ -150,7 +150,7 @@ use crate::quota::QuotaStatusView;
 // `TerminalView::harness`, which says what the terminal's keys are for.
 // 34 also adds native_memory_enabled to HostCapabilitiesSet and HostCapabilitiesView,
 // plus HostCapabilitiesChanged for subscribed person connections.
-// 34 also adds `BoardCall::PromptOpen` for agy's Stop hook. The hook tolerates an older host.
+// 34 also adds `BoardCall::PromptOpen` for the Stop hooks of agy and Claude Code. Both tolerate an older host.
 // 34 also makes the CF4 browser one Chrome that stays open and belongs to the owner:
 // `HostRequest::BrowserAuthOpen` takes `request_id` in place of `url` and `focus_if_open`,
 // `BrowserLoginDone` takes the place of `BrowserAuthResume`, `BrowserAuthState` has seven

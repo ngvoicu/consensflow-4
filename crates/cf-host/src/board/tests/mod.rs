@@ -269,6 +269,7 @@ pub(super) fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> L
         said_with_its_report: false,
         last_seen_reply: None,
         read_this_turn: None,
+        read_before_prompt: None,
         early_read: None,
         submitted_after: None,
         took_up: None,

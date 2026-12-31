@@ -14,7 +14,7 @@ pub(super) struct TurnEnd {
     prev_reply: Option<ReplyCursor>,
     line: Option<String>,
     retrying: bool,
-    read_work: bool,
+    pub(super) read_work: bool,
     pub(super) failed: bool,
     pub(super) refusal_first: bool,
 }
@@ -870,7 +870,7 @@ impl BoardRuntime {
                 discover = discover.or_else(|| self.to_discover(live));
             }
             let failed = turn_ended && live.failed_link_turn();
-            let read_work = live.read_this_turn.as_ref().and_then(Brought::kept).is_some();
+            let read_work = live.read_in_reported_turn().is_some();
             // Idle or withdrawal ends an active turn too. A fresh Done can
             // complete an early read even when no Working was observed. Do not
             // synthesize the separate Done-only board callbacks below.
@@ -880,9 +880,7 @@ impl BoardRuntime {
                         && state == Some(ProgramState::Done)
                         && before_state != state))
             {
-                live.read_this_turn = None;
-                live.early_read = None;
-                submitted_after = live.submitted_after.take();
+                submitted_after = live.finish_turn_reads();
                 turn_ended_row = true;
             }
             // A harness that reports anything but an error is over its error, or the person had a
@@ -1251,6 +1249,7 @@ impl BoardRuntime {
                 live.quota_recover_now = false;
                 live.quota_recover_on_unread = false;
                 let was_in_turn = live.telling.error_stood(cooldown.is_none());
+                // A read before the prompt opened cannot acknowledge the line that just failed.
                 let read = live.read_this_turn.is_some() || live.early_read.is_some();
                 if was_in_turn && !read {
                     if refused.is_none() && rested.is_none() {
@@ -1261,9 +1260,7 @@ impl BoardRuntime {
                 }
                 ended_turn = was_in_turn || live.early_read.is_some() || live.submitted_after.is_some();
                 if ended_turn {
-                    live.read_this_turn = None;
-                    live.early_read = None;
-                    submitted_after = live.submitted_after.take();
+                    submitted_after = live.finish_turn_reads();
                     named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
                         (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
                     });

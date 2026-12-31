@@ -983,7 +983,7 @@ impl BoardRuntime {
                                 .or(live.turn_began_ms)
                                 .unwrap_or_else(|| self.wall_now())
                                 .as_u64(),
-                            live.read_this_turn.as_ref().and_then(Brought::kept),
+                            live.read_in_reported_turn(),
                             text::CutBy::Person.code(),
                         )
                     }),
@@ -1444,7 +1444,7 @@ impl BoardRuntime {
                     (
                         cut,
                         live.early_read.map(|early| early.began).or(live.turn_began_ms).filter(|_| cut),
-                        live.read_this_turn.as_ref().and_then(Brought::kept).filter(|_| cut),
+                        live.read_in_reported_turn().filter(|_| cut),
                         unused_fresh,
                     ),
                 )
@@ -1688,7 +1688,7 @@ impl BoardRuntime {
             (
                 cut,
                 live.early_read.map(|early| early.began).or(live.turn_began_ms).filter(|_| cut),
-                live.read_this_turn.as_ref().and_then(Brought::kept).filter(|_| cut),
+                live.read_in_reported_turn().filter(|_| cut),
                 unused_fresh,
             )
         });
@@ -3374,6 +3374,7 @@ impl BoardRuntime {
                 said_with_its_report: false,
                 last_seen_reply: None,
                 read_this_turn: None,
+                read_before_prompt: None,
                 early_read: None,
                 submitted_after: None,
                 to_keep,

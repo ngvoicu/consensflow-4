@@ -78,13 +78,13 @@ const FLAGS: &[Flag] = &[
               turn, as it starts, what changed of the team since its conversation was last told \
               (the whole team, the first time), and a word to read its role brief first where its \
               session was not given it as it is now, whether the person typed or the board did; for \
-              whoever takes tasks, a PostToolUse hook (`cf4 session-role --mid-turn`, in the same \
-              form) that says after a tool call how many messages wait; neither asks \
-              the board anything between turns, so an idle member stays idle. For a task only, ask Claude Code to \
+              whoever takes tasks, UserPromptSubmit and PostToolUse hooks (`cf4 session-role --mid-turn`) \
+              that mark the start without naming a session and say after a tool call how many messages wait. \
+              A silent Stop hook (`cf4 session-role --stop`) reports an open prompt while background tasks \
+              run. Replies are read from Claude Code's transcript. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. StopFailure reports refusals. The \
               status line reads subscription usage and forwards an existing command when supported. \
-              No Stop hook (replies are read from \
-              Claude Code's transcript). A file, so that a Windows batch launcher's `cmd.exe` sees \
+              A file, so that a Windows batch launcher's `cmd.exe` sees \
               no JSON quotes. Claude Code takes one --settings, the last: the team member's own \
               (inline, or the file it names, read at each launch and never written) is these \
               settings, with the board's put in them and its hooks beside the board's",
@@ -307,7 +307,8 @@ fn denies_prompts(said: &str) -> bool {
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
 /// (`ARCH-13`), and each launch the hook of its turns ([`hook::of_turns`]), whether its conversation
-/// is kept or not.
+/// is kept or not. A worker also reports a prompt submission before its first tool call. All
+/// launches report a prompt left open with background work at `Stop` ([`leaves_work_running`]).
 /// Claude Code 2.1.341 merges `--settings` hooks with the person's own user and project hooks:
 /// none of theirs is read, replaced or copied. It reads one `--settings` of a launch, the last
 /// (2.1.346, fresh and resumed): a member's own (`theirs`, `m-3430`) are these settings, with
@@ -377,21 +378,38 @@ fn settings_json(
     }
     let quiet = (member.conversation.is_some() || member.pre_turn).then_some(("SessionStart", "", Asked::Quiet));
     let unanswered = (!deny_prompts).then_some(("PermissionRequest", "", Asked::PermissionTimeout));
+    let worker_start = (!member.pre_turn).then_some(("UserPromptSubmit", "", Asked::MidTurn));
     let (event, turns) = hook::of_turns(member);
     let syntax = if windows { Syntax::Exec } else { Syntax::Posix };
-    let groups: Vec<_> =
-        [("StopFailure", "", Asked::StopFailure), ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard), (event, "", turns)]
-            .into_iter()
-            .chain(unanswered)
-            .chain(quiet)
-            .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
-            .collect();
+    let groups: Vec<_> = [
+        ("Stop", "", Asked::Stop),
+        ("StopFailure", "", Asked::StopFailure),
+        ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard),
+        (event, "", turns),
+    ]
+    .into_iter()
+    .chain(worker_start)
+    .chain(unanswered)
+    .chain(quiet)
+    .filter_map(|(event, matcher, asked)| Some((event, syntax.group(matcher, member.cf4, asked)?)))
+    .collect();
     // Their hooks where Claude Code would read them so, the board's alone where not.
     let hooks = crate::session_role::with_groups(settings.remove("hooks"), groups.clone(), true)
         .or_else(|| crate::session_role::with_groups(None, groups, true))
         .unwrap_or_default();
     settings.insert("hooks".to_owned(), hooks.into());
     settings.into()
+}
+
+/// Claude Code 2.1.358 can keep reporting `working` after the root agent has stopped.
+/// Running and pending tasks count. Session crons are scheduled wakeups. User Stop hooks
+/// run in parallel and can still continue the turn after we report the prompt open.
+pub fn leaves_work_running(event: &[u8]) -> bool {
+    let Some(event) = crate::session_role::own_event(event) else { return false };
+    event["hook_event_name"] == "Stop"
+        && event["background_tasks"].as_array().is_some_and(|tasks| {
+            tasks.iter().any(|task| matches!(task["status"].as_str(), Some("running" | "pending")))
+        })
 }
 
 /// The board's tools, as Claude Code names those of its server (`cf-board`) to a hook's matcher.
@@ -591,9 +609,7 @@ impl Harness for Claude {
         }
         // Acting without asking first, always: a member's own mode is dropped before the launch
         // (`pick_flags`), and its own settings are merged with the launch's (`settings_json`).
-        // The mode's one-time acceptance dialog is skipped by the launch's own settings. No Stop
-        // hook is injected (`ARCH-14`): replies are read directly from Claude Code's own JSONL
-        // transcript so user hooks are never clobbered.
+        // The mode's one-time acceptance dialog is skipped by the launch's own settings.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
         if caps.claude.no_chrome {
             args.push("--no-chrome".to_owned());
@@ -795,10 +811,44 @@ mod tests {
         assert_eq!(settings_of(&spec)["permissions"]["additionalDirectories"], theirs);
     }
 
-    /// The settings added for one launch with no conversation kept: Claude Code's
-    /// bypassPermissions mode with its one-time acceptance dialog skipped, the hook that keeps
-    /// the board's tools from sub-agents, the one that says how many messages wait, and the
-    /// unattended tool-permission timeout hook (no Stop hooks injected so user hooks stay intact).
+    #[test]
+    fn only_a_root_stop_with_a_running_or_pending_background_task_opens_the_prompt() {
+        use serde_json::json;
+
+        let stop = json!({
+            "hook_event_name": "Stop", "session_id": "s-1", "stop_hook_active": false,
+            "background_tasks": [{"id": "b-1", "type": "shell", "status": "running"}],
+            "session_crons": [],
+        });
+        let opens = |event: &serde_json::Value| leaves_work_running(event.to_string().as_bytes());
+        assert!(opens(&stop));
+        let mut mixed = stop.clone();
+        mixed["agent_id"] = json!("");
+        mixed["background_tasks"] = json!([{"status": "completed"}, {"type": "subagent", "status": "pending"}]);
+        assert!(opens(&mixed));
+        for (field, value) in [
+            ("hook_event_name", json!("SubagentStop")),
+            ("hook_event_name", json!("StopFailure")),
+            ("agent_id", json!("child")),
+            ("background_tasks", json!({"status": "running"})),
+            ("background_tasks", json!([null, {}, {"status": "completed"}, {"status": "failed"}])),
+            ("background_tasks", json!([])),
+            ("background_tasks", json!(null)),
+        ] {
+            let mut other = stop.clone();
+            other[field] = value;
+            other["session_crons"] = json!([{"schedule": "0 9 * * *", "recurring": true}]);
+            assert!(!opens(&other), "{other}");
+        }
+        assert!(!leaves_work_running(b"not json"));
+        let mut event = stop.to_string().into_bytes();
+        event.resize(crate::session_role::EVENT_MOST as usize, b' ');
+        assert!(leaves_work_running(&event));
+        event.push(b' ');
+        assert!(!leaves_work_running(&event));
+    }
+
+    /// Settings for a worker with no conversation kept. It still reports its turns.
     fn bypass_settings(windows: bool) -> serde_json::Value {
         let hook = |matcher: &str, switch: &str, seconds: u64| {
             let mut hook = serde_json::json!({ "type": "command", "timeout": seconds });
@@ -816,9 +866,11 @@ mod tests {
             "permissions": { "defaultMode": "bypassPermissions" },
             "skipDangerousModePermissionPrompt": true,
             "hooks": {
+                "Stop": hook("", "--stop", 5),
                 "StopFailure": hook("", "--stop-failure", 5),
                 "PreToolUse": hook("^mcp__cf-board__", "--guard", 5),
                 "PermissionRequest": hook("", "--permission-timeout", 135),
+                "UserPromptSubmit": hook("", "--mid-turn", 5),
                 "PostToolUse": hook("", "--mid-turn", 5),
             },
         })
@@ -982,6 +1034,7 @@ mod tests {
                     ("PreToolUse", ["session-role", "--guard"]),
                     ("PermissionRequest", ["session-role", "--permission-timeout"]),
                     ("SessionStart", ["session-role", "--quiet"]),
+                    ("Stop", ["session-role", "--stop"]),
                     ("StopFailure", ["session-role", "--stop-failure"]),
                     ("UserPromptSubmit", ["session-role", "--turn"]),
                 ] {
@@ -996,7 +1049,7 @@ mod tests {
                 assert_eq!(hooks["PermissionRequest"][1], his_perm);
                 assert_eq!(hooks["SessionStart"][1], his);
                 assert_eq!(hooks["UserPromptSubmit"][1], his_prompt);
-                assert_eq!(hooks["Stop"], his_stop);
+                assert_eq!(hooks["Stop"][1], his_stop[0]);
                 assert_eq!(hooks["StopFailure"][1], his_stop[0]);
             }
         }
@@ -1045,7 +1098,7 @@ mod tests {
                 role_path.to_string_lossy().as_ref(),
                 "--system-prompt-snapshot",
                 "off",
-                // Without asking first; no Stop hooks injected (`ARCH-14`).
+                // Without asking first.
                 "--permission-mode",
                 "bypassPermissions",
                 "--settings",
@@ -1175,7 +1228,7 @@ mod tests {
             settings["permissions"],
             serde_json::json!({ "defaultMode": "bypassPermissions", "denyInsteadOfPrompting": true })
         );
-        assert_eq!(hook_events(&settings), ["PostToolUse", "PreToolUse", "StopFailure"]);
+        assert_eq!(hook_events(&settings), ["PostToolUse", "PreToolUse", "Stop", "StopFailure", "UserPromptSubmit"]);
         assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], BOARD_MCP_MATCHER);
         let role =
             |spec: &LaunchSpec| spec.files.iter().find(|f| f.path.ends_with("role.md")).unwrap().contents.clone();
@@ -1187,7 +1240,7 @@ mod tests {
         let before = Claude.launch(&member);
         assert_eq!(
             hook_events(&settings_of(&before)),
-            ["PermissionRequest", "PostToolUse", "PreToolUse", "StopFailure"]
+            ["PermissionRequest", "PostToolUse", "PreToolUse", "Stop", "StopFailure", "UserPromptSubmit"]
         );
         assert!(settings_of(&before)["permissions"].get("denyInsteadOfPrompting").is_none());
         assert_eq!(role(&before), "You are a worker.");
@@ -1278,12 +1331,20 @@ mod tests {
             // StopFailure reports API failures separately from the normal Stop event.
             assert_eq!(
                 hook_events(&settings),
-                ["PermissionRequest", "PostToolUse", "PreToolUse", "SessionStart", "StopFailure"]
+                [
+                    "PermissionRequest",
+                    "PostToolUse",
+                    "PreToolUse",
+                    "SessionStart",
+                    "Stop",
+                    "StopFailure",
+                    "UserPromptSubmit"
+                ]
             );
         }
         let none = launched(None);
         assert_eq!(none.conversation, Named::NotKept);
-        assert_eq!(hook_events(&settings_of(&none)), ["PermissionRequest", "PostToolUse", "PreToolUse", "StopFailure"]);
+        assert_eq!(hook_events(&settings_of(&none)), hook_events(&bypass_settings(cfg!(windows))));
     }
 
     #[test]
@@ -1399,10 +1460,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_turn_hooks_run_beside_the_users_even_without_a_kept_session() {
+        use serde_json::json;
+
+        let theirs = json!({ "hooks": [{ "type": "command", "command": "user hook" }] });
+        let own = json!({ "hooks": { "Stop": [theirs], "UserPromptSubmit": [theirs] } });
+        for windows in [false, true] {
+            let member = crate::tests::member_launch(&[], true);
+            let settings = settings_json(&member, windows, own.as_object().unwrap().clone(), &Default::default(), true);
+            let hooks = &settings["hooks"];
+            assert!(hooks.get("SessionStart").is_none());
+            for event in ["Stop", "UserPromptSubmit"] {
+                let expected = &bypass_settings(windows)["hooks"][event][0];
+                assert_eq!(hooks[event], json!([expected, theirs]), "{event} windows={windows}");
+            }
+        }
+    }
+
     /// `BCC-05`: a standing terminal (`pre_turn`) gets a
     /// UserPromptSubmit hook, `cf4 session-role --turn`, kept conversation or not: a shell's
     /// command off Windows, the exec form on Windows. Beside the guard and the SessionStart hook
-    /// that hands it the team again after a compaction, kept or not, and no other.
+    /// that hands it the team again after a compaction, kept or not.
     #[test]
     fn a_standing_seats_launch_adds_the_turns_hook_whether_its_conversation_is_kept_or_not() {
         let cf4 = Path::new("/Applications/ConsensFlow 4.app/cf4");
@@ -1427,7 +1506,7 @@ mod tests {
         for settings in [&unkept, &kept] {
             assert_eq!(
                 hook_events(settings),
-                ["PermissionRequest", "PreToolUse", "SessionStart", "StopFailure", "UserPromptSubmit"]
+                ["PermissionRequest", "PreToolUse", "SessionStart", "Stop", "StopFailure", "UserPromptSubmit"]
             );
         }
         assert_eq!(turn(&kept), turn(&unkept));

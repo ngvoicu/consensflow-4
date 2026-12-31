@@ -93,6 +93,36 @@ fn a_chief_and_a_worker_finish_a_task_through_a_typed_line() {
     a_chief_and_a_worker_finish_a_task(Door::TypedLine);
 }
 
+/// Claude Code 2.1.358 leaves the prompt open but keeps reporting Working. Reproduce the
+/// two hooks and take the board's next line on the same PTY without an intervening Done.
+#[cfg(unix)]
+#[test]
+fn claude_worker_receives_the_next_line_while_a_shell_is_still_running() {
+    let scene = Scene::new(Door::TypedLine);
+    let stop =
+        r#"{"hook_event_name":"Stop","session_id":"s-1","background_tasks":[{"type":"shell","status":"running"}]}"#;
+    let submit = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1"}"#;
+    let step = format!(
+        "cf4 inbox > /dev/null && printf '%s' '{stop}' | cf4 session-role --stop > '{hooks}' 2>&1 && \
+         printf '\\033]7501;state=working:app=claude-code:msg=%s\\007' \
+           \"$(printf '1 shell still running' | base64)\" > /dev/tty && \
+         IFS= read -r line < /dev/tty && printf '%s' \"$line\" > '{line}' && \
+         printf '%s' '{submit}' | cf4 session-role --mid-turn >> '{hooks}' 2>&1 && \
+         cf4 inbox > '{read}' && cf4 task finish 'received'",
+        hooks = scene.o("hooks"),
+        line = scene.o("line"),
+        read = scene.o("read"),
+    );
+    scene.member("w1", "worker", &[&step]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.cf4(&["say", "w1", "One more thing."]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.out("hooks"), "");
+    assert_eq!(scene.out("line"), "Read your board inbox with cf4 inbox.");
+    assert!(scene.out("read").contains("One more thing."));
+}
+
 #[test]
 fn a_chief_and_a_worker_finish_a_task_through_the_harnesss_own_door() {
     a_chief_and_a_worker_finish_a_task(Door::File);

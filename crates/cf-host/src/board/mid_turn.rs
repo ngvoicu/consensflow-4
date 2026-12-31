@@ -32,15 +32,23 @@ pub(crate) const fn agent_reads_reply(call: &BoardCall) -> bool {
 }
 
 impl BoardRuntime {
-    /// While agy reports `working` for a background job, its hooks and the agent's own
+    /// While agy or Claude Code reports `working` for a background job, its hooks and the agent's own
     /// calls mark the turns in between. An inbox read closes the prompt before its receipt.
-    pub(super) fn note_turn_by_hook(&self, caller: &Caller, pass: Option<&str>, call: &BoardCall) {
+    pub(super) fn note_turn_by_hook(
+        &self,
+        caller: &Caller,
+        pass: Option<&str>,
+        session: Option<&str>,
+        call: &BoardCall,
+    ) {
         let Caller::Member(member) = caller else { return };
         let opened = match call {
             BoardCall::PromptOpen => true,
-            BoardCall::Started
-            | BoardCall::MidTurnCheck
-            | BoardCall::TeamNews { ends: false, told: None, .. }
+            // Only --mid-turn sends Started without a session. A session can start or
+            // compact at the prompt without the agent beginning another turn.
+            BoardCall::Started if session.is_none() => false,
+            BoardCall::MidTurnCheck
+            | BoardCall::TeamNews { compacted: false, starts: false, ends: false, told: None }
             | BoardCall::Inbox => false,
             _ if agent_reads_reply(call) => false,
             _ => return,
@@ -49,14 +57,20 @@ impl BoardRuntime {
         let mut slots = self.slots();
         let live = slots.get_mut(&key).and_then(|slot| slot.live.as_mut());
         let Some(live) = live.filter(|live| Some(live.grant.as_str()) == pass) else { return };
-        // Preserve read_this_turn across turns agy starts itself. Retry and interruption
-        // recovery use the entire turn reported by the harness.
-        let changed =
-            if opened { live.telling.prompt_opened(self.uptime_ms().as_u64()) } else { live.telling.turn_began() };
-        drop(slots);
-        if changed {
-            self.announce(member.id);
+        if opened {
+            if !live.telling.prompt_opened(self.uptime_ms().as_u64()) {
+                return;
+            }
+            // Preserve the receipt for recovery before either delivery or a new turn
+            // retires the replay. A notification can start a turn without a board line.
+            live.read_before_prompt = live.read_in_reported_turn();
+        } else if !live.telling.turn_began() {
+            return;
+        } else if live.early_read.is_none() {
+            live.read_this_turn = None;
         }
+        drop(slots);
+        self.announce(member.id);
     }
 
     /// What [`BoardCall::MidTurnCheck`] gives the hook of `member`'s terminal, run with `pass`.

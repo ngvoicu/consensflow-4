@@ -18,7 +18,8 @@
 //! In a turn it answers with the board's word. For the Chief and Counsel, `--turn` gives the user's
 //! rules where they changed, says to read a role brief the session does not hold, and tells what
 //! changed of the team, as the turn starts (`BCC-05`). For whoever takes tasks, `--mid-turn` tells how
-//! many messages wait, and to read a role brief the session lost, after a tool call. Each is a
+//! many messages wait, and to read a role brief the session lost, after a tool call. It also
+//! silently marks the start of a Claude Code or agy turn without naming a session. Each is a
 //! `UserPromptSubmit` or `PostToolUse` hook, agy's `PreInvocation` or the Pi extension's own event.
 //! None asks the board anything between turns.
 //!
@@ -27,9 +28,9 @@
 //! then goes on in the same turn with what that says, which Grok keeps as if the person had typed it, so
 //! it is marked as the board's ([`stop_takes_an_answer`]).
 //!
-//! As an agy turn ends, `cf4 session-role --stop` can ask agy to continue after a 404
-//! ([`crate::agy::stop_answer`]) or tell the host the prompt is open while work runs in the
-//! background ([`crate::agy::leaves_work_running`]).
+//! At turn end, `cf4 session-role --stop` can tell the host the prompt is open while work runs in
+//! the background ([`crate::agy::leaves_work_running`], [`crate::claude::leaves_work_running`]).
+//! On agy it can also ask to continue after a 404 ([`crate::agy::stop_answer`]).
 //!
 //! The board is the team member's alone, not its sub-agents'. Claude Code and Muse Code let the
 //! sub-agents of a terminal call the MCP servers of that terminal, and say whose call each is to a
@@ -140,7 +141,7 @@ fn object_is_helper(object: &Value) -> bool {
 
 /// The event a hook was handed, where it is one of the terminal's own session: none for a helper
 /// agent's, for what is no JSON, or past [`EVENT_MOST`].
-fn own_event(event: &[u8]) -> Option<Value> {
+pub(crate) fn own_event(event: &[u8]) -> Option<Value> {
     if event.len() as u64 > EVENT_MOST {
         return None;
     }
@@ -173,9 +174,13 @@ pub fn is_repeat_invocation(event: &[u8]) -> bool {
     serde_json::from_slice::<Value>(event).is_ok_and(|parsed| invocation_after_first(&parsed))
 }
 
-/// agy's first model call of a root turn, including when it omits the zero.
+/// Claude Code's prompt submission or agy's first model call of a root turn (it may omit the zero).
 pub fn is_first_invocation(event: &[u8]) -> bool {
-    own_event(event).is_some_and(|event| before_a_model_call(&event) && !invocation_after_first(&event))
+    own_event(event).is_some_and(|event| starts_turn(&event))
+}
+
+fn starts_turn(event: &Value) -> bool {
+    event_name(event) == Some("UserPromptSubmit") || (before_a_model_call(event) && !invocation_after_first(event))
 }
 
 /// Whether agy's event is for a model call after the first of its turn ([`is_repeat_invocation`]).
@@ -252,17 +257,13 @@ pub fn turn_answer(event: &[u8], news: &str) -> Option<String> {
 /// before a model call of agy's past the turn's first. The only events [`mid_turn_answer`] answers,
 /// and so the only ones to ask the host how many messages wait for.
 pub fn is_mid_turn(event: &[u8]) -> bool {
-    own_event(event).is_some_and(|event| within_a_turn(&event))
+    own_event(event).is_some_and(|event| !starts_turn(&event))
 }
 
 /// What the harness calls the tool call a hook's `event` is of, where it names it.
 pub fn tool_call_id(event: &[u8]) -> Option<String> {
     let event = own_event(event)?;
     event.get("tool_use_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
-}
-
-fn within_a_turn(event: &Value) -> bool {
-    !before_a_model_call(event) || invocation_after_first(event)
 }
 
 /// What an agent at work is told of the messages that wait: how many there are and never what they
@@ -278,7 +279,7 @@ pub fn mid_turn_text(count: u64) -> Option<String> {
 /// What `cf4 session-role --mid-turn` prints to add `said` to what an agent at work reads: nothing for
 /// no words, or for an event of no such step ([`is_mid_turn`]).
 pub fn mid_turn_answer(event: &[u8], said: &str) -> Option<String> {
-    let event = own_event(event).filter(within_a_turn)?;
+    let event = own_event(event).filter(|event| !starts_turn(event))?;
     (!said.is_empty()).then(|| adding(&event, "PostToolUse", said))
 }
 
@@ -897,10 +898,19 @@ mod tests {
             said(&agy(json!(2)), THREE),
             json!({ "injectSteps": [{ "systemMessage": { "systemMessage": THREE } }] })
         );
-        // Nothing for a turn's start, a helper agent's step, or what is no JSON.
+        // A root turn starts silently, before the first tool call.
         for event in [
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s-1" }).to_string(),
             agy(json!(0)).to_string(),
             agy(Value::Null).to_string(),
+        ] {
+            assert!(is_first_invocation(event.as_bytes()), "{event}");
+            assert!(!is_mid_turn(event.as_bytes()), "{event}");
+            assert_eq!(mid_turn_answer(event.as_bytes(), ONE), None, "{event}");
+        }
+        // Nothing for a helper agent's step or what is no JSON.
+        for event in [
+            json!({ "hook_event_name": "UserPromptSubmit", "agent_id": "a-1" }).to_string(),
             json!({ "hook_event_name": "PostToolUse", "session_id": "s-1", "agent_id": "a-1" }).to_string(),
             json!({ "hookEventName": "PreInvocation", "conversationId": "child", "rootConversationId": "root",
                 "invocationNum": 2 })
@@ -908,6 +918,7 @@ mod tests {
             "not json".to_owned(),
             String::new(),
         ] {
+            assert!(!is_first_invocation(event.as_bytes()), "{event}");
             assert!(!is_mid_turn(event.as_bytes()), "{event}");
             assert_eq!(mid_turn_answer(event.as_bytes(), ONE), None, "{event}");
         }
