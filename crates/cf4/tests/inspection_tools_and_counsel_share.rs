@@ -986,6 +986,9 @@ async fn itcs04_filtered_history_board_show_and_empty_search_feedback_parity() {
     let mut chief_mcp = chief_pane.spawn_mcp_member().await;
     let chief_grant = lab.grant("chief");
     let chief_as = Some((chief_grant.as_str(), "chief"));
+    // Both read what waits for them, so that no notice of it stands beside a reply compared below.
+    chief_mcp.call("inbox_read", json!({})).await.ok_text();
+    c1_mcp.call("inbox_read", json!({})).await.ok_text();
 
     // Insert a read `MessageKind::Nudge` from `Party::Board` to Chief in the SQLite ledger so
     // board nudges are also verified to be excluded by `--dialogue`.
@@ -1491,8 +1494,9 @@ async fn itcs04_mid_turn_queue_visibility_and_two_consecutive_notes() {
 /// unread, and is brought to it as its turn ends.
 #[tokio::test]
 async fn a_member_at_work_is_told_once_that_a_new_message_waits() {
-    const ONE: &str = "\n---\n1 new message waits for you. End your turn at the next safe step to read it.\n";
-    const TWO: &str = "2 new messages wait for you. End your turn at the next safe step to read them.";
+    const ONE: &str = "\n---\n1 new message waits for you. End your turn at the next safe step, even in the middle of your work: the board then brings it to you, and you go on.\n";
+    const TWO: &str =
+        "2 new messages wait for you. End your turn at the next safe step, even in the middle of your work: the board then brings them to you, and you go on.";
     let mut lab = Lab::start(&[
         ("chief", MemberRole::Chief, None, "mcp-standin"),
         ("w1", MemberRole::Worker, Some(Tier::Standard), "cli-standin"),
@@ -1552,5 +1556,40 @@ async fn a_member_at_work_is_told_once_that_a_new_message_waits() {
     let read = lab.cli_ok(w1, &["inbox"]).await;
     assert!(read.contains("Use tabs.") && read.contains("And a test."), "{read}");
     drop(w2);
+    lab.stop().await;
+}
+
+/// The Chief too, at its standing terminal: what comes in the middle of a long turn is told at its
+/// next tool call. A turn that read nothing yet reads it there; another is brought it as it ends.
+#[tokio::test]
+async fn the_chief_at_work_is_told_that_a_new_message_waits() {
+    let mut lab = Lab::start(&[("chief", MemberRole::Chief, None, "cli-standin")]).await;
+    let grant = lab.grant("chief");
+    let chief = Some((grant.as_str(), "chief"));
+    lab.pane("chief").set_state("working");
+    lab.wait_member_state("chief", ProgramState::Working).await;
+    let hook = async || {
+        let env = [("CF4_MEMBER", grant.as_str()), ("CF4_ROLE", "chief")];
+        let event = r#"{"hook_event_name":"PostToolUse","session_id":"s-1","tool_name":"exec_command"}"#;
+        let (code, out, err) = lab.host.run_cf4(&["session-role", "--mid-turn"], &env, event).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        out
+    };
+
+    assert_eq!(hook().await, "");
+    lab.cli_ok(None, &["say", "chief", "Change of plan."]).await;
+    assert!(hook().await.contains("1 new message waits for you."));
+    assert_eq!(hook().await, "");
+    let read = lab.cli_ok(chief, &["inbox"]).await;
+    assert!(read.contains("Change of plan."), "{read}");
+
+    lab.cli_ok(None, &["say", "chief", "And a test."]).await;
+    assert!(hook().await.contains("1 new message waits for you."));
+    let again = lab.cli_ok(chief, &["inbox"]).await;
+    assert!(again.contains("1 more waits for you: end your turn") && !again.contains("And a test."), "{again}");
+    lab.pane("chief").set_state("idle");
+    lab.pane_mut("chief").wait_typed("the message", "\r").await;
+    let read = lab.cli_ok(chief, &["inbox"]).await;
+    assert!(read.contains("And a test."), "{read}");
     lab.stop().await;
 }

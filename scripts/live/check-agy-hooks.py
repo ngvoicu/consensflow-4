@@ -8,7 +8,8 @@ A throwaway host, built from this repository, starts a Chief and a worker on the
 with agy's model at a stand-in on this machine, and what the stand-in was sent is read:
   - each member's role instructions (the launch's always-on rule);
   - the team news of the turn that starts in the Chief's terminal (`cf4 session-role --turn`);
-  - the notice that a message waits, inside the worker's turn (`cf4 session-role --mid-turn`);
+  - the notice that a message waits, inside the Chief's turn and the worker's (`cf4 session-role
+    --mid-turn`);
   - in terminal mode, the message itself in the next turn, while a background command from
     the first turn still runs (`cf4 session-role --stop`). The command must also finish.
 
@@ -57,12 +58,13 @@ def run_command(line, wait_ms=10000):
     return "run_command", {"CommandLine": line, "WaitMsBeforeAsync": wait_ms, "toolSummary": "check"}
 
 
-class Worker:
-    """What the stand-in has the worker do in its turn: read its inbox, then run one more command,
-    with a message posted to it while that is asked for. In terminal mode leave that command
+class Member:
+    """What the stand-in has a member do in its turn: read its inbox, then run one more command,
+    with a message posted to it while that is asked for. With `work`, a folder, leave that command
     running and read the message when the board sends the next inbox line."""
 
-    def __init__(self, mark, post, work=None):
+    def __init__(self, name, mark, post, work=None):
+        self.name = name
         self.mark = mark
         self.post = post
         self.note = f"One more thing. {secrets.token_hex(8)}"
@@ -81,7 +83,7 @@ class Worker:
             return run_command("cf4 inbox")
         if len(results) == 1 and not self.tried:
             self.tried = True
-            self.posted_at = self.post()
+            self.posted_at = self.post(self.name, self.note)
             if self.work:
                 pause = "Start-Sleep -Seconds 15" if os.name == "nt" else "sleep 15"
                 return run_command(f"echo start > started; {pause}; echo end > finished", wait_ms=200)
@@ -108,17 +110,18 @@ def check(place, programs, mode):
             raise RuntimeError(f"cf4 {' '.join(args)}: {(done.stderr or done.stdout).strip()}")
         return done.stdout
 
-    def post():
+    def post(name, note):
         try:
-            cf4("say", "w1", worker.note)
+            cf4("say", name, note)
         except RuntimeError as why:
             print(why, file=sys.stderr)
             return None
         return len(model.asked)
 
     chief_mark, worker_mark = (f"{role}-RULE-{secrets.token_hex(4)}" for role in ("CHIEF", "WORKER"))
-    worker = Worker(worker_mark, post, place.work if mode == "terminal" else None)
-    model = provider.Model(worker)
+    chief = Member("chief", chief_mark, post)
+    worker = Member("w1", worker_mark, post, place.work if mode == "terminal" else None)
+    model = provider.Model(lambda asked: chief(asked) or worker(asked))
     # A path on every system: the host keeps a lock file beside it, and on Windows it and `cf4`
     # each make the named pipe's name of it (`cf_host::wire::pipe_name`).
     socket = place.root / "host.sock"
@@ -144,7 +147,8 @@ def check(place, programs, mode):
         cf4("task", "new", "Check the hooks", "--brief", "Nothing to change.", "--to", "w1")
 
         def found():
-            results = verdict.reached(list(model.asked), (chief_mark, worker_mark), worker.posted_at)
+            posted = {chief_mark: chief.posted_at, worker_mark: worker.posted_at}
+            results = verdict.reached(list(model.asked), posted)
             if mode == "terminal":
                 results["--stop inbox read during background command"] = worker.read_while_running
                 results["background command finished"] = worker.finished()

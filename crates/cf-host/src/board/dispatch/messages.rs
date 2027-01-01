@@ -6,7 +6,12 @@ use super::*;
 impl BoardRuntime {
     /// `Say`, `Ask`, `Answer`, `QuestionDismiss`, `ForYou`, `LogPage`, the calls on a draft and
     /// `CounselCopy`.
-    pub(super) fn message_call(&self, on: &OnProject<'_>, call: BoardCall) -> Result<BoardReply, BoardError> {
+    pub(super) fn message_call(
+        &self,
+        on: &OnProject<'_>,
+        call: BoardCall,
+        changes: &mut Changes,
+    ) -> Result<BoardReply, BoardError> {
         let &OnProject { caller, project, .. } = on;
         let board = &self.board;
         let message = |m| -> Result<BoardReply, BoardError> {
@@ -47,7 +52,7 @@ impl BoardRuntime {
             BoardCall::MessageApprove { message_id, body, reviewed } => {
                 let id = Self::message_id(&message_id)?;
                 let approved = board.message_approve(caller, project, id, body.as_deref(), reviewed)?;
-                self.wake.notify_one();
+                changes.approved_for = self.recipient_key(&approved);
                 message(approved)
             }
             // Still waiting for the person: nothing is brought, so nobody is woken (`T-606`).
@@ -114,23 +119,23 @@ impl BoardRuntime {
         parse_label('m', text).ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a message (m-<n>)")))
     }
 
-    /// Whether `msg`'s recipient terminal is currently mid-turn (`Hold::Working`), so the newly
-    /// queued message will wait until the current turn ends or before finish (`ITCS-02`).
-    ///
-    /// Obeys strict lock order (`ledger` -> `slots()`): resolves the recipient member before
-    /// acquiring `self.slots()`.
-    fn recipient_is_working(&self, msg: &cf_ledger::Message) -> bool {
+    /// Resolve the recipient before taking `slots()`. A note about a task still reaches the
+    /// Chief in its standing terminal.
+    fn recipient_key(&self, msg: &cf_ledger::Message) -> Option<PaneKey> {
         if msg.withheld.is_some() {
-            return false;
+            return None;
         }
         let Party::Member(member_id) = msg.to else {
-            return false;
+            return None;
         };
-        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
-            return false;
-        };
-        let key =
-            if member.standing() { PaneKey::own(member_id) } else { PaneKey { member: member_id, task: msg.task_id } };
+        let member = self.board.ledger().member(member_id).ok().flatten()?;
+        Some(if member.standing() { PaneKey::own(member_id) } else { PaneKey { member: member_id, task: msg.task_id } })
+    }
+
+    /// Whether `msg`'s recipient terminal is currently mid-turn (`Hold::Working`), so the newly
+    /// queued message will wait until the current turn ends or before finish (`ITCS-02`).
+    fn recipient_is_working(&self, msg: &cf_ledger::Message) -> bool {
+        let Some(key) = self.recipient_key(msg) else { return false };
         let now_ms = self.uptime_ms().as_u64();
         self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
             live.telling.held(now_ms, Some(msg.id)) == Some(cf_engine::Hold::Working)

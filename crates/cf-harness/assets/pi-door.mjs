@@ -7,8 +7,8 @@
 // its extensions on `/new`, `/resume` and `/fork` and starts the session again, with no event of its
 // own for a switch. For the Chief and Counsel (CF4_TURN), each turn starts with a summary of team
 // changes since the session was last told (`cf4 session-role --turn`), and a session just compacted
-// is told the whole team again. Whoever takes tasks is told between the tool calls of a turn that
-// messages wait (`cf4 session-role --mid-turn`).
+// is told the whole team again. Everyone is told between the tool calls of a turn that messages
+// wait (`cf4 session-role --mid-turn`).
 // CF4_DOOR and CF4_MCP are taken out of Pi's environment as they are read: another Pi started
 // from this one (a sub-agent of an extension's) gets neither this door's lines nor the board's MCP
 // server. It still inherits CF4_MEMBER, so a `cf4` it runs acts as this team member.
@@ -190,17 +190,16 @@ export default function consensflowDoor(pi) {
       const message = await teamNews(ctx)
       if (message) pi.sendMessage(message, { deliverAs: 'steer' })
     })
-  } else {
-    // Pi 1.11.0 waits for `turn_end` (a model's answer and its tool calls) before it takes what
-    // steers the next one. After an answer with no tool call the turn is over, and a word there
-    // would have the model answer again.
-    pi.on('turn_end', async (event, ctx) => {
-      if (!event.toolResults?.length) return
-      const content = await boardsWord('--mid-turn', ctx ?? context)
-      if (!content) return
-      pi.sendMessage({ customType: 'consensflow-mid-turn', content, display: false }, { deliverAs: 'steer' })
-    })
   }
+  // Pi 1.11.0 waits for `turn_end` (a model's answer and its tool calls) before it takes what
+  // steers the next one. After an answer with no tool call the turn is over, and a word there
+  // would have the model answer again.
+  pi.on('turn_end', async (event, ctx) => {
+    if (!event.toolResults?.length) return
+    const content = await boardsWord('--mid-turn', ctx ?? context)
+    if (!content) return
+    pi.sendMessage({ customType: 'consensflow-mid-turn', content, display: false }, { deliverAs: 'steer' })
+  })
   pi.on('session_shutdown', () => {
     if (timer) clearInterval(timer)
     timer = null

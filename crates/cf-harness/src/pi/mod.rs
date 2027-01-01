@@ -61,7 +61,7 @@ const FLAGS: &[Flag] = &[
         flag: "CF4_BIN=<the cf4 program>",
         why: "the door extension runs `cf4 session-role --quiet` with the session each \
               `session_start` is in (startup, `/new`, `/resume`, `/fork`), so that the board hears a \
-              session begun in the terminal; and, but for the Chief or Counsel, `--mid-turn` after \
+              session begun in the terminal; and `--mid-turn` after \
               the tool calls of a turn (`turn_end`), adding how many messages wait to the model's \
               next call, as a message the screen does not show",
     },
@@ -271,9 +271,9 @@ impl Harness for Pi {
             });
             env.push(("CF4_MCP".to_owned(), config.to_string()));
         }
-        // The door tells the host each session Pi starts on, `/new` included (`ARCH-13`), and
-        // whoever takes tasks that messages wait. A standing terminal for the Chief or Counsel has
-        // each turn told what changed of its team as it starts instead (`BCC-05`).
+        // The door tells the host each session Pi starts on, `/new` included (`ARCH-13`), and the
+        // agent that messages wait. A standing terminal for the Chief or Counsel also has each turn
+        // told what changed of its team as it starts (`BCC-05`).
         env.push(("CF4_BIN".to_owned(), member.cf4.to_string_lossy().into_owned()));
         if member.pre_turn {
             env.push(("CF4_TURN".to_owned(), "1".to_owned()));
@@ -669,7 +669,7 @@ console.log('done')
     /// answer, an answer that is no JSON, a cf4 that is not there, or one too slow: Pi goes on,
     /// within the door's wait.
     ///
-    /// Without CF4_TURN it asks `--mid-turn` instead, once the tool calls of a model's answer are done
+    /// With CF4_TURN or without, it asks `--mid-turn` once the tool calls of a model's answer are done
     /// (`turn_end`), and steers the model's next call with the answer. After an answer with no tool
     /// call it asks nothing: Pi 1.11.0 would call the model again for what steers it there.
     #[cfg(unix)]
@@ -734,21 +734,19 @@ console.log(JSON.stringify({ said: said ?? null, steered, waited: Date.now() - s
         let read = |name: &str| std::fs::read_to_string(told.join(name)).unwrap_or_default();
 
         let answering = stand_in("news", news);
-        let ran = run(&answering, true, true, "[{}]");
-        assert_eq!(
-            ran["said"],
-            serde_json::json!({ "message": {
-                "customType": "consensflow-team",
-                "content": "Your team as it stands:\n@chief: chief on pi",
-                "display": false,
-            } })
-        );
+        let team = serde_json::json!({ "message": {
+            "customType": "consensflow-team",
+            "content": "Your team as it stands:\n@chief: chief on pi",
+            "display": false,
+        } });
+        let ran = run(&answering, true, true, "[]");
+        assert_eq!(ran["said"], team);
         assert_eq!(ran["steered"], serde_json::json!([]));
         assert_eq!(
             (read("args-news"), read("in-news")),
             ("session-role --turn".to_owned(), r#"{"session_id":"sess-a"}"#.to_owned())
         );
-        run(&answering, false, true, "[{}]");
+        run(&answering, false, true, "[]");
         assert_eq!(read("in-news"), "{}", "a session that is not kept is not named");
 
         for (name, answer) in [("silent", ""), ("garbled", "printf 'not json'"), ("slow", "exec sleep 6")] {
@@ -760,15 +758,16 @@ console.log(JSON.stringify({ said: said ?? null, steered, waited: Date.now() - s
         assert_eq!(ran["said"], serde_json::Value::Null);
 
         let waiting = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"1 new message waits for you."}}'"#;
-        let ran = run(&stand_in("waiting", waiting), true, false, "[{}]");
-        assert_eq!(ran["said"], serde_json::Value::Null);
-        assert_eq!(
-            ran["steered"],
-            serde_json::json!([[
-                { "customType": "consensflow-mid-turn", "content": "1 new message waits for you.", "display": false },
-                { "deliverAs": "steer" },
-            ]])
-        );
+        let both = stand_in("waiting", &format!(r#"if [ "$2" = --turn ]; then {news}; else {waiting}; fi"#));
+        let steer = serde_json::json!([[
+            { "customType": "consensflow-mid-turn", "content": "1 new message waits for you.", "display": false },
+            { "deliverAs": "steer" },
+        ]]);
+        for (standing, expected) in [(false, serde_json::Value::Null), (true, team)] {
+            let ran = run(&both, true, standing, "[{}]");
+            assert_eq!(ran["said"], expected, "standing: {standing}");
+            assert_eq!(ran["steered"], steer, "standing: {standing}");
+        }
         assert_eq!(
             (read("args-waiting"), read("in-waiting")),
             ("session-role --mid-turn".to_owned(), r#"{"session_id":"sess-a"}"#.to_owned())
@@ -784,7 +783,7 @@ console.log(JSON.stringify({ said: said ?? null, steered, waited: Date.now() - s
     /// model's next call is steered with it; outside one nothing is asked until the next turn
     /// starts, as Pi 1.11.0 would have the model answer once more for what steers it after its last
     /// answer. `ctx.isIdle()` is false at every compaction, as Pi's is. Where cf4 gives no answer,
-    /// the next turn says it was compacted again; whoever takes tasks is told nothing.
+    /// the next turn says it was compacted again; whoever takes tasks is told nothing of it.
     #[cfg(unix)]
     #[test]
     fn the_extension_has_a_compacted_session_told_the_team_again() {

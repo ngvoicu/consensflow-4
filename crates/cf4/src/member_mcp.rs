@@ -1867,7 +1867,7 @@ mod tests {
     /// and on a desktop call's own.
     #[test]
     fn a_tools_reply_is_followed_by_what_the_host_says_waits() {
-        const WAIT: &str = "\n---\n2 new messages wait for you. End your turn at the next safe step to read them.\n";
+        const WAIT: &str = "\n---\n2 new messages wait for you. End your turn at the next safe step, even in the middle of your work: the board then brings them to you, and you go on.\n";
         let texts = |board: Answer| {
             let host = FakeHost::new(vec![Conn { board, ..healthy(7) }, Conn { board, ..DESKTOP }]);
             let env = launch(&host, &[("CF4_COMPUTER_USE", Some("consensflow".into()))]);

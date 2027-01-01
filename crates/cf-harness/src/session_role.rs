@@ -17,8 +17,8 @@
 //!
 //! In a turn it answers with the board's word. For the Chief and Counsel, `--turn` gives the user's
 //! rules where they changed, says to read a role brief the session does not hold, and tells what
-//! changed of the team, as the turn starts (`BCC-05`). For whoever takes tasks, `--mid-turn` tells how
-//! many messages wait, and to read a role brief the session lost, after a tool call. It also
+//! changed of the team, as the turn starts (`BCC-05`). `--mid-turn` tells how many messages wait, and
+//! whoever takes tasks to read a role brief the session lost, after a tool call. It also
 //! silently marks the start of a Claude Code or agy turn without naming a session. Each is a
 //! `UserPromptSubmit` or `PostToolUse` hook, agy's `PreInvocation` or the Pi extension's own event.
 //! None asks the board anything between turns.
@@ -267,14 +267,18 @@ pub fn tool_call_id(event: &[u8]) -> Option<String> {
     event.get("tool_use_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// What an agent at work is told of the messages that wait: how many there are and never what they
-/// say. None where none wait.
+/// Tell the agent only how many messages wait. Explain that ending the turn brings the next message,
+/// since reading again in this turn may only replay the previous one.
 pub fn mid_turn_text(count: u64) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("1 new message waits for you. End your turn at the next safe step to read it.".to_owned()),
-        _ => Some(format!("{count} new messages wait for you. End your turn at the next safe step to read them.")),
-    }
+    let (waits, pronoun) = match count {
+        0 => return None,
+        1 => ("message waits", "it"),
+        _ => ("messages wait", "them"),
+    };
+    Some(format!(
+        "{count} new {waits} for you. End your turn at the next safe step, even in the middle of your work: \
+         the board then brings {pronoun} to you, and you go on."
+    ))
 }
 
 /// What `cf4 session-role --mid-turn` prints to add `said` to what an agent at work reads: nothing for
@@ -877,8 +881,10 @@ mod tests {
 
     #[test]
     fn a_word_within_a_turn_is_added_as_each_harness_reads_it() {
-        const ONE: &str = "1 new message waits for you. End your turn at the next safe step to read it.";
-        const THREE: &str = "3 new messages wait for you. End your turn at the next safe step to read them.";
+        const ONE: &str =
+            "1 new message waits for you. End your turn at the next safe step, even in the middle of your work: the board then brings it to you, and you go on.";
+        const THREE: &str =
+            "3 new messages wait for you. End your turn at the next safe step, even in the middle of your work: the board then brings them to you, and you go on.";
         assert_eq!([0, 1, 3].map(mid_turn_text), [None, Some(ONE.to_owned()), Some(THREE.to_owned())]);
 
         let said = |event: &Value, text| {

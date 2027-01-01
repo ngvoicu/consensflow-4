@@ -80,7 +80,7 @@ const FLAGS: &[Flag] = &[
               session was not given it as it is now, whether the person typed or the board did; for \
               whoever takes tasks, UserPromptSubmit marks the start without naming a session. \
               PostToolUse (`cf4 session-role --mid-turn`) marks turns started by background notifications \
-              and tells only those taking tasks how many messages wait. \
+              and says how many messages wait. \
               A silent Stop hook (`cf4 session-role --stop`) reports an open prompt while background tasks \
               run. Replies are read from Claude Code's transcript. For a task only, ask Claude Code to \
               leave the session paused when a usage limit resets. StopFailure reports refusals. The \
@@ -308,7 +308,7 @@ fn denies_prompts(said: &str) -> bool {
 /// alone name an `agent_id`; 2.1.347). A kept conversation gets a quiet
 /// SessionStart hook that tells the host the session each start, resume and `/clear` is in
 /// (`ARCH-13`). A task notification can start a turn without `UserPromptSubmit`, so every
-/// launch also reports `PostToolUse`. The host answers silently for standing seats.
+/// launch also reports `PostToolUse` and hears how many new messages wait.
 /// All launches report a prompt left open with background work at `Stop` ([`leaves_work_running`]).
 /// Claude Code 2.1.341 merges `--settings` hooks with the person's own user and project hooks:
 /// none of theirs is read, replaced or copied. It reads one `--settings` of a launch, the last

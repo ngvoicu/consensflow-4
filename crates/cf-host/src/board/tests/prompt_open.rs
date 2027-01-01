@@ -428,7 +428,7 @@ async fn desktop_calls_require_the_current_active_turn_even_when_working_never_e
     t.arrives("next");
     assert!(matches!(
         t.calls(CURRENT, BoardCall::MidTurnCheck),
-        Ok(BoardReply::MidTurn { count: 0, read_role: false })
+        Ok(BoardReply::MidTurn { count: 1, read_role: false })
     ));
     assert!(verify(Some(first)).unwrap_err().to_string().contains("turn ended"));
     let next = verify(None).unwrap().turn_epoch;

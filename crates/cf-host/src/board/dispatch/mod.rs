@@ -155,6 +155,8 @@ pub(super) struct Changes {
     /// What the session that called holds of its role brief with this reply.
     acked: Option<AckedRevisions>,
     inbox: Option<InboxRead>,
+    /// The terminal that gains an unread draft once its approval is saved.
+    approved_for: Option<PaneKey>,
     /// The Chief, Counsel or Coordinator hired into this project, whose terminal starts once that is
     /// committed.
     hired: Option<(Project, String)>,
@@ -559,7 +561,7 @@ impl BoardRuntime {
             | BoardCall::MessageApprove { .. }
             | BoardCall::MessageRevise { .. }
             | BoardCall::MessageDecline { .. }
-            | BoardCall::CounselCopy { .. } => self.message_call(on, call),
+            | BoardCall::CounselCopy { .. } => self.message_call(on, call, changes),
             BoardCall::History { .. }
             | BoardCall::Screen { .. }
             | BoardCall::RoleBrief

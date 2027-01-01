@@ -1276,7 +1276,8 @@ fn a_start_hook_prints_what_the_host_says_its_session_lacks_and_then_says_so() {
 #[cfg(unix)]
 #[test]
 fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
-    const TWO: &str = "2 new messages wait for you. End your turn at the next safe step to read them.";
+    const TWO: &str =
+        "2 new messages wait for you. End your turn at the next safe step, even in the middle of your work: the board then brings them to you, and you go on.";
     const SILENT: (u8, String, String) = (0, String::new(), String::new());
     let hook = ["session-role", "--mid-turn"];
     let ran = |does: Does, event: &str| {
@@ -1347,7 +1348,7 @@ fn session_role_mid_turn_says_what_waits_and_is_silent_whatever_else_happens() {
 #[cfg(unix)]
 #[test]
 fn a_commands_reply_is_followed_by_what_the_host_says_waits() {
-    const ONE: &str = "---\n1 new message waits for you. End your turn at the next safe step to read it.\n";
+    const ONE: &str = "---\n1 new message waits for you. End your turn at the next safe step, even in the middle of your work: the board then brings it to you, and you go on.\n";
     let ran = |does: Does, args: &[&str]| {
         let (tell, _heard) = tokio::sync::mpsc::unbounded_channel();
         cf4_on(&socket_host_telling(does, 1, tell), Some("rg-w1"), args, "")

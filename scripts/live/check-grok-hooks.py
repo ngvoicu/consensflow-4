@@ -9,7 +9,7 @@ Grok's model at a stand-in on this machine. What the stand-in was sent, what a h
 own saw Grok say, and what the host wrote down are held against each other, in five projects at
 once:
   - live: a fresh Chief, then rules changed and brought by the board's wake, by a tool call and as
-    a turn ends, after `/compact` and after `/new`;
+    a turn ends, after `/compact` and after `/new`; and told of a message in the middle of its turn;
   - again: started again, started again and then `/new`, and left by `/quit` with rules owed;
   - long: rules past what Grok takes of a hook (9,500 bytes), pointed to until they are read; and a
     sub-agent, which is given nothing, is not taken for the Chief, and whose shell runs anything but
@@ -261,6 +261,20 @@ def counts(sent, *texts):
 
 
 ECHO = script.shell("echo go on")
+# What the notice of waiting messages says, of one or of several (`cf4 session-role --mid-turn`).
+NOTICE = "for you. End your turn at the next safe step"
+
+
+def post_then_go_on(at, name, posted):
+    """A step of a plan that posts `name` one more message while it is asked for. `posted` holds how
+    many requests had been made by then."""
+    def step():
+        if not posted:
+            before = len(at.requests())
+            at.cf4("say", name, "One more thing.")
+            posted.append(before)
+        return ECHO
+    return step
 
 
 def live(at):
@@ -312,6 +326,11 @@ def live(at):
     sent = at.turn("chief")
     at.check("the hooks of a session begun by /new bring changed rules", len(sent) == 2 and came(sent, 1, anew),
              counts(sent, anew))
+
+    sent = at.turn("chief", [post_then_go_on(at, "chief", []), ECHO])
+    at.check("a message that comes in its turn is told at the next tool call, once",
+             len(sent) >= 3 and NOTICE not in sent[0] and sent[1].count(NOTICE) == 1 and not came(sent, 2, NOTICE),
+             counts(sent, NOTICE))
 
 
 def again(at):
@@ -395,23 +414,14 @@ def task(at):
     at.begin(first)
     at.cf4("team", "add", "w1", "--role", "worker", "--harness", "grok")
     posted = []
-
-    def post_then_go_on():
-        if not posted:
-            before = len(at.requests())
-            at.cf4("say", "w1", "One more thing.")
-            posted.append(before)
-        return ECHO
-
-    at.stage.script.plans[mark] = [post_then_go_on]
+    at.stage.script.plans[mark] = [post_then_go_on(at, "w1", posted)]
     at.cf4("task", "new", "Check the hooks", "--brief", f"{mark} Nothing to change.", "--to", "w1")
-    notice = "for you. End your turn at the next safe step to read"
     at.stage.wait("the worker to be told that a message waits",
-                  lambda: posted and any(notice in script.whole(asked) for asked in at.requests()[posted[0]:]))
-    early = [asked for asked in at.requests()[:posted[0]] if notice in script.whole(asked)]
+                  lambda: posted and any(NOTICE in text for text in at.sent(mark, posted[0])))
+    early = [asked for asked in at.requests()[:posted[0]] if NOTICE in script.whole(asked)]
     its_own = [script.whole(asked) for asked in at.requests() if "**@w1**" in script.whole(asked)]
     at.check("a worker has its role and rules, and is told in its turn of a message that waits",
-             its_own and first in its_own[0] and not early, counts(its_own, first, notice))
+             its_own and first in its_own[0] and not early, counts(its_own, first, NOTICE))
     at.rests("w1")
 
     at.saves(changed)

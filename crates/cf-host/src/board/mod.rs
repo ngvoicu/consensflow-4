@@ -286,7 +286,7 @@ struct LivePane {
     /// does, the board's replies say so.
     mid_turn_hook_seen: bool,
     /// The newest message its agent was told waits, in the middle of its work
-    /// ([`BoardRuntime::newly_waiting`]): none since it last read its inbox.
+    /// ([`BoardRuntime::newly_waiting`]) or by its last read of its inbox.
     announced: Option<i64>,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not

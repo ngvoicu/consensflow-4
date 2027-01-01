@@ -15,6 +15,8 @@ pub(super) struct InboxRead {
     pub(super) roster: Option<BTreeMap<String, String>>,
     pub(super) brought: Option<Brought>,
     pub(super) early_read: Option<EarlyRead>,
+    /// The newest message counted in this reply's `more`.
+    pub(super) waits: Option<i64>,
 }
 
 impl InboxRead {
@@ -44,10 +46,11 @@ impl InboxRead {
             // What it is told now, or that there is nothing to tell: what its hook was offered
             // before and did not hand on is old.
             live.offered = None;
-            live.announced = None;
         } else {
             live.telling.read_again();
         }
+        // A replay brings the same messages, but also gives the current count of what still waits.
+        live.announced = self.waits;
         live.session_used = true;
         live.has_read = true;
         if let Some(acked) = self.acked {
@@ -123,7 +126,13 @@ impl BoardRuntime {
             board.inbox(caller, project)?
         };
         let more = match caller {
-            Caller::Member(member) => u32::try_from(board.waiting_for(member.id, member.scope)?).unwrap_or(u32::MAX),
+            Caller::Member(member) => {
+                let (count, newest) = board.what_waits(member.id, member.scope)?;
+                if let Some(receipt) = changes.inbox.as_mut() {
+                    receipt.waits = newest;
+                }
+                u32::try_from(count).unwrap_or(u32::MAX)
+            }
             Caller::Person => 0,
         };
         let messages = board.message_views(project.id, &read)?;

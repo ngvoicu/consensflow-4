@@ -1688,8 +1688,8 @@ pub enum BoardCall {
         #[ts(as = "Option<bool>", optional)]
         ends: bool,
     },
-    /// The harness of a member that takes tasks asks, by its own hook between the tool calls of a
-    /// turn, how many messages wait for it (`m-8191`), and whether it is to read its role brief. Only
+    /// A member's harness asks, by its own hook between the tool calls of a turn, how many messages
+    /// wait for it (`m-8191`), and, where it takes tasks, whether it is to read its role brief. Only
     /// looks: nothing is marked read.
     MidTurnCheck,
     /// One page of project messages, oldest first within the page, reading backwards from
@@ -2385,7 +2385,7 @@ pub enum BoardReply {
         revision: Option<String>,
     },
     /// What [`BoardCall::MidTurnCheck`] gives: how many messages wait, once for each new one. 0
-    /// where the terminal was told of the newest already, and always for the Chief and Counsel.
+    /// where the terminal was told of the newest already.
     /// `read_role`: its session is not known to have its role as it is now (one compacted, where its
     /// harness does not bring that back), and is to read it.
     MidTurn {

@@ -305,10 +305,10 @@ pub struct MemberLaunch<'a> {
     /// `role_brief` safely on first inbox read. Claude Code is handed its role in a file, whose
     /// path alone is on the command line, and is briefed either way.
     pub via_batch_shim: bool,
-    /// Whether the terminal is a standing one of the Chief's or Counsel's: the hook of its turns then
+    /// Whether the terminal is a standing one of the Chief's or Counsel's: a hook of its turns then
     /// tells them what changed of the team and of the user's rules as each starts (`cf4 session-role
-    /// --turn`, `BCC-05`). Any other terminal takes tasks: the hook of its turns says after a tool
-    /// call how many messages wait (`--mid-turn`). Neither asks the board anything between turns.
+    /// --turn`, `BCC-05`), beside the one of every terminal, which says after a tool call how many
+    /// messages wait (`--mid-turn`). Neither asks the board anything between turns.
     pub pre_turn: bool,
     /// The line that has the Chief or Counsel read its role, where nothing in the launch's
     /// conversation told it yet. A launch that is not briefed gives it to the harness as its

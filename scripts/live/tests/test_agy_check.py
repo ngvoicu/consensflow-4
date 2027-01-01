@@ -90,53 +90,55 @@ def turn(*words, tools=True):
 
 
 class Verdict(unittest.TestCase):
-    NOTICE = "1 new message waits for you. End your turn at the next safe step to read it."
+    NOTICE = "1 new message waits for you. End your turn at the next safe step, even in the middle of your work: the board then brings it to you, and you go on."
 
     def test_all_three_reached_the_model(self):
-        asked = [turn("CHIEF", f"{verdict.TEAM_NEWS}\n@w1: worker"), turn("WORKER"), turn("WORKER", self.NOTICE)]
-        self.assertEqual(set(verdict.reached(asked, ("CHIEF", "WORKER"), 2).values()), {True})
+        asked = [turn("CHIEF", f"{verdict.TEAM_NEWS}\n@w1: worker"), turn("WORKER"), turn("WORKER", self.NOTICE),
+                 turn("CHIEF", self.NOTICE)]
+        self.assertEqual(set(verdict.reached(asked, {"CHIEF": 1, "WORKER": 2}).values()), {True})
 
-    def test_the_notice_counts_only_after_the_message_was_posted(self):
+    def test_the_notice_counts_for_each_member_and_only_after_its_message_was_posted(self):
         asked = [turn("WORKER", self.NOTICE), turn("WORKER", self.NOTICE)]
         name = "--mid-turn waiting-message notice"
-        self.assertFalse(verdict.reached(asked, ("CHIEF", "WORKER"), 1)[name])
-        self.assertFalse(verdict.reached(asked, ("CHIEF", "WORKER"), None)[name])
-        self.assertTrue(verdict.reached(asked, ("CHIEF", "WORKER"), 0)[name])
-        several = [turn("WORKER", "2 new messages wait for you. End your turn at the next safe step to read them.")]
-        self.assertTrue(verdict.reached(several, ("CHIEF", "WORKER"), 0)[name])
+        self.assertFalse(verdict.reached(asked, {"WORKER": 1})[name])
+        self.assertFalse(verdict.reached(asked, {"WORKER": None})[name])
+        self.assertTrue(verdict.reached(asked, {"WORKER": 0})[name])
+        self.assertFalse(verdict.reached(asked, {"CHIEF": 0, "WORKER": 0})[name])
+        several = [turn("WORKER", "2 new messages wait for you. End your turn at the next safe step.")]
+        self.assertTrue(verdict.reached(several, {"WORKER": 0})[name])
 
     def test_each_is_judged_on_its_own_and_a_request_with_no_tools_is_no_turn(self):
         asked = [turn("CHIEF", "WORKER", verdict.TEAM_NEWS, tools=False), turn("CHIEF", verdict.TEAM_NEWS)]
-        self.assertEqual(verdict.reached(asked, ("CHIEF", "WORKER"), None),
+        self.assertEqual(verdict.reached(asked, {"CHIEF": None, "WORKER": None}),
                          {"role instructions": False, "--turn team news": True,
                           "--mid-turn waiting-message notice": False})
 
 
-class ScriptedWorker(unittest.TestCase):
+class ScriptedMember(unittest.TestCase):
     def request(self, mark, results, tools=True):
         parts = [{"text": mark}, *({"functionResponse": {}} for _ in range(results))]
         return {"tools": [{}] if tools else [], "contents": [{"parts": parts}]}
 
     def test_it_reads_its_inbox_then_has_a_message_posted_while_one_more_command_runs(self):
         posts = []
-        worker = check.Worker("WORKER", lambda: posts.append(1) or 5)
+        worker = check.Member("w1", "WORKER", lambda *said: posts.append(said) or 5)
         self.assertEqual(worker(self.request("WORKER", 0))[1]["CommandLine"], "cf4 inbox")
         self.assertEqual(posts, [])
         self.assertEqual(worker(self.request("WORKER", 1))[1]["CommandLine"], "echo go on")
-        self.assertEqual((posts, worker.posted_at), ([1], 5))
+        self.assertEqual((posts, worker.posted_at), ([("w1", worker.note)], 5))
         self.assertIsNone(worker(self.request("WORKER", 2)))
         self.assertIsNone(worker(self.request("WORKER", 1)))
-        self.assertEqual(posts, [1])
+        self.assertEqual(len(posts), 1)
 
     def test_anyone_else_and_a_request_with_no_tools_is_answered_in_words(self):
-        worker = check.Worker("WORKER", self.fail)
+        worker = check.Member("w1", "WORKER", self.fail)
         self.assertIsNone(worker(self.request("CHIEF", 0)))
         self.assertIsNone(worker(self.request("WORKER", 0, tools=False)))
 
     def test_terminal_requires_the_new_inbox_result_before_the_command_finishes(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            worker = check.Worker("WORKER", lambda: 5, work)
+            worker = check.Member("w1", "WORKER", lambda *_: 5, work)
             _, command = worker(self.request("WORKER", 1))
             self.assertLess(command["WaitMsBeforeAsync"], 15000)
             self.assertIn("started", command["CommandLine"])
@@ -161,7 +163,7 @@ class ScriptedWorker(unittest.TestCase):
     def test_a_read_after_the_command_finished_cannot_pass(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            worker = check.Worker("WORKER", lambda: 5, work)
+            worker = check.Member("w1", "WORKER", lambda *_: 5, work)
             worker(self.request("WORKER", 1))
             (work / "started").touch()
             (work / "finished").touch()

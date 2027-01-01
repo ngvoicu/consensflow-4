@@ -37,7 +37,7 @@ fn add_command(args: &mut Vec<String>, event: &str, command: &str) -> String {
     format!(r#"{key}={{trusted_hash="sha256:{hash:x}"}}"#)
 }
 
-/// Every launch has the hook of its turns ([`hook::of_turns`]). A standing seat and a resumed task
+/// Every launch has the hooks of its turns ([`hook::of_turns`]). A standing seat and a resumed task
 /// also get their current role as the session starts, from the file given back. Even with a native cf4.exe,
 /// an unresolved batch shim sends -c through cmd.exe before Codex can read commandWindows.
 /// The nested quotes and <session-flags> redirection characters are unsafe there.
@@ -54,8 +54,8 @@ pub(super) fn install(member: &MemberLaunch<'_>, args: &mut Vec<String>) -> Opti
         .flatten()
         .map(|command| ("SessionStart", command));
     let tells_role = start.is_some();
-    let (event, asked) = hook::of_turns(member);
-    let turns = syntax.command(member.cf4, asked).map(|command| (event, command));
+    let turns =
+        hook::of_turns(member).iter().filter_map(|&(event, asked)| Some((event, syntax.command(member.cf4, asked)?)));
     let trust: Vec<_> =
         start.into_iter().chain(turns).map(|(event, command)| add_command(args, event, &command)).collect();
     if !trust.is_empty() {
@@ -86,17 +86,19 @@ mod tests {
                 [crate::LaunchFile { path: "/launch/role.md".into(), contents: member.role_brief.into() }]
             );
             let settings: Vec<_> = spec.args.iter().filter(|a| a.starts_with("hooks.")).collect();
-            assert_eq!(settings.len(), 3);
+            assert_eq!(settings.len(), 4);
             assert!(settings[0].contains("'/app/cf4' session-role '/launch/role.md'"));
             assert!(settings[1].contains("'/app/cf4' session-role --turn"));
+            assert!(settings[2].contains("'/app/cf4' session-role --mid-turn"));
             assert_eq!(Codex.launch_warning(&member), None);
             // Observed with a scratch HOME, no credentials or model turn. An unrelated Stop
             // hook remained untrusted and a changed SessionStart command was marked modified.
             assert_eq!(
-                settings[2],
+                settings[3],
                 concat!(
                     r#"hooks.state={"/<session-flags>/config.toml:session_start:0:0"={trusted_hash="sha256:863c7ec5e3b159c7d2875575dadfb891570a0116c04a657d7a6567c777dd8a56"},"#,
-                    r#""/<session-flags>/config.toml:user_prompt_submit:0:0"={trusted_hash="sha256:79c6c3e2bf1997a891a213a10faa801ee7749bc269f965226c7d45528c60e3bf"}}"#
+                    r#""/<session-flags>/config.toml:user_prompt_submit:0:0"={trusted_hash="sha256:79c6c3e2bf1997a891a213a10faa801ee7749bc269f965226c7d45528c60e3bf"},"#,
+                    r#""/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="sha256:8ddac95d17dc70e03b54a79b516d8f7b7eb8d6ec65df8c05b82fbc5bd0710062"}}"#
                 )
             );
             assert!(!spec.args.iter().any(|a| a.contains("bypass-hook-trust")));
@@ -111,7 +113,7 @@ mod tests {
                 assert!(spec.args.ends_with(&["resume".into(), "existing".into()]));
             }
             let changed = Codex.launch(&MemberLaunch { launch_dir: "/another".as_ref(), ..member });
-            assert!(!changed.args.contains(settings[2]));
+            assert!(!changed.args.contains(settings[3]));
         }
     }
 
@@ -127,6 +129,8 @@ mod tests {
         assert!(Codex.launch(&member).files.is_empty());
         let member = MemberLaunch { conversation: Some(Conversation::TakeUp { name: "existing" }), ..member };
         assert_eq!(events(&member), ["SessionStart", "PostToolUse", "state"]);
+        let standing = MemberLaunch { pre_turn: true, ..member };
+        assert_eq!(events(&standing), ["SessionStart", "UserPromptSubmit", "PostToolUse", "state"]);
         let through_a_shim = MemberLaunch { via_batch_shim: true, pre_turn: true, ..member };
         assert!(Codex.launch_warning(&through_a_shim).unwrap().contains("batch file"));
         let shim = Codex.launch(&through_a_shim);
@@ -147,7 +151,7 @@ mod tests {
         };
         let spec = Codex.launch(&member);
         let settings: Vec<_> = spec.args.iter().filter(|a| a.starts_with("hooks.")).collect();
-        assert_eq!(settings.len(), 3);
+        assert_eq!(settings.len(), 4);
         assert!(
             settings[0]
                 .contains(r"& 'C:\\Program Files\\ConsensFlow 4\\cf4.exe' session-role 'C:\\launch\\O''Neil\\role.md'"),
@@ -159,7 +163,14 @@ mod tests {
             "{}",
             settings[1]
         );
-        assert!(settings[2].contains(r"C:\\<session-flags>\\config.toml:session_start:0:0"), "{}", settings[2]);
-        assert!(settings[2].contains(r"C:\\<session-flags>\\config.toml:user_prompt_submit:0:0"), "{}", settings[2]);
+        assert!(
+            settings[2].contains(r"& 'C:\\Program Files\\ConsensFlow 4\\cf4.exe' session-role --mid-turn"),
+            "{}",
+            settings[2]
+        );
+        for event in ["session_start", "user_prompt_submit", "post_tool_use"] {
+            let key = format!(r"C:\\<session-flags>\\config.toml:{event}:0:0");
+            assert!(settings[3].contains(&key), "{}", settings[3]);
+        }
     }
 }

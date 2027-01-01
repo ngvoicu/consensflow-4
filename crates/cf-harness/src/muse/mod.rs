@@ -55,8 +55,8 @@ const FLAGS: &[Flag] = &[
               `--guard` before a call of the board's own tools, which denies it to Muse Code's \
               sub-agents: they share this terminal's MCP servers, and would otherwise read and write \
               the board as the team member; for the Chief and Counsel, `--turn` as each turn starts, \
-              which hands it what changed of the team since its conversation was last told; for \
-              whoever takes tasks, `--mid-turn` after a tool call, which says how many messages wait. \
+              which hands it what changed of the team since its conversation was last told; and \
+              `--mid-turn` after a tool call, which says how many messages wait. \
               None is in the person's settings or on the command line. Not where the person's \
               settings or the member's own arguments name such a file, which this would stand in for, \
               nor where those settings cannot be read. The role is not among them where it is past \
@@ -650,14 +650,12 @@ fn board_hooks(member: &MemberLaunch<'_>, role_file: Option<&Path>, windows: boo
         (Syntax::Posix, member.cf4, role_file)
     };
     let start = role_file.map_or(Asked::Quiet, Asked::Role);
-    let (event, turns) = hook::of_turns(member);
-    let hooks: serde_json::Map<_, _> =
-        [("SessionStart", "", start), ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard), (event, "", turns)]
-            .into_iter()
-            .filter_map(|(event, matcher, asked)| {
-                Some((event.to_owned(), vec![syntax.group(matcher, cf4, asked)?].into()))
-            })
-            .collect();
+    let turns = hook::of_turns(member).iter().map(|&(event, asked)| (event, "", asked));
+    let hooks: serde_json::Map<_, _> = [("SessionStart", "", start), ("PreToolUse", BOARD_MCP_MATCHER, Asked::Guard)]
+        .into_iter()
+        .chain(turns)
+        .filter_map(|(event, matcher, asked)| Some((event.to_owned(), vec![syntax.group(matcher, cf4, asked)?].into())))
+        .collect();
     BoardHooks { file: serde_json::json!({ "hooks": hooks }), paths }
 }
 
@@ -1054,7 +1052,16 @@ mod tests {
             r#"{"apiKey":"his-key","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"his start"}]}]}}"#;
         let env = [("CF4_SOCKET", "/run/host.sock"), ("CF4_MEMBER", "pass"), ("PATH", "/app:/usr/bin")]
             .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        for (pre_turn, turn) in [(false, ("PostToolUse", "--mid-turn")), (true, ("UserPromptSubmit", "--turn"))] {
+        for pre_turn in [false, true] {
+            let mut hooks = serde_json::json!({
+                "SessionStart": hook_of("", "'/launch/w1/role.md'"),
+                // By the name Muse Code gives the board's tools (1.4.28), not the server's `cf-board`.
+                "PreToolUse": hook_of("^mcp__cf_board__", "--guard"),
+                "PostToolUse": hook_of("", "--mid-turn"),
+            });
+            if pre_turn {
+                hooks["UserPromptSubmit"] = hook_of("", "--turn");
+            }
             for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
                 let spec = Muse.launch(&MemberLaunch {
                     own_settings: crate::OwnSettings::Read(his),
@@ -1065,15 +1072,7 @@ mod tests {
                     ..crate::tests::member_launch(&[], false)
                 });
                 assert!(spec.briefed);
-                assert_eq!(
-                    hooks_of(&spec),
-                    Some(serde_json::json!({ "hooks": {
-                        "SessionStart": hook_of("", "'/launch/w1/role.md'"),
-                        // By the name Muse Code gives the board's tools (1.4.28), not the server's `cf-board`.
-                        "PreToolUse": hook_of("^mcp__cf_board__", "--guard"),
-                        turn.0: hook_of("", turn.1),
-                    }}))
-                );
+                assert_eq!(hooks_of(&spec), Some(serde_json::json!({ "hooks": hooks })));
                 let role = spec.files.iter().find(|file| file.path == Path::new("/launch/w1/role.md"));
                 assert_eq!(role.map(|file| file.contents.as_str()), Some("You are a worker."));
                 let names =
@@ -1103,6 +1102,9 @@ mod tests {
         let program = ("CF4_HOOK_PROGRAM".to_owned(), format!("\"{cf4}\""));
         let role = ("CF4_HOOK_ROLE".to_owned(), r#""C:\its launch\role.md""#.to_owned());
         assert_eq!(told.paths, [program.clone(), role]);
+        let standing = board_hooks(&MemberLaunch { pre_turn: true, ..member }, None, true);
+        assert_eq!(command(&standing, "UserPromptSubmit"), "%CF4_HOOK_PROGRAM% session-role --turn");
+        assert_eq!(command(&standing, "PostToolUse"), "%CF4_HOOK_PROGRAM% session-role --mid-turn");
         let untold = board_hooks(&member, None, true);
         assert_eq!(command(&untold, "SessionStart"), "%CF4_HOOK_PROGRAM% session-role --quiet");
         assert_eq!(untold.paths, [program]);

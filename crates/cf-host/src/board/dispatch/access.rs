@@ -297,6 +297,7 @@ impl BoardRuntime {
             roster: None,
             brought: live.read_this_turn.clone(),
             early_read: live.early_read,
+            waits: None,
         }))
     }
 }

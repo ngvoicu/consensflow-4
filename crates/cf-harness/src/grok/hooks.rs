@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::hook::{Asked, Syntax};
+use crate::hook::{self, Asked, Syntax};
 use crate::{LaunchFile, MemberLaunch};
 
 pub(super) fn plugin(member: &MemberLaunch<'_>) -> (PathBuf, LaunchFile) {
@@ -13,12 +13,15 @@ pub(super) fn plugin(member: &MemberLaunch<'_>) -> (PathBuf, LaunchFile) {
     let dir = member.launch_dir.with_file_name(".grok").join(kind);
     // Exec always yields a group: Grok takes the executable and arguments
     // separately on every platform, including paths a shell could not quote.
-    let group = |asked| json!([Syntax::Exec.group("", member.cf4, asked)]);
+    let hook = |asked| Syntax::Exec.group("", member.cf4, asked);
+    let group = |asked| json!([hook(asked)]);
+    // Grok hands its model nothing `UserPromptSubmit` prints: the team's news follows a tool call too.
+    let turns: Vec<_> = hook::of_turns(member).iter().map(|&(_, asked)| hook(asked)).collect();
     let hooks = json!({
         "SessionStart": group(Asked::Quiet),
         "PostCompact": group(Asked::Quiet),
         "PreToolUse": [Syntax::Exec.group("Shell", member.cf4, Asked::Guard)],
-        "PostToolUse": group(if member.pre_turn { Asked::Turn } else { Asked::MidTurn }),
+        "PostToolUse": turns,
         // Grok 2.0.31 writes a turn's last answer to its transcript only where a `Stop` hook runs.
         "Stop": group(if member.pre_turn { Asked::Turn } else { Asked::Quiet }),
     });
@@ -36,11 +39,12 @@ mod tests {
     #[test]
     fn each_turns_end_runs_a_hook_that_asks_for_rules_in_a_standing_terminal_alone() {
         for program in ["/App Folder/cf4", r"C:\Program Files\100%\cf4.exe"] {
-            let group = |switch| {
-                json!([{"matcher":"","hooks":[{
+            let hook = |switch| {
+                json!({"matcher":"","hooks":[{
                     "type":"command","timeout":5,"command":program,"args":["session-role",switch]
-                }]}])
+                }]})
             };
+            let group = |switch| json!([hook(switch)]);
             for pre_turn in [false, true] {
                 let spec =
                     Grok.launch(&MemberLaunch { cf4: Path::new(program), pre_turn, ..member_launch(&[], false) });
@@ -50,7 +54,7 @@ mod tests {
                     "PreToolUse": [{"matcher":"Shell","hooks":[{
                         "type":"command","timeout":5,"command":program,"args":["session-role","--guard"]
                     }]}],
-                    "PostToolUse": group(if pre_turn { "--turn" } else { "--mid-turn" }),
+                    "PostToolUse": if pre_turn { json!([hook("--turn"), hook("--mid-turn")]) } else { group("--mid-turn") },
                     "Stop": group(if pre_turn { "--turn" } else { "--quiet" }),
                 });
                 let [file] = spec.files.as_slice() else { panic!("expected exactly the hooks file") };

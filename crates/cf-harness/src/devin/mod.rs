@@ -170,7 +170,8 @@ const FLAGS: &[Flag] = &[
               terminal ends, with the board's hooks after the person's own: one tells each session \
               the team member's role, one the Chief and Counsel what changed of the team as a turn \
               starts, one the board that a session of theirs was compacted (its next turn then tells \
-              the whole team, and to read the role), one whoever takes tasks how many messages wait after a tool call. Where Browser Use is ConsensFlow's, it switches off Devin's browser_preview, \
+              the whole team, and to read the role), and one says how many messages wait after a tool call. \
+              Where Browser Use is ConsensFlow's, it switches off Devin's browser_preview, \
               close_browser_preview and browser_tab tools too, and where Computer Use is, its \
               computer tool. The person's own file is never written, and a team member's own --config \
               is the one copied. Not where that file cannot be read, or still holds MCP servers, \

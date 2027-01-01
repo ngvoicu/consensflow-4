@@ -79,8 +79,8 @@ pub(super) fn of_launch(member: &MemberLaunch<'_>, windows: bool, tools_off: &[&
     let role_fits = session_role::answer(member.role_brief).len() <= session_role::ANSWER_MOST;
     let start = role_fits.then(|| syntax.group("", member.cf4, Asked::Role(&role.path))).flatten();
     let briefed = start.is_some();
-    let (event, asked) = hook::of_turns(member);
-    let turns = syntax.group("", member.cf4, asked).map(|group| (event, group));
+    let turns =
+        hook::of_turns(member).iter().filter_map(|&(event, asked)| Some((event, syntax.group("", member.cf4, asked)?)));
     // Devin runs no `SessionStart` as it compacts, and gives the model nothing this one prints: the
     // board is told, for the hook of its turns to have it read its role again.
     let compacted = syntax.group("", member.cf4, Asked::Quiet);
@@ -211,6 +211,7 @@ mod tests {
                 "hooks": {
                     "SessionStart": [{ "matcher": "", "hooks": [{ "type": "command", "command": "his" }] }, start_hook()],
                     "UserPromptSubmit": [hook("--turn")],
+                    "PostToolUse": [hook("--mid-turn")],
                     "PostCompaction": [hook("--quiet")],
                 },
             })
@@ -264,13 +265,17 @@ mod tests {
     fn a_role_no_hook_can_tell_leaves_the_tools_off_and_the_launch_not_briefed() {
         let long = "x".repeat(session_role::ANSWER_MOST);
         let theirs = OwnSettings::Read(r#"{"theme_mode": "dark"}"#);
-        // Past what a hook may print: the turn's hook stays.
+        // Past what a hook may print: the hooks of its turns stay.
         let own = of_launch(&member(theirs, &long, true), false, &COMPUTER_TOOLS).unwrap();
         assert!(!own.briefed && own.files.len() == 1);
         assert_eq!(config(&own)["disabled_tools"], json!(COMPUTER_TOOLS));
         assert_eq!(
             config(&own)["hooks"],
-            json!({ "UserPromptSubmit": [hook("--turn")], "PostCompaction": [hook("--quiet")] })
+            json!({
+                "UserPromptSubmit": [hook("--turn")],
+                "PostToolUse": [hook("--mid-turn")],
+                "PostCompaction": [hook("--quiet")],
+            })
         );
         // A path of two lines, on Windows: no hook at all, and no copy where it would add nothing.
         let mut odd = member(theirs, "You are a worker.", false);
@@ -304,6 +309,7 @@ mod tests {
             json!({
                 "SessionStart": hook(&role),
                 "UserPromptSubmit": hook("--turn"),
+                "PostToolUse": hook("--mid-turn"),
                 "PostCompaction": hook("--quiet"),
             })
         );

@@ -926,8 +926,9 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         // Grok Build's, in a task: that it runs is all it is for (its adapter's `hooks`). The host is
         // not told the session, which may be one left.
         SessionRoleMode::Quiet if cf_harness::session_role::is_stop(&event) => return,
-        // A worker's Claude Code prompt submission or first agy model call marks a turn
-        // without naming a session, even without --quiet. Later steps ask what waits.
+        // Every agy terminal marks the first model call of a turn here, including the Chief's
+        // and Counsel's. Claude Code does the same on prompt submission for task terminals.
+        // Neither names a session here. Later steps ask what waits.
         SessionRoleMode::MidTurn => {
             if of_a_sub_agent(env, &event) {
                 return;

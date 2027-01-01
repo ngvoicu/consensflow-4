@@ -7,7 +7,7 @@
 //!
 //! It is told how many wait and never what they say, once for each new message, whichever way
 //! comes first. Nothing on the board changes by it: the messages stay unread, and the terminal is
-//! brought them as its turn ends, as ever. The Chief and Counsel are told nothing.
+//! brought them as its turn ends, as ever.
 //!
 //! The same hook has an agent whose session lost its role as it was compacted read it again
 //! ([`super::brief`]): it says so after each tool call until it did.
@@ -117,20 +117,22 @@ impl BoardRuntime {
     }
 
     /// How many messages wait for `member`, where the newest was not announced yet in its terminal:
-    /// it is from then on. 0 for the Chief and Counsel, for another run's `pass`, for a terminal not
-    /// `asked` of, and for one about to read its inbox by the board's own line, which was told so.
+    /// it is from then on. 0 for another run's `pass`, a terminal not `asked` of, or one about to
+    /// read its inbox by the board's own line. Defer the notice while the person's unsent input
+    /// would keep the board from delivering the message at the end of the turn.
     fn newly_waiting(
         &self,
         member: &Member,
         pass: Option<&str>,
         asked: impl Fn(&LivePane) -> bool,
     ) -> Result<u32, BoardError> {
-        if member.standing() {
-            return Ok(0);
-        }
         let key = self.key_of_caller(member);
-        let may_be_told =
-            |live: &LivePane| Some(live.grant.as_str()) == pass && asked(live) && !live.telling.about_to_read();
+        let may_be_told = |live: &LivePane| {
+            Some(live.grant.as_str()) == pass
+                && asked(live)
+                && !live.telling.about_to_read()
+                && !live.telling.unsent_input()
+        };
         if !self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(may_be_told) {
             return Ok(0);
         }

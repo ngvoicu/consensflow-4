@@ -70,14 +70,15 @@ impl Asked<'_> {
     }
 }
 
-/// The event of the hook a member's terminal has for its turns, and what it asks: the Chief and
-/// Counsel are told what changed of the team as a turn starts, and whoever takes tasks, between
-/// its tool calls, that messages wait.
-pub(crate) fn of_turns(member: &MemberLaunch<'_>) -> (&'static str, Asked<'static>) {
+/// The hooks a member's terminal has for its turns, each by its event and what it asks: everyone is
+/// told between its tool calls that messages wait, and the Chief and Counsel, as a turn starts, what
+/// changed of the team.
+pub(crate) fn of_turns(member: &MemberLaunch<'_>) -> &'static [(&'static str, Asked<'static>)] {
+    const WAITING: (&str, Asked<'static>) = ("PostToolUse", Asked::MidTurn);
     if member.pre_turn {
-        ("UserPromptSubmit", Asked::Turn)
+        &[("UserPromptSubmit", Asked::Turn), WAITING]
     } else {
-        ("PostToolUse", Asked::MidTurn)
+        &[WAITING]
     }
 }
 

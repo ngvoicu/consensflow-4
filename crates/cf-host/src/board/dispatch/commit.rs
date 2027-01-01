@@ -181,6 +181,13 @@ impl BoardRuntime {
         // Rearmed before the turn is released, so the
         // pass it wakes may start a terminal that had given up, to bring an approved draft say.
         self.rearm_failed_starts(&changes.rearmed);
+        // Approval keeps the draft's original ID, possibly older than a message already announced.
+        // Let the next hook or reply report the new count only once approval has committed.
+        if let Some(key) = changes.approved_for {
+            if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
+                live.announced = None;
+            }
+        }
         if let Some(read) = changes.inbox {
             read.committed(self, matches!(reply, BoardReply::Inbox { again: true, .. }), request.bound.is_some());
         }

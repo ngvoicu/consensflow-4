@@ -131,10 +131,7 @@ const FLAGS: &[Flag] = &[
         flag: "-c hooks.UserPromptSubmit=<team hook>",
         why: "gives the Chief and Counsel team news as each turn starts",
     },
-    Flag {
-        flag: "-c hooks.PostToolUse=<waiting messages hook>",
-        why: "tells whoever takes tasks, after a tool call, how many messages wait",
-    },
+    Flag { flag: "-c hooks.PostToolUse=<waiting messages hook>", why: "says after a tool call how many messages wait" },
     Flag {
         flag: "-c hooks.state=<per-command trust>",
         why: "trusts only the board's exact inline hook commands for this launch",

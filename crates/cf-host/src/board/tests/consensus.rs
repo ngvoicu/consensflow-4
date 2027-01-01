@@ -344,6 +344,29 @@ impl Group {
     }
 }
 
+/// The user's amendment comes while a participant works: its next tool call says it waits. The turn
+/// may end for it with no reply: it is brought, and the reminder comes only after that was read.
+#[tokio::test]
+async fn an_amendment_is_told_in_a_participants_turn_which_may_end_to_read_it() {
+    let g = Group::new();
+    let told = || match g.call(Some("c1"), BoardCall::MidTurnCheck).unwrap() {
+        BoardReply::MidTurn { count, read_role: false } => count,
+        other => panic!("expected MidTurn, got {other:?}"),
+    };
+    g.round(Some("lead"), asks(cf_proto::ConsensusCallKind::First, "Which store?"));
+    g.reports("c1", ProgramState::Working);
+    assert!(g.reads("c1").contains("Which store?"));
+    assert_eq!(told(), 0);
+    g.call(Some("lead"), BoardCall::ConsensusAmend { round: None, body: "It must work offline.".into() }).unwrap();
+    assert_eq!([told(), told()], [1, 0]);
+    g.reports("c1", ProgramState::Done);
+    assert_eq!(g.waiting("c1"), 1, "the amendment, and no reminder");
+
+    assert!(g.turn("c1", None).contains("It must work offline."));
+    assert!(g.turn("c1", None).contains("your reply to this round is not recorded"));
+    assert_eq!(g.waiting("c1"), 0, "reminded once");
+}
+
 fn asks(kind: cf_proto::ConsensusCallKind, question: &str) -> BoardCall {
     BoardCall::ConsensusAsk {
         kind,

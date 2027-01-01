@@ -55,7 +55,7 @@ const FLAGS: &[Flag] = &[
               conversation was last told (the whole team, the first time), and a word to read its \
               role brief first where its session was not given it as it is now, whether the person \
               typed or the board did, as a step injected the way agy 1.5.30's own hooks guide says. \
-              For whoever takes tasks, a `PreInvocation` hook runs `cf4 session-role --mid-turn`, \
+              For everyone, a `PreInvocation` hook runs `cf4 session-role --mid-turn`, \
               which marks the turn's start without naming a session and says at later model \
               calls how many messages wait. agy 1.6.3 was \
               seen to hand its model the role's rule, the team's news and that notice \
@@ -843,19 +843,18 @@ exit 0
 
 /// Per-launch `.agents/hooks.json` in `<launch>/role`. Every launch runs `cf4 session-role --stop`
 /// on `Stop` to retry a model service 404 once ([`stop_answer`], `ITR-04`) or report an open
-/// prompt with background work ([`leaves_work_running`]). A standing seat or kept conversation runs it
-/// with `--quiet` on `SessionStart` and at each turn's first `PreInvocation`, so the board learns
-/// agy's `conversation_id` as soon as the window opens (and again on `/new`), before any board
-/// command is called. `PreInvocation`, which comes before each model call of a turn, is where agy
-/// takes the word of the member's turns too ([`hook::of_turns`]). `--turn` names the session.
-/// `--mid-turn` marks the first call even without `--quiet`. With `deny_browser_cmd`, adds a
+/// prompt with background work ([`leaves_work_running`]). For a standing seat or kept conversation,
+/// `--quiet` on `SessionStart` tells the board agy's `conversation_id` at launch and again on `/new`.
+/// The first `PreInvocation` of each turn repeats it with `--turn` for standing seats or `--quiet`
+/// for kept task conversations. `--mid-turn` marks the first call even without `--quiet` and asks
+/// what waits on later calls ([`hook::of_turns`]). With `deny_browser_cmd`, adds a
 /// `PreToolUse` deny group matching `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the
 /// project's own `.agents`.
 fn hooks_json(member: &MemberLaunch<'_>, windows: bool, deny_browser_cmd: Option<&str>) -> Option<String> {
     let syntax = if windows { Syntax::Cmd } else { Syntax::Posix };
     let quiet = (member.conversation.is_some() || member.pre_turn).then_some(Asked::Quiet);
-    let (_, turns) = hook::of_turns(member);
-    let before_a_model_call = quiet.filter(|_| turns != Asked::Turn).into_iter().chain([turns]);
+    let turns = hook::of_turns(member).iter().map(|&(_, asked)| asked);
+    let before_a_model_call = quiet.filter(|_| !member.pre_turn).into_iter().chain(turns);
     let mut hooks = serde_json::Map::new();
     // agy's own hooks guide: each of these events takes its handlers in a flat list.
     for (event, asked) in [
@@ -1591,9 +1590,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
     }
 
     /// agy has one event before each model call of a turn: the first call's hook tells the session
-    /// (`--quiet`, or `--turn` with a standing seat's team news, `BCC-05`), and a later one's says how
-    /// many messages wait (`--mid-turn`). The board is told no session where none is kept, but for a
-    /// standing seat's.
+    /// (`--quiet`, or `--turn` with a standing terminal's team news, `BCC-05`), and a later one's says
+    /// how many messages wait (`--mid-turn`). The board is told no session where none is kept, but for a
+    /// standing terminal's.
     #[test]
     fn its_hooks_tell_the_session_the_turns_news_and_the_messages_that_wait() {
         for windows in [false, true] {
@@ -1604,7 +1603,9 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
                 };
                 assert_eq!(
                     words(true),
-                    serde_json::json!({ "Stop": ["--stop"], "SessionStart": ["--quiet"], "PreInvocation": ["--turn"] })
+                    serde_json::json!({
+                        "Stop": ["--stop"], "SessionStart": ["--quiet"], "PreInvocation": ["--turn", "--mid-turn"],
+                    })
                 );
                 let taking_tasks = if conversation.is_some() {
                     serde_json::json!({
