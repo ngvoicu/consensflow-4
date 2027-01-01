@@ -7,7 +7,7 @@ use cf_proto::board::MemberSpec;
 use cf_proto::MemberSessionSpec;
 use serde_json::json;
 
-use super::super::external_sessions::imported_record;
+use super::super::external_sessions::{imported_record, record_since_import};
 use super::*;
 
 const ID: &str = "019bca11-1234-7abc-8000-0123456789ab";
@@ -25,6 +25,10 @@ fn script(home: &Path, program: &str, body: &str) {
 }
 
 pub(super) fn runtime(home: &Path) -> Arc<BoardRuntime> {
+    runtime_with(home, cf_harness::all())
+}
+
+fn runtime_with(home: &Path, harnesses: Vec<Arc<dyn Harness>>) -> Arc<BoardRuntime> {
     let bin = home.join("bin");
     let cfg = BoardConfig {
         ledger_path: home.join("ledger.sqlite3"),
@@ -36,7 +40,7 @@ pub(super) fn runtime(home: &Path) -> Arc<BoardRuntime> {
             ("PATH", bin.as_os_str()),
             ("PI_CODING_AGENT_DIR", home.join(".pi/agent").as_os_str()),
         ]),
-        harnesses: cf_harness::all(),
+        harnesses,
         leftovers: Leftovers::End,
         #[cfg(feature = "fault-inject")]
         crash_at: None,
@@ -121,7 +125,8 @@ read -r line
     if harness == "codex" {
         assert!(args.contains("trusted_hash") && args.contains("@helper"));
     }
-    assert!(rt.handle(Some(&grant), Some(&project.slug), Some("different"), None, BoardCall::Inbox).is_err());
+    let refused = rt.handle(Some(&grant), Some(&project.slug), Some("different"), None, BoardCall::Inbox).unwrap_err();
+    assert!(refused.to_string().contains("Stop @chief, then Start it"), "{harness}: {refused}");
     let reply = rt
         .handle(
             Some(&grant),
@@ -183,27 +188,231 @@ async fn import_probes_verify_root_identity_and_filter_appends_for_each_log_form
     assert!(rt.probe_session(cwd, "muse", &[], ID).is_err());
 }
 
-#[tokio::test]
-async fn agy_excludes_old_trajectories_and_accepts_appends_after_index_reset() {
+/// agy's store under `home` with conversation [`ID`] of the folder `cwd`: its summaries, and where
+/// its transcript goes.
+fn agy_store(home: &Path, cwd: &Path) -> (rusqlite::Connection, PathBuf) {
     use rusqlite::Connection;
-    let tmp = tempfile::tempdir().unwrap();
-    let home = cf_base::paths::canonical(tmp.path()).unwrap();
-    let cwd = home.to_str().unwrap();
     let root = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(root.join("conversations")).unwrap();
     let db = Connection::open(root.join("conversation_summaries.db")).unwrap();
     db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT,step_count INTEGER,parent_conversation_id TEXT,nesting_depth INTEGER)").unwrap();
-    let uri = reqwest::Url::from_directory_path(&home).unwrap();
+    let uri = reqwest::Url::from_directory_path(cwd).unwrap();
     db.execute("INSERT INTO conversation_summaries VALUES(?1,?2,2,'',0)", [ID, &json!([uri.as_str()]).to_string()])
         .unwrap();
     let log = Connection::open(root.join(format!("conversations/{ID}.db"))).unwrap();
     log.execute_batch("CREATE TABLE trajectory_meta(cascade_id TEXT);CREATE TABLE steps(idx INTEGER PRIMARY KEY);INSERT INTO steps VALUES(2)").unwrap();
     log.execute("INSERT INTO trajectory_meta VALUES(?1)", [ID]).unwrap();
+    (db, root.join(format!("brain/{ID}/.system_generated/logs/transcript_full.jsonl")))
+}
+
+/// `project`'s Chief, continuing session `id` of `harness` as the board keeps one.
+fn continuing(rt: &Arc<BoardRuntime>, project: &cf_ledger::Project, harness: &str, id: &str) -> Member {
+    let chief = member_on(rt, project, "chief", MemberRole::Chief, harness, None);
+    let session = rt.probe_session(&project.dir, harness, &[], id).unwrap();
+    let ledger = rt.board.ledger();
+    ledger.external_session_set(chief.id, &session).unwrap();
+    ledger.conversation_set(chief.id, None, harness, id, 10).unwrap();
+    chief
+}
+
+/// What a start of `member` would take up now.
+fn reopened(rt: &Arc<BoardRuntime>, project: &cf_ledger::Project, member: &Member) -> Result<String, String> {
+    let check = rt.check_conversation_off_turn(PaneKey::own(member.id)).unwrap();
+    let harness = rt.harnesses[member.harness.as_str()].as_ref();
+    rt.conversation_to_take_up(project, member, None, Path::new(&project.dir), harness, &check)
+        .map(|taken| taken.unwrap().name)
+}
+
+/// Makes `file` longer by more than the board ever reads of a record, as one line.
+fn grow_past_the_cap(file: &Path) {
+    let mut file = fs::OpenOptions::new().append(true).open(file).unwrap();
+    file.set_len(file.metadata().unwrap().len() + crate::said::COPY_MOST + 1024 * 1024).unwrap();
+    writeln!(file).unwrap();
+}
+
+/// A session goes on past what the board reads of a record. It is started again all the same, and its
+/// History is the last of what was said since the import.
+#[tokio::test]
+async fn a_log_grown_past_the_cap_is_started_again_and_its_history_read_from_the_import_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "long");
+    let file = pi_record(&home, Path::new(&project.dir), "saved");
+    let chief = continuing(&rt, &project, "pi", "saved");
+    grow_past_the_cap(&file);
+    append(
+        &file,
+        json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":[{"type":"text","text":"after-import"}]}}),
+    );
+
+    assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok("saved"));
+    let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
+    let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
+    let since = || imported_record(&session, rt.harnesses["pi"].as_ref(), &folders.place(&home, None));
+    let (text, cut) = since().unwrap();
+    assert!(cut && text.len() as u64 == crate::said::COPY_MOST && text.contains("after-import"));
+    let told = history(&rt, "long", "chief");
+    assert!(told.contains("after-import") && !told.contains("private-before-import"), "{told}");
+
+    // As long as it was, and another's from its first byte on.
+    fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(b"[").unwrap();
+    assert!(since().is_err() && reopened(&rt, &project, &chief).is_err());
+}
+
+/// One that was past it already as it was brought in.
+#[tokio::test]
+async fn a_log_past_the_cap_is_imported_and_started_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "long");
+    let file = pi_record(&home, Path::new(&project.dir), "saved");
+    grow_past_the_cap(&file);
+    let chief = continuing(&rt, &project, "pi", "saved");
+    append(&file, json!({"type":"message","id":"b","parentId":"a"}));
+    assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok("saved"));
+}
+
+/// agy's transcript is read a line at a time, and of those since the import only the last are kept.
+#[tokio::test]
+async fn an_agy_transcript_past_the_cap_is_started_again_and_its_last_lines_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "long");
+    let (_db, transcript) = agy_store(&home, Path::new(&project.dir));
+    // A few long lines: what is measured is their length.
+    let step = |step: usize, said: &str| format!("{{\"step_index\":{step},\"content\":\"{said}\"}}\n");
+    let long = "private".repeat(crate::said::COPY_MOST as usize / 7 / 4 + 1);
+    write(&transcript, &(0..5).map(|n| step(n, &long)).collect::<String>());
+    assert!(fs::metadata(&transcript).unwrap().len() > crate::said::COPY_MOST);
+    let chief = continuing(&rt, &project, "agy", ID);
+    let (first, last) = (step(5, "first since"), step(6, "last since"));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap()
+        .write_all((first.clone() + &last).as_bytes())
+        .unwrap();
+
+    assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok(ID));
+    let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
+    let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
+    let since =
+        |most| record_since_import(&session, rt.harnesses["agy"].as_ref(), &folders.place(&home, None), most).unwrap();
+    assert_eq!(since(crate::said::COPY_MOST), (first + &last, false));
+    assert_eq!(since(last.len() as u64), (last, true));
+}
+
+fn compressed(text: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(text, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// What a Codex log holds of `text`, said by the person.
+fn codex_said(text: &str) -> serde_json::Value {
+    let content = json!([{"type":"input_text","text":text}]);
+    json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}})
+}
+
+/// A compressed log may be of several frames. All of them were there at the import, and none of them is
+/// told as said since, once the plain log is back with all they hold.
+#[tokio::test]
+async fn a_codex_log_compressed_in_frames_keeps_each_of_them_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "frames");
+    let plain = home.join(format!(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{ID}.jsonl"));
+    let packed = plain.with_added_extension("zst");
+    let meta = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID,"cwd":project.dir}}));
+    let before = format!("{}\n", codex_said("private-before-import"));
+    let frames = [compressed(meta.as_bytes()), compressed(before.as_bytes())].concat();
+    fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    // What follows the frames and is none of them is not passed over either.
+    fs::write(&packed, [&*frames, b"no frame"].concat()).unwrap();
+    assert!(rt.probe_session(&project.dir, "codex", &[], ID).is_err());
+    fs::write(&packed, &frames).unwrap();
+    let chief = continuing(&rt, &project, "codex", ID);
+    assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok(ID));
+
+    write(&plain, &format!("{meta}{before}"));
+    fs::remove_file(&packed).unwrap();
+    append(&plain, codex_said("after-import"));
+    assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok(ID));
+    let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
+    let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
+    let since = imported_record(&session, rt.harnesses["codex"].as_ref(), &folders.place(&home, None));
+    assert_eq!(since.unwrap(), (format!("{}\n", codex_said("after-import")), false));
+    let told = history(&rt, "frames", "chief");
+    assert!(told.contains("after-import") && !told.contains("private-before-import"), "{told}");
+}
+
+/// Codex compresses a log it has not used for a week, and puts the plain one back as it resumes it.
+/// Imported either way, it is the same session either way later.
+#[tokio::test]
+async fn a_codex_log_is_the_same_one_compressed_and_put_back() {
+    let compress = |plain: &Path| {
+        fs::write(plain.with_added_extension("zst"), compressed(&fs::read(plain).unwrap())).unwrap();
+    };
+    for imported_compressed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = cf_base::paths::canonical(tmp.path()).unwrap();
+        let rt = runtime(&home);
+        let project = project_of(&rt, &home, "week");
+        let plain = home.join(format!(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{ID}.jsonl"));
+        let packed = plain.with_added_extension("zst");
+        let meta = json!({"type":"session_meta","payload":{"id":ID,"cwd":project.dir}});
+        let log_of = |text: &str| format!("{meta}\n{}\n", codex_said(text));
+        write(&plain, &log_of("private-before-import"));
+        if imported_compressed {
+            compress(&plain);
+            fs::remove_file(&plain).unwrap();
+        }
+        let chief = continuing(&rt, &project, "codex", ID);
+        let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
+        let at = if imported_compressed { &packed } else { &plain };
+        assert_eq!(session.locator.as_deref().map(Path::new), Some(at.as_path()));
+        let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
+        let since = || imported_record(&session, rt.harnesses["codex"].as_ref(), &folders.place(&home, None));
+        let taken_up = |said_since: &str| {
+            assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok(ID));
+            assert_eq!(since().unwrap(), (said_since.to_owned(), false));
+        };
+        taken_up("");
+
+        // Resumed: the plain one is back, for a moment beside the other, and goes on.
+        write(&plain, &log_of("private-before-import"));
+        taken_up("");
+        let _ = fs::remove_file(&packed);
+        append(&plain, codex_said("after-import"));
+        let after = format!("{}\n", codex_said("after-import"));
+        taken_up(&after);
+        // Left for a week.
+        compress(&plain);
+        fs::remove_file(&plain).unwrap();
+        taken_up(&after);
+        let told = history(&rt, "week", "chief");
+        assert!(told.contains("after-import") && !told.contains("private-before-import"), "{told}");
+
+        // Another log under that name is not taken for it.
+        write(&plain, &log_of("another"));
+        compress(&plain);
+        fs::remove_file(&plain).unwrap();
+        assert!(reopened(&rt, &project, &chief).is_err() && since().is_err());
+    }
+}
+
+#[tokio::test]
+async fn agy_excludes_old_trajectories_and_accepts_appends_after_index_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let cwd = home.to_str().unwrap();
+    let (db, transcript) = agy_store(&home, &home);
     let rt = runtime(&home);
     let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
     let launch = home.join("seat");
     let place = folders.place(&home, Some(&launch));
-    let transcript = root.join(format!("brain/{ID}/.system_generated/logs/transcript_full.jsonl"));
     write(&transcript, r#"{"step_index":7,"content":"old"}"#);
     let agy = rt.probe_session(cwd, "agy", &[], ID).unwrap();
     write(
@@ -303,6 +512,220 @@ async fn a_new_devin_chief_and_counsel_start_on_their_role_and_no_worker_or_resu
     let slots = rt.slots();
     let live = slots[&PaneKey::own(chief.id)].live.as_ref().unwrap();
     assert!(!live.wants_role_boot() && !live.telling.role_boot_submitted());
+}
+
+/// A session brought in from outside is not started where its agent would not know its role, its rules
+/// and its team from the first turn, whoever speaks first: nothing is asked of it in their place. It
+/// starts once what stood in the way is put right.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_the_launch_cannot_brief_is_refused_and_never_asked_to_read_its_role() {
+    for (harness, settings, theirs, rules, why) in [
+        ("devin", ".config/devin/config.json", "not json", 0, "Devin's config.json could not be copied"),
+        ("devin", ".config/devin/config.json", r#"{"mcpServers":{"mine":{}}}"#, 0, "still holds MCP servers"),
+        ("devin", ".config/devin/config.json", "{}", 2_500, "Shorten the rules"),
+        ("muse", ".config/muse/settings.json", r#"{"managed_hooks_path":"/mine.json"}"#, 0, "managed_hooks_path"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = cf_base::paths::canonical(tmp.path()).unwrap();
+        let id = if harness == "devin" { "quiet-heron" } else { ID };
+        let header = json!({
+            "payload_type":"runtime.session.metadata",
+            "stream":{"id":ID,"kind":"session"},
+            "payload":{"record":{"workspace_root":home}}
+        });
+        write(&home.join(format!(".local/share/muse/sessions/2026/01/02/{ID}/session.jsonl")), &header.to_string());
+        let listed =
+            r#"[ "$1" = list ] && { printf '[{"id":"quiet-heron","working_directory":"%s"}]\n' "$PWD"; exit 0; }"#;
+        script(&home, harness, &format!("{listed}\n{DEVIN}"));
+        write(&home.join(settings), theirs);
+        let rt = runtime(&home);
+        let mut start = project_start(&home, id);
+        let BoardCall::ProjectStart { members, rules: set, .. } = &mut start else { unreachable!() };
+        members[0].harness = harness.into();
+        let rules_of = |len: usize| cf_proto::GlobalRules {
+            all: "\"".repeat(len),
+            roles: vec![cf_proto::RoleRules { role: MemberRole::Chief, text: "\"".repeat(len) }],
+            consensus_coordinator: String::new(),
+        };
+        *set = Some(rules_of(rules));
+        rt.handle(None, None, None, None, start).unwrap();
+
+        let ledger = rt.board.ledger();
+        let chief = ledger.member_by_name(1, "chief").unwrap().unwrap();
+        let key = PaneKey::own(chief.id);
+        {
+            let slots = rt.slots();
+            let error = slots[&key].start_error.as_deref().unwrap_or_default();
+            assert!(
+                slots[&key].live.is_none() && error.contains("Cannot resume imported session"),
+                "{harness}: {error}"
+            );
+            assert!(error.contains(why) && !error.contains("terminal"), "{harness}: {error}");
+            assert!(error.ends_with("hen Start @chief again."), "{harness}: {error}");
+        }
+        assert!(!home.join("chief.args").exists(), "{harness} was started");
+        assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some((harness.into(), id.into())));
+
+        write(&home.join(settings), "{}");
+        let BoardReply::ThreadRules { settings: saved, .. } =
+            rt.handle(None, Some("demo"), None, None, BoardCall::ThreadRulesGet).unwrap()
+        else {
+            panic!("expected ThreadRules");
+        };
+        let none = BoardCall::ThreadRulesSet {
+            expected_revision: saved.revision,
+            all: String::new(),
+            roles: Vec::new(),
+            consensus_coordinator: String::new(),
+        };
+        rt.handle(None, Some("demo"), None, None, none).unwrap();
+        rt.handle(None, Some("demo"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+        {
+            let slots = rt.slots();
+            let live = slots[&key].live.as_ref().unwrap_or_else(|| panic!("{harness}: {:?}", slots[&key].start_error));
+            assert_eq!(live.took_up.as_ref().unwrap().name, id);
+            assert!(!live.wants_role_boot() && !live.telling.role_boot_submitted(), "{harness}");
+        }
+        let ready = home.join("chief.ready");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let args = fs::read_to_string(home.join("chief.args")).unwrap();
+        assert!(args.contains(id) && !args.contains(text::role_boot(false)) && !args.contains(text::role_boot(true)));
+        rt.handle(None, Some("demo"), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
+    }
+}
+
+/// Codex where all there is of it is a batch file no native program is known for, as on Windows.
+#[cfg(unix)]
+struct CodexByBatchFile;
+
+#[cfg(unix)]
+impl Harness for CodexByBatchFile {
+    fn id(&self) -> &'static str {
+        cf_harness::Codex.id()
+    }
+    fn meta(&self) -> HarnessMeta {
+        cf_harness::Codex.meta()
+    }
+    fn flags(&self) -> &'static [Flag] {
+        cf_harness::Codex.flags()
+    }
+    fn resolve_executable(&self, found: PathBuf) -> Result<PathBuf, String> {
+        Ok(found.with_extension("cmd"))
+    }
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        cf_harness::Codex.launch(member)
+    }
+    fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
+        cf_harness::Codex.launch_warning(member)
+    }
+}
+
+/// A batch file can be given neither the role nor the hooks: an imported session is refused there.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_codex_would_take_up_through_a_batch_file_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let header = json!({"type":"session_meta","payload":{"id":ID,"cwd":home}});
+    write(
+        &home.join(format!(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{ID}.jsonl")),
+        &header.to_string(),
+    );
+    for program in ["codex", "codex.cmd"] {
+        script(&home, program, DEVIN);
+    }
+    let rt = runtime_with(&home, vec![Arc::new(CodexByBatchFile), Arc::new(cf_harness::Pi)]);
+    let mut start = project_start(&home, ID);
+    let BoardCall::ProjectStart { members, .. } = &mut start else { unreachable!() };
+    members[0].harness = "codex".into();
+    rt.handle(None, None, None, None, start).unwrap();
+
+    let ledger = rt.board.ledger();
+    let chief = ledger.member_by_name(1, "chief").unwrap().unwrap();
+    {
+        let slots = rt.slots();
+        let slot = &slots[&PaneKey::own(chief.id)];
+        assert!(slot.live.is_none());
+        assert_eq!(
+            slot.start_error.as_deref(),
+            Some(
+                "Cannot resume imported session: Codex cannot give @chief its role, rules and team from the first \
+                 turn. Codex starts here through a batch file, which cannot be given them. Install Codex so that \
+                 codex.exe is found first, then Start @chief again."
+            )
+        );
+    }
+    assert!(!home.join("chief.args").exists(), "it was started");
+    assert_eq!(ledger.conversation_of(chief.id, None).unwrap(), Some(("codex".into(), ID.into())));
+}
+
+/// Codex may take one form of a log away after its folder was listed: what was listed and is gone is
+/// passed over, and the other form is found in its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_codex_log_gone_since_its_folder_was_listed_is_passed_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let at = |day: &str| home.join(format!(".codex/sessions/2026/01/{day}/rollout-2026-01-{day}T00-00-00-{ID}.jsonl"));
+    let plain = at("02");
+    write(&plain, &json!({"type":"session_meta","payload":{"id":ID,"cwd":home}}).to_string());
+    let probe = || rt.probe_session(home.to_str().unwrap(), "codex", &[], ID).map(|found| found.locator.unwrap());
+    // A link to nothing is listed as they were, and is as absent to whoever looks at it.
+    for gone in [plain.with_added_extension("zst"), at("03"), at("01").with_added_extension("zst")] {
+        fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        symlink(home.join("nothing"), &gone).unwrap();
+        assert_eq!(probe().as_deref(), Ok(plain.to_str().unwrap()), "{gone:?}");
+    }
+    fs::remove_file(&plain).unwrap();
+    assert!(probe().unwrap_err().contains("session not found"));
+}
+
+/// `/clear` and `/new` leave the session the seat continues: its agent is told what brings it back,
+/// and that does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_seat_cleared_in_its_terminal_is_told_to_stop_and_start_and_is_then_back_on_its_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let header = json!({"type":"session_meta","payload":{"id":ID,"cwd":home}});
+    write(
+        &home.join(format!(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{ID}.jsonl")),
+        &header.to_string(),
+    );
+    script(&home, "codex", "read -r line");
+    let rt = runtime(&home);
+    let mut start = project_start(&home, ID);
+    let BoardCall::ProjectStart { members, .. } = &mut start else { unreachable!() };
+    members[0].harness = "codex".into();
+    rt.handle(None, None, None, None, start).unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let seat = || {
+        let slots = rt.slots();
+        let live = slots[&PaneKey::own(chief.id)].live.as_ref().unwrap();
+        (live.grant.clone(), live.took_up.as_ref().unwrap().name.clone())
+    };
+    let call = |grant: &str, session: &str| {
+        let news = BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false };
+        rt.handle(Some(grant), Some("demo"), Some(session), None, news)
+    };
+    let (first, _) = seat();
+    call(&first, ID).unwrap();
+    let refused = call(&first, "019bca11-1234-7abc-8000-00000000c1ea").unwrap_err().to_string();
+    for said in ["/clear and /new", "Tell the user", "Stop @chief, then Start it"] {
+        assert!(refused.contains(said), "{refused}");
+    }
+
+    rt.handle(None, Some("demo"), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
+    rt.handle(None, Some("demo"), None, None, BoardCall::MemberStart { name: "chief".into() }).unwrap();
+    let (second, name) = seat();
+    assert!(second != first && name == ID);
+    call(&second, ID).unwrap();
+    rt.handle(None, Some("demo"), None, None, BoardCall::MemberStop { name: "chief".into() }).unwrap();
 }
 
 /// Devin's Chief runs on a copy of the person's config that only its owner may read, there while

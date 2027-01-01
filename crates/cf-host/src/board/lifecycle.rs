@@ -38,6 +38,30 @@ fn can_take_up(harness: &dyn Harness, place: &cf_harness::record::RecordPlace<'_
     }
 }
 
+/// Why `member` is not started on its imported session by a launch that is not briefed: the person
+/// may speak first there, to an agent told nothing of its role, its rules or its team, and nothing
+/// is asked of it on the board's own account. `warning` is the harness's own, where it has one
+/// ([`cf_harness::Harness::launch_warning`]); otherwise that text is past what the hook of its start
+/// may give ([`cf_harness::session_role::ANSWER_MOST`]).
+fn unbriefed_import(member: &Member, harness: &str, warning: Option<&str>) -> String {
+    let name = &member.name;
+    let why = match warning {
+        // Worded for a terminal that runs without the board's hooks. None runs here: its reason is
+        // given without what such a terminal misses, and with the Start that is to follow.
+        Some(warning) => {
+            let reason = warning.split_once(" reads its board inbox. ").map_or(warning, |(_, reason)| reason);
+            reason.replace("restart this terminal", &format!("Start @{name} again"))
+        }
+        None => format!(
+            "They may take 16 KB at most. Shorten the rules for everyone or for its role, then Start @{name} again."
+        ),
+    };
+    format!(
+        "Cannot resume imported session: {harness} cannot give @{name} its role, rules and team from the first turn. \
+         {why}"
+    )
+}
+
 pub(super) enum LinkRestart {
     /// The project was closed or the conversation was unsafe to resume.
     /// Even a later stop confirmation cannot authorize a start after Resume.
@@ -2920,15 +2944,12 @@ impl BoardRuntime {
         // Resolve the harness executable BEFORE calling `harness.launch` so launcher wrappers
         // (such as Muse Code's `muse.cmd` -> `muse-bin-<version>.exe`) resolve to their pinned
         // native binary and remaining Windows `.cmd`/`.bat` batch shims are detected up front
-        // (`A2-05`, `#14`): Codex and Claude omit multi-KB CLI briefs under a batch shim and
-        // return `briefed: false` for safe first-inbox delivery.
+        // (`A2-05`, `#14`): Codex omits its multi-KB CLI brief under a batch shim and returns
+        // `briefed: false` for safe first-inbox delivery, which an imported session is refused.
         let meta_program = harness.meta().program;
         let found_program = (!meta_program.is_empty()).then(|| find_program(&self.cfg.env, meta_program)).flatten();
         let pre_resolved = found_program.clone().map(|p| harness.resolve_executable(p));
         let via_batch_shim = pre_resolved.as_ref().is_some_and(|p| p.as_deref().is_ok_and(cf_harness::is_batch_shim));
-        if imported.is_some() && harness.id() == "codex" && via_batch_shim {
-            return Err("Cannot resume imported Codex session through a batch wrapper. Put codex.exe on PATH so the current role and team hooks can run.".into());
-        }
         // Compute capability launch plan BEFORE building `agent_env`, `mcp`, and role brief so
         // `CF4_BROWSER_USE` and the `browser` command match the exact effective browser mode.
         let cap_settings = ledger.host_capabilities().unwrap_or_default();
@@ -3074,8 +3095,7 @@ impl BoardRuntime {
         // A Chief or Counsel is started on its role where the launch cannot tell it otherwise. A
         // task's terminal has its task to read, and its role comes with it.
         let standing_terminal = member.standing() && key.task.is_none();
-        let role_untold = kept.is_none() || imported.is_some();
-        let role_boot = (standing_terminal && role_untold).then(|| text::role_boot(supports_mcp));
+        let role_boot = (standing_terminal && kept.is_none()).then(|| text::role_boot(supports_mcp));
         let reminder_standing = ledger
             .reminder_of(member.id, key.task)
             .map_err(|e| format!("failed to check standing reminder: {e}"))?
@@ -3127,6 +3147,10 @@ impl BoardRuntime {
             warn_err("revoke_unresumable_import", ledger.run_grant_revoke_token(&grant, self.board.now()));
             return Err("this harness cannot resume the imported session with these arguments".into());
         }
+        if imported.is_some() && !spec.briefed {
+            warn_err("revoke_unbriefed_import", ledger.run_grant_revoke_token(&grant, self.board.now()));
+            return Err(unbriefed_import(member, harness.meta().display_name, launch_warning.as_deref()));
+        }
         let launch_profile = claude.and_then(|layers| self.configure_claude_quota(&mut spec, &launch_dir, layers));
         let resolved = if spec.program == meta_program {
             pre_resolved.or_else(|| find_program(&self.cfg.env, &spec.program).map(|p| harness.resolve_executable(p)))
@@ -3173,6 +3197,7 @@ impl BoardRuntime {
         }
 
         let starts_on_a_line = [role_boot, waiting].into_iter().flatten().any(|line| spec.starts_on(line));
+        let instructed = harness.instructs_role(&spec, &role_brief);
         let config = pane_config_for_launch(
             program.to_string_lossy().into_owned(),
             cwd.to_string_lossy().into_owned(),
@@ -3303,8 +3328,7 @@ impl BoardRuntime {
             );
         }
         // What its session holds of the brief as it starts (`brief::held_at_start`).
-        let told_by_the_launch = spec.briefed && !harness.tells_role_by_hook();
-        let carried = if told_by_the_launch { brief.revisions() } else { AckedRevisions::default() };
+        let carried = if instructed { brief.revisions() } else { AckedRevisions::default() };
         // Nothing is known of what a session brought in from outside the board was given.
         let was = match (&took_up, &imported) {
             (None, _) => None,
@@ -3347,7 +3371,7 @@ impl BoardRuntime {
         }
         if starts_on_a_line {
             telling.role_boot_launched(self.uptime_ms().as_u64());
-        } else if standing_terminal && !spec.briefed && (took_up.is_none() || imported.is_some()) {
+        } else if standing_terminal && !spec.briefed && took_up.is_none() {
             telling.ask_for_role_boot();
         }
         let launched_at_ms = self.wall_now();

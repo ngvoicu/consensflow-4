@@ -741,6 +741,11 @@ pub trait Harness: Send + Sync {
     fn tells_role_by_hook(&self) -> bool {
         false
     }
+    /// Whether the harness's own instructions in `spec`, a launch of a member on `role_brief`, hold that
+    /// text: each session begun or compacted in its terminal then has it, and is not told it again.
+    fn instructs_role(&self, spec: &LaunchSpec, _role_brief: &str) -> bool {
+        spec.briefed && !self.tells_role_by_hook()
+    }
     /// Why a launch of `member` cannot have the board's hooks ([`without_hooks`]) or its role brief,
     /// in words for the person; none where it has them.
     fn launch_warning(&self, _member: &MemberLaunch<'_>) -> Option<String> {
@@ -1338,7 +1343,7 @@ mod tests {
                         waiting: None,
                     },
                     &caps,
-                    &|| None,
+                    &|| (harness.id() == "muse").then(|| "Muse Code 1.5.5 (1.5.5-R11585.1)".to_owned()),
                     &|_| ProbeOutcome::Supported,
                 );
                 // Only Codex's first turn may take minutes to begin (`T-417`).

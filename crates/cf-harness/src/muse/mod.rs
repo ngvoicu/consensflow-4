@@ -20,7 +20,7 @@ use crate::hook::{self, Asked, Syntax};
 use crate::session_role::{answer, ANSWER_MOST};
 use crate::{
     DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec, MemberLaunch,
-    StatusSource,
+    ProbeOutcome, StatusSource,
 };
 
 pub mod record;
@@ -46,8 +46,8 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c tui.welcome_shown=true",
-        why: "skip the first-run colour picker, which reports idle and takes the board's first Enter. \
-              Set for this launch only, overriding the member's option without saving a theme",
+        why: "on Muse Code 1.5.5 or later, skip the first-run colour picker, which reports idle \
+              and takes the board's first Enter. Set for this launch only, without saving a theme",
     },
     Flag {
         flag: "--disable-request-user-input",
@@ -515,6 +515,16 @@ impl Harness for Muse {
         member: &MemberLaunch<'_>,
         caps: &crate::capabilities::LaunchCapabilities,
     ) -> LaunchSpec {
+        self.launch_on_installed(member, caps, &|| None, &|_| ProbeOutcome::Unknown)
+    }
+
+    fn launch_on_installed(
+        &self,
+        member: &MemberLaunch<'_>,
+        caps: &crate::capabilities::LaunchCapabilities,
+        version: &dyn Fn() -> Option<String>,
+        _accepts: &dyn Fn(&[&str]) -> ProbeOutcome,
+    ) -> LaunchSpec {
         let mut args = Vec::new();
         let mut env = member.agent_env.to_vec();
         for (key, disable) in [
@@ -573,8 +583,14 @@ impl Harness for Muse {
             }
         }
         // The member's own approval mode and welcome option are dropped before launch (`pick_flags`).
-        let (welcome, own) = skip_welcome(member.args);
-        args.extend(["--yolo".to_owned(), "-c".to_owned(), welcome]);
+        args.push("--yolo".to_owned());
+        let own = if version().is_some_and(|said| supports_welcome(&said)) {
+            let (welcome, own) = skip_welcome(member.args);
+            args.extend(["-c".to_owned(), welcome]);
+            own
+        } else {
+            member.args.to_vec()
+        };
         let disable = "--disable-request-user-input";
         if member.board_only_ask && !member.args.iter().take_while(|arg| *arg != "--").any(|arg| arg == disable) {
             args.push(disable.to_owned());
@@ -623,8 +639,20 @@ impl Harness for Muse {
     }
 }
 
+/// Muse exits 2 on unknown settings. 1.5.5 is the earliest version verified to accept
+/// `tui.welcome_shown`. Its `--version` prints `Muse Code 1.5.5 (1.5.5-R11585.1)`.
+fn supports_welcome(said: &str) -> bool {
+    let version = || {
+        let release = said.trim().strip_prefix("Muse Code ")?.split_whitespace().next()?;
+        let numbers = release.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+        <[u32; 3]>::try_from(numbers).ok()
+    };
+    version().is_some_and(|version| version >= [1, 5, 5])
+}
+
 /// Muse refuses both a repeated setting and a setting beside its parent. `drop_fixed` takes
-/// out the dotted key. Where the member supplied the whole `tui` object, keep its other keys.
+/// out the dotted key. Keep the other keys of a whole `tui` setting, converting an inline
+/// TOML table to the JSON object Muse requires.
 fn skip_welcome(own: &[String]) -> (String, Vec<String>) {
     let tui = crate::pick::Options { settings: &["tui"], ..Default::default() };
     let (settings, rest) = crate::pick::take_out(&Muse.pick_flags(), &tui, own);
@@ -634,7 +662,10 @@ fn skip_welcome(own: &[String]) -> (String, Vec<String>) {
         [setting] if setting.name == "tui" => setting.value.as_deref(),
         _ => return (welcome, own.to_vec()),
     };
-    match whole.and_then(|value| serde_json::from_str(value).ok()) {
+    let parsed = whole.and_then(|value| {
+        serde_json::from_str(value).ok().or_else(|| value.trim().parse::<toml::Value>().ok()?.try_into().ok())
+    });
+    match parsed {
         Some(serde_json::Value::Object(mut object)) => {
             object.insert("welcome_shown".to_owned(), true.into());
             (format!("tui={}", serde_json::Value::Object(object)), rest)
@@ -767,31 +798,28 @@ mod tests {
 
     use super::*;
 
+    fn installed(member: &MemberLaunch<'_>) -> LaunchSpec {
+        Muse.launch_on_installed(
+            member,
+            &Default::default(),
+            &|| Some("Muse Code 1.5.5 (1.5.5-R11585.1)".to_owned()),
+            &|_| ProbeOutcome::Unknown,
+        )
+    }
+
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
         launch_with(model, own, None)
     }
 
     fn launch_with(model: Option<&str>, own: &[String], mcp: Option<&crate::McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
-        Muse.launch(&MemberLaunch {
-            conversation: None,
+        installed(&MemberLaunch {
             model,
-            effort: None,
-            args: own,
             cwd: Path::new("/copies/demo/T-1"),
-            launch_dir: Path::new("/launch/w1"),
-            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
-            board_only_ask: false,
-            own_settings: crate::OwnSettings::None,
-            global_settings: crate::OwnSettings::None,
-            via_batch_shim: false,
-            pre_turn: false,
-            native_memory_enabled: false,
-            role_boot: None,
-            waiting: None,
+            ..crate::tests::member_launch(own, false)
         })
     }
 
@@ -880,29 +908,15 @@ mod tests {
     fn taken_up(own: &[&str]) -> Vec<String> {
         let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
-        let args = Muse
-            .launch(&MemberLaunch {
-                conversation: Some(crate::Conversation::TakeUp { name: "4f1c2d3e-0000-4000-8000-000000000001" }),
-                model: Some("small"),
-                effort: None,
-                args: &own,
-                cwd: Path::new("/projects/demo"),
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/bin/cf4"),
-                agent_env: &agent_env,
-                mcp: None,
-                role_brief: "You are a worker.",
-                board_only_ask: false,
-                own_settings: crate::OwnSettings::None,
-                global_settings: crate::OwnSettings::None,
-                via_batch_shim: false,
-                pre_turn: false,
-                native_memory_enabled: false,
-                role_boot: None,
-                waiting: None,
-            })
-            .args;
-        but_hooks(&args)
+        let spec = installed(&MemberLaunch {
+            conversation: Some(crate::Conversation::TakeUp { name: "4f1c2d3e-0000-4000-8000-000000000001" }),
+            model: Some("small"),
+            cwd: Path::new("/projects/demo"),
+            agent_env: &agent_env,
+            role_brief: "You are a worker.",
+            ..crate::tests::member_launch(&own, false)
+        });
+        but_hooks(&spec.args)
     }
 
     /// `muse resume <session>` takes the session and the root options, and no prompt: with a
@@ -958,6 +972,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_known_compatible_version_gets_the_welcome_setting() {
+        let own = ["-c", r#"tui.theme="dark""#].map(str::to_owned);
+        for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
+            let member = MemberLaunch { conversation, ..crate::tests::member_launch(&own, false) };
+            for (version, supported) in [
+                (Some("Muse Code 1.5.5 (1.5.5-R11585.1)"), true),
+                (Some("Muse Code 1.5.10"), true),
+                (Some("Muse Code 2.0.0"), true),
+                (Some("Muse Code 1.5.4"), false),
+                (Some("Muse Code 1.4.28 (1.4.28-R9500)"), false),
+                (Some("Muse Code unknown"), false),
+                (Some("another tool 2.0.0"), false),
+                (None, false),
+            ] {
+                let spec =
+                    Muse.launch_on_installed(&member, &Default::default(), &|| version.map(str::to_owned), &|_| {
+                        panic!("Muse uses only the version probe")
+                    });
+                let mut expected = vec!["--yolo"];
+                if supported {
+                    expected.extend(["-c", "tui.welcome_shown=true"]);
+                }
+                if conversation.is_some() {
+                    expected.extend(["resume", "s-1"]);
+                }
+                expected.extend(["-c", r#"tui.theme="dark""#]);
+                assert_eq!(but_hooks(&spec.args), expected, "{version:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_welcome_screen_is_disabled_once_for_the_launch_only() {
         for setting in [
             vec!["-c", "tui.welcome_shown=false"],
@@ -982,11 +1028,21 @@ mod tests {
             vec!["-c", r#"tui={"theme":"dark","welcome_shown":false}"#],
             vec![r#"--config=tui={"theme":"dark"}"#],
             vec![r#"-ctui={"theme":"dark"}"#],
+            vec!["-c", r#"tui={theme="dark"}"#],
+            vec![r#"--config=tui={ theme = 'dark', welcome_shown = false }"#],
+            vec![r#"-ctui={theme="dark"}"#, "-c", "tui.welcome_shown=false"],
         ] {
             let own: Vec<_> = own.into_iter().map(str::to_owned).collect();
             assert!(Muse.args_elsewhere(&own).is_empty());
-            let spec = launch(None, &Muse.drop_fixed(&own));
-            assert_eq!(but_hooks(&spec.args), ["--yolo", "-c", r#"tui={"theme":"dark","welcome_shown":true}"#]);
+            let args = Muse.drop_fixed(&own);
+            for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
+                let spec = installed(&MemberLaunch { conversation, ..crate::tests::member_launch(&args, false) });
+                let mut expected = vec!["--yolo", "-c", r#"tui={"theme":"dark","welcome_shown":true}"#];
+                if conversation.is_some() {
+                    expected.extend(["resume", "s-1"]);
+                }
+                assert_eq!(but_hooks(&spec.args), expected, "{own:?}");
+            }
         }
     }
 
@@ -996,7 +1052,7 @@ mod tests {
             let own = ["-c".to_owned(), format!("tui={value}"), "--verbose".to_owned()];
             assert_eq!(Muse.own_pick(&own).rest, own);
             for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
-                let spec = Muse.launch(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, false) });
+                let spec = installed(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, false) });
                 let mut expected = vec!["--yolo", "-c", "tui.welcome_shown=true"];
                 if conversation.is_some() {
                     expected.extend(["resume", "s-1"]);
@@ -1061,25 +1117,13 @@ mod tests {
         };
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
         let launched = |conversation: Option<crate::Conversation<'_>>, own: &[String]| {
-            Muse.launch(&MemberLaunch {
+            installed(&MemberLaunch {
                 conversation,
-                model: None,
-                effort: None,
-                args: own,
                 cwd: Path::new("/demo"),
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/bin/cf4"),
                 agent_env: &agent_env,
                 mcp: Some(&mcp),
                 role_brief: "You are a worker.",
-                board_only_ask: false,
-                own_settings: crate::OwnSettings::None,
-                global_settings: crate::OwnSettings::None,
-                via_batch_shim: false,
-                pre_turn: false,
-                native_memory_enabled: false,
-                role_boot: None,
-                waiting: None,
+                ..crate::tests::member_launch(own, false)
             })
         };
         // Its commands are told the thread's variable too, which the server is started without.

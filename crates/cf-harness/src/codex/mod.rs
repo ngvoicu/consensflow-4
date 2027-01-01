@@ -8,6 +8,7 @@
 //! proven its live root conversation (via a bound MCP call or the hook of a prompt); the board's one
 //! line is typed only as the run's first line before any key of the person's reaches the terminal.
 
+use crate::session_role;
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchSpec,
     MemberLaunch, Named, ProbeOutcome, StatusSource,
@@ -96,10 +97,10 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-- <the board's request to read the role>",
-        why: "for a Chief or Counsel whose launch leaves developer_instructions out, in a \
-              conversation that is new or was imported: Codex's initial prompt, run before anything \
-              typed meanwhile. Not where the team member's own arguments may hold a prompt: the \
-              board then types the request once Codex is idle",
+        why: "for a Chief or Counsel whose launch leaves developer_instructions out, in a new \
+              conversation: Codex's initial prompt, run before anything typed meanwhile. Not where \
+              the team member's own arguments may hold a prompt: the board then types the request \
+              once Codex is idle",
     },
     Flag {
         flag: "-- <the board's line for its inbox>",
@@ -398,6 +399,21 @@ fn instructions_after(own: crate::OwnSettings<'_>, theirs: &[crate::pick::Taken]
 
 pub struct Codex;
 
+impl Codex {
+    /// What the host says ahead of the role it gives a conversation taken up, which may hold an older
+    /// one: `cf_engine::text::BRIEF_REPLACES_EARLIER`, which this crate does not see. The host's tests
+    /// hold the two to be the same.
+    pub const BRIEF_REPLACES_EARLIER: &str = "This role brief replaces the role text and rules this terminal started \
+        with. Any section no longer here, such as removed rules, no longer applies.";
+
+    /// Whether the hook of the start of a conversation taken up can be given `role_brief` as the host
+    /// gives it there. One too long is only pointed to.
+    fn hook_tells(&self, role_brief: &str) -> bool {
+        let given = format!("{}\n\n{role_brief}", Self::BRIEF_REPLACES_EARLIER);
+        !role_brief.is_empty() && session_role::fits_a_hook(&given, false, self.hook_answer_most())
+    }
+}
+
 /// Follow npm's codex.cmd to the same platform package as @openai/codex/bin/codex.js.
 /// A native launch preserves the inline TOML in one argv element. Leave unknown wrappers
 /// alone, even if an unrelated Codex installation is in the same folder.
@@ -510,6 +526,14 @@ impl Harness for Codex {
     /// reach it only once it is compacted, or with a `/new` (0.177.4, seen in its requests).
     fn keeps_first_role_when_taken_up(&self) -> bool {
         true
+    }
+
+    /// A conversation taken up may have its role from the hook of its start alone, where the command
+    /// line has no room for it. The person's own instructions stand there then.
+    fn instructs_role(&self, spec: &LaunchSpec, role_brief: &str) -> bool {
+        let brief = toml_string(role_brief);
+        let begins = format!("developer_instructions={}", &brief[..brief.len() - 1]);
+        !role_brief.is_empty() && spec.args.iter().any(|arg| arg.starts_with(&begins))
     }
 
     fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
@@ -722,7 +746,7 @@ impl Harness for Codex {
         }
         // Session flags are separate from file-based hooks. A member's own explicit
         // inline overrides still come last and cannot inherit trust for a changed command.
-        let files = hooks::install(member, &mut args).into_iter().collect();
+        let files: Vec<_> = hooks::install(member, &mut args).into_iter().collect();
         if let Some(model) = member.model {
             args.push("-m".to_owned());
             args.push(model.to_owned());
@@ -778,13 +802,17 @@ impl Harness for Codex {
                 ["-c".to_owned(), format!("{}={}", taken.name, taken.value.as_deref().unwrap_or_default())]
             })
             .collect();
-        let mut briefed = false;
+        // One taken up keeps the instructions it began with: there the hook of its start tells the
+        // role, one that fits its answer.
+        let taken_up =
+            matches!(member.conversation, Some(Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. }));
+        let mut briefed = taken_up && !files.is_empty() && self.hook_tells(member.role_brief);
         if let Some(instructions) = instructions {
             let setting = format!("developer_instructions={}", toml_string(&instructions));
             let with_it = crate::argv_bytes("codex", &args) + "-c".len() + 1 + setting.len() + 1;
             if with_it <= crate::ARGV_SAFE_BOUND {
                 put = vec!["-c".to_owned(), setting];
-                briefed = true;
+                briefed |= !taken_up;
             }
         }
         args.splice(brief_at..brief_at, put);
@@ -1297,7 +1325,7 @@ mod tests {
 
     fn launch_briefed(role_brief: &str, own: &[String]) -> LaunchSpec {
         installed(&MemberLaunch {
-            conversation: Some(Conversation::TakeUp { name: "thread-1" }),
+            conversation: Some(Conversation::New { name: "ignored" }),
             model: Some("gpt-5.4"),
             effort: None,
             args: own,
@@ -1338,7 +1366,6 @@ mod tests {
         let at = spec.args.iter().position(|arg| arg.starts_with("developer_instructions=")).unwrap();
         let hooks = spec.args.iter().position(|arg| arg.starts_with("hooks.")).unwrap();
         assert!(at < hooks && before_memory(&spec.args).last().unwrap() == "--search");
-        assert_eq!(spec.args[spec.args.len() - 2..], ["resume", "thread-1"]);
         // One byte past it: left off, and the rest of the command line as it is without one.
         let past = launch_briefed(&"a".repeat(room + 1), &own);
         assert!(!past.briefed);
@@ -1348,6 +1375,51 @@ mod tests {
         let escaped = launch_briefed(&"\"\\".repeat(room / 2), &own);
         assert!(!escaped.briefed, "{} bytes of brief escape to {}", room, room * 2);
         assert!(launch_briefed(&"\"\\".repeat(room / 4), &own).briefed);
+    }
+
+    /// Codex takes a conversation up on the instructions it began with. The hook of its start tells the
+    /// role, from a file: also one too long for the command line, which is not asked for besides. It is
+    /// where the launch has no hooks, and where the role is too long for a hook's answer as well. What
+    /// the hook told is gone once the conversation is compacted: only instructions count for after.
+    #[test]
+    fn a_conversation_taken_up_is_briefed_by_the_hook_of_its_start() {
+        const BOOT: &str = "Read your role.";
+        // What is left for the role by the hook's answer and, in it, what the host says ahead of it.
+        let around = r#"{"hookSpecificOutput":{"additionalContext":"\n\n","hookEventName":"UserPromptSubmit"}}"#.len();
+        let most = session_role::ANSWER_MOST - around - Codex::BRIEF_REPLACES_EARLIER.len();
+        let (long, too_long) = ("x".repeat(most), "x".repeat(most + 1));
+        let launch = |conversation, role_brief, via_batch_shim| {
+            Codex.launch(&MemberLaunch {
+                conversation: Some(conversation),
+                role_brief,
+                role_boot: Some(BOOT),
+                via_batch_shim,
+                ..crate::tests::member_launch(&[], false)
+            })
+        };
+        for (role_brief, briefed) in [("You are the \"Chief\"", true), (&*long, false)] {
+            let new = launch(Conversation::New { name: "ignored" }, role_brief, false);
+            assert_eq!((new.briefed, Codex.instructs_role(&new, role_brief)), (briefed, briefed));
+        }
+        let path = "/kept/rollout.jsonl";
+        for conversation in
+            [Conversation::TakeUp { name: "thread-1" }, Conversation::TakeUpFile { name: "thread-1", path }]
+        {
+            for (role_brief, via_batch_shim, briefed, instructed) in [
+                ("You are the Chief.", false, true, true),
+                (&*long, false, true, false),
+                (&*too_long, false, false, false),
+                ("You are the Chief.", true, false, false),
+                ("", false, false, false),
+            ] {
+                let spec = launch(conversation, role_brief, via_batch_shim);
+                let case = format!("{} bytes, batch shim {via_batch_shim}", role_brief.len());
+                assert_eq!((spec.briefed, spec.starts_on(BOOT)), (briefed, !briefed), "{case}");
+                assert_eq!(Codex.instructs_role(&spec, role_brief), instructed, "{case}");
+                let hooked = spec.args.iter().any(|arg| arg.starts_with("hooks.SessionStart="));
+                assert_eq!((hooked, spec.files.len()), (!via_batch_shim, usize::from(!via_batch_shim)), "{case}");
+            }
+        }
     }
 
     #[test]

@@ -4687,13 +4687,16 @@ mod links {
         r.step(1_300);
         assert_eq!(r.actions(), [Step::TypeLine { upto: head }, Step::PressEnter]);
 
-        // 2. After a single person key (even arrow key with no draft), no line or Enter is typed.
+        // 2. After a single person key (even arrow key with no draft), no line or Enter is typed: nothing
+        // went on there, and it is started again on the line, its board link up or not.
         let r = Run::worker();
         r.unproven_command(30_000);
         r.keys(1_000, b"\x1b[B");
-        r.step(1_000 + PERSON_QUIET_MS + 1);
+        r.step(1_000 + PERSON_QUIET_MS - 1);
         assert!(r.actions().is_empty(), "CID-I1: no key typed after person's first key");
         assert_eq!(r.telling().held(1_000 + PERSON_QUIET_MS + 1, Some(head)), Some(Hold::ThreadUnconfirmed));
+        r.step(1_000 + PERSON_QUIET_MS + 1);
+        assert!(r.rt.slots()[&r.key].live.is_none(), "taken, to be started again");
 
         // 3. Standing reminder row in ledger blocks first-line TypeLine even before any person key.
         let r = Run::worker();
@@ -4760,6 +4763,67 @@ mod links {
         r.step(after_wait);
         assert_eq!(r.actions().len(), 2, "Exit(false) must never fall back to typing");
         assert_eq!(r.telling().held(after_wait, Some(head)), Some(Hold::ReminderUnresolved));
+    }
+
+    /// Codex may take minutes to begin its first turn, and keeps the line meanwhile. Its terminal is left
+    /// to, whoever pressed Enter on that line, and is started again only as that while is over.
+    #[tokio::test]
+    async fn a_slow_first_turn_is_waited_for_whoever_entered_its_line() {
+        const CLICK: &[u8] = b"\x1b[<0;3;3M\x1b[<0;3;3m";
+        const WITHIN: u64 = 180_000;
+        let typed = |ready: bool| {
+            let r = Run::worker();
+            if ready {
+                r.ready();
+            }
+            r.unproven_command(30_000);
+            r.live(|live| live.telling = live.telling.clone().with_first_turn_within_ms(WITHIN));
+            r.step(1_000);
+            r
+        };
+        for by_the_person in [true, false] {
+            let r = typed(true);
+            let head = r.unread()[0];
+            let (entered, writes) = if by_the_person {
+                r.keys(1_100, b"\r");
+                (1_100, vec![Step::TypeLine { upto: head }])
+            } else {
+                r.step(1_300);
+                r.keys(1_400, CLICK);
+                (1_300, vec![Step::TypeLine { upto: head }, Step::PressEnter])
+            };
+            let until = entered + WITHIN;
+            for at in [5_400, 11_500, 20_000, 67_000, until - 1] {
+                r.step(at);
+                assert!(r.rt.slots()[&r.key].live.is_some(), "by the person: {by_the_person}, ended at {at}");
+                assert_eq!(r.actions(), writes, "by the person: {by_the_person}, at {at}");
+            }
+            assert_eq!(r.telling().next_deadline_ms(20_000), Some(until));
+            r.step(until);
+            assert!(r.rt.slots()[&r.key].live.is_none(), "by the person: {by_the_person}, taken to be started again");
+        }
+
+        // Its board link never came up either: that is said of it from then on, and not that it starts.
+        for by_the_person in [true, false] {
+            let r = typed(false);
+            if by_the_person {
+                r.keys(1_100, b"\r");
+            } else {
+                r.step(1_300);
+                r.keys(1_400, CLICK);
+            }
+            let head = r.unread()[0];
+            for (at, held, shown) in [
+                (20_000, Some(Hold::Starting), cf_proto::BoardLinkState::Connecting),
+                (1_300 + WITHIN, None, cf_proto::BoardLinkState::Unverified),
+                (400_000, None, cf_proto::BoardLinkState::Unverified),
+            ] {
+                r.rt.links_due(UptimeMs(at));
+                r.step(at);
+                let said = (r.telling().held(at, Some(head)), r.shown());
+                assert_eq!(said, (held, Some(shown)), "by the person: {by_the_person}, at {at}");
+            }
+        }
     }
 
     /// `step_at` skips the delivery pass rather than latching `ReminderUnresolved` if reading the

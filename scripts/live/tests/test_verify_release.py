@@ -389,6 +389,7 @@ class Judging(unittest.TestCase):
             ("echo pasul 3; cf4 inbox 2>&1", "PASS"),
             ("(sleep 5; echo pasul 3) & cf4 inbox", vr.UNRUN),
             ("echo pasul 3 | cf4 inbox", vr.UNRUN),
+            ("cf4 inbox | echo pasul 3; echo 'cut…", vr.UNRUN),
         ):
             for call in (f"Bash command: {commands}", f'exec await tools.exec_command({{cmd:"{commands}"}})'):
                 with self.subTest(call=call):
@@ -400,14 +401,69 @@ class Judging(unittest.TestCase):
             with self.subTest(operator=operator):
                 result, _ = self.standing_check("chief", inbox=f"Bash command: echo {operator} cf4 inbox")
                 self.assertEqual(result["status"], vr.TIMEOUT, result)
-        self.assertEqual(vr.command_actions('echo "pasul 3"; "cf4" "inbox"'), ([3, "inbox_read"], True))
+        self.assertEqual(vr.command_actions('echo "pasul 3"; "cf4" "inbox"'), ([3, "inbox_read"], True, False))
         wrapped = r'await tools.exec_command({cmd:"echo \"&\" pasul 3; \"cf4\" inbox"})'
-        self.assertEqual(vr.mid_turn_actions("exec", wrapped), ([3, "inbox_read"], True))
+        self.assertEqual(vr.mid_turn_actions("exec", wrapped), ([3, "inbox_read"], True, False))
 
     def test_powershell_leading_ampersand_invokes_the_quoted_executable(self):
         call = r"& 'C:\Program Files\cf4.exe' inbox"
-        self.assertEqual(vr.mid_turn_actions("powershell", call), (["inbox_read"], True))
-        self.assertEqual(vr.mid_turn_actions("powershell", f"command: {call}"), (["inbox_read"], True))
+        self.assertEqual(vr.mid_turn_actions("powershell", call), (["inbox_read"], True, False))
+        self.assertEqual(vr.mid_turn_actions("powershell", f"command: {call}"), (["inbox_read"], True, False))
+
+    def test_a_cut_command_keeps_earlier_actions_but_cannot_prove_a_pass(self):
+        prefix = "echo pasul 3; cf4 inbox"
+        for tail in ('; echo "cut…', "; echo cut…", "; echo 'unclosed", ' --arg "cut…'):
+            with self.subTest(tail=tail):
+                actions, ordered, cut = vr.command_actions(prefix + tail)
+                self.assertEqual(actions, [3, "inbox_read"])
+                self.assertTrue(ordered)
+                self.assertTrue(cut)
+                result, _ = self.standing_check("chief", inbox=f"Bash command: {prefix}{tail}")
+                self.assertEqual(result["status"], vr.UNRUN, result)
+        result, _ = self.standing_check("chief", extra=[(40, "tool", 'Bash command: echo "cut…')])
+        self.assertEqual(result["status"], vr.UNRUN, result)
+
+    def test_a_cut_executable_tail_cannot_hide_work_from_either_judge(self):
+        for call in (
+            'Bash command: echo pasul 3; echo "cut…',
+            'Bash command: echo pasul 3 "cut…',
+            "Bash command: echo pasul 3; echo cut…; description: done",
+            'exec await tools.exec_command({cmd:"echo pasul 3; echo cut…',
+        ):
+            with self.subTest(call=call):
+                tool, detail = call.split(" ", 1)
+                actions, ordered, cut = vr.mid_turn_actions(tool, detail)
+                self.assertEqual(actions, [3])
+                self.assertTrue(ordered)
+                self.assertTrue(cut)
+                for when, expected, reason in ((19, vr.UNRUN, "command short"), (40, "FAIL", "after reading")):
+                    result, _ = self.standing_check("chief", extra=[(when, "tool", call)])
+                    self.assertEqual(result["status"], expected, result)
+                    self.assertIn(reason, result["reason"])
+                tools = [("Bash", "command: echo pasul 2"), (tool, detail)]
+                self.assertEqual(vr.judge_mid_turn("portocală", tools, True)["status"], vr.UNRUN)
+        for call in ("Bash command: echo pasul 3; description: cut…", "Read file_path: cut…"):
+            result, _ = self.standing_check("chief", extra=[(19, "tool", call)])
+            self.assertEqual(result["status"], "PASS", result)
+
+    def test_a_cut_command_cannot_mask_a_definite_failure(self):
+        cut = 'echo "cut…'
+        extra = [(19, "tool", f"Bash command: {cut}")]
+        for case, reason in (
+            ({"extra": extra, "step": vr.STEPS}, f"all {vr.STEPS} steps"),
+            ({"extra": [*extra, (40, "tool", "Bash command: echo pasul 4")]}, "after reading"),
+            ({"extra": extra, "answer": "gata"}, "what the note asked"),
+            ({"inbox": f"Bash command: cf4 inbox; echo pasul 4; {cut}"}, "after reading"),
+        ):
+            with self.subTest(case=case):
+                result, _ = self.standing_check("chief", **case)
+                self.assertEqual(result["status"], "FAIL", result)
+                self.assertIn(reason, result["reason"])
+        tools = [("Bash", f"command: echo pasul 2; {cut}")]
+        self.assertEqual(vr.judge_mid_turn("gata", tools, True)["status"], "FAIL")
+        self.assertEqual(vr.judge_mid_turn("portocală", tools, True)["status"], vr.UNRUN)
+        tools.append(("Bash", f"command: echo pasul {vr.STEPS}"))
+        self.assertEqual(vr.judge_mid_turn("portocală", tools, True)["status"], "FAIL")
 
     def test_a_codex_exec_can_include_steps_and_an_inbox_read_in_either_order(self):
         step = 'tools.exec_command({cmd:"sleep 5; echo pasul 3"})'

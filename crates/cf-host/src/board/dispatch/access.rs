@@ -75,7 +75,13 @@ impl BoardRuntime {
             if member.standing()
                 && self.board.ledger().external_session_get(member.id)?.is_some_and(|bound| bound.session_id != id)
             {
-                return Err(refused("this terminal is not running its imported session"));
+                // Its agent reads this, and the person hears of it from the agent alone.
+                return Err(refused(format!(
+                    "@{0}'s terminal has left the session it was set up to continue (/clear and /new begin another \
+                     one), and the board takes calls from that session only. Tell the user: to go back to it, Stop \
+                     @{0}, then Start it",
+                    member.name
+                )));
             }
         }
         Ok(())

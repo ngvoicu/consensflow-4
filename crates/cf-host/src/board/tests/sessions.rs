@@ -3090,6 +3090,243 @@ pub(super) mod codex_thread_proof {
         assert!(actions(&team.rt, pane.key).is_empty());
     }
 
+    /// The conversation left at work calls the board on the link of the one shown, until that one has its
+    /// own, and its hooks come late. In the turn of the one shown, neither takes over what the other proved,
+    /// nor the conversation to come back to: nothing is queued until the one shown calls.
+    #[tokio::test]
+    async fn cid06_a_conversation_left_takes_over_neither_a_calls_proof_nor_a_hooks() {
+        for (call_first, hook) in [true, false]
+            .into_iter()
+            .flat_map(|first| [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS].map(|hook| (first, hook)))
+        {
+            let case = format!("a call first: {call_first}, {hook:?}");
+            let tmp = tempfile::tempdir().unwrap();
+            let (team, pane) = touched(tmp.path(), &["left", "shown"]);
+            let (scope, conn) = team.ready(&pane);
+            let names = |session: &str, by_a_call: bool| {
+                if by_a_call {
+                    let show = BoardCall::Show { tasks: None };
+                    team.rt.handle_member(&scope, Some(&pane.pass), None, Some(session), None, show).unwrap();
+                } else {
+                    prompt_in(&team, &pane, session, hook.clone());
+                }
+            };
+            let proof_conn = || team.rt.slots()[&pane.key].live.as_ref().unwrap().proof_conn;
+            let stands = || (fresh(&team, &pane), saved(&team, &pane).unwrap());
+            reports(&team, &pane, 200, ProgramState::Working);
+            // Named again by either, it is no other.
+            for by_a_call in [call_first, !call_first, call_first] {
+                names("shown", by_a_call);
+                assert_eq!(stands(), (true, "shown".to_owned()), "{case}");
+            }
+            names("left", !call_first);
+            assert_eq!((stands(), proof_conn()), ((false, "shown".to_owned()), None), "{case}");
+            reports(&team, &pane, 500, ProgramState::Done);
+            names("left", true);
+            names("left", false);
+            assert_eq!(stands(), (false, "shown".to_owned()), "{case}");
+            let later = UptimeMs(PERSON_QUIET_MS + 1_000);
+            let head = team.rt.next_unread(pane.key);
+            team.rt.step_at(pane.key, || later);
+            assert!(actions(&team.rt, pane.key).is_empty(), "{case}");
+            let held = with_telling(&team, &pane, |telling| telling.held(later.as_u64(), head));
+            assert_eq!(held, Some(Hold::ThreadUnconfirmed), "{case}");
+
+            names("shown", true);
+            assert_eq!((stands(), proof_conn()), ((true, "shown".to_owned()), Some(conn.id)), "{case}");
+            // Its call between turns, now that the one shown is proven, takes nothing back.
+            names("left", true);
+            assert_eq!((stands(), proof_conn()), ((true, "shown".to_owned()), Some(conn.id)), "{case}");
+            team.rt.step_at(pane.key, || later);
+            let selection = with_telling(&team, &pane, |telling| telling.selection());
+            let run = Step::Run { session: "shown".into(), upto: head.unwrap(), selection };
+            assert_eq!(actions(&team.rt, pane.key), [run], "{case}");
+
+            // Gone back to (`/resume`), it is the one shown in the turn that follows.
+            reports(&team, &pane, later.as_u64(), ProgramState::Working);
+            names("left", call_first);
+            assert_eq!(stands(), (true, "left".to_owned()), "{case}");
+        }
+    }
+
+    /// A member `me` on Codex, its program a script that waits, in a project `p`.
+    fn codex_member(home: &Path, role: MemberRole) -> (Arc<BoardRuntime>, cf_ledger::Project, Member) {
+        let rt = crate::board::tests::external_sessions::runtime(home);
+        let program = home.join("bin/codex");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "#!/bin/sh\nread -r line\n").unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let project = project_of(&rt, home, "p");
+        let member = member_on(&rt, &project, "me", role, "codex", None);
+        (rt, project, member)
+    }
+
+    /// Saves the rules of `p`: for everyone, for `role` and for who coordinates a consensus.
+    fn save_rules(rt: &Arc<BoardRuntime>, role: MemberRole, [all, its, coordinator]: [&str; 3]) {
+        let BoardReply::ThreadRules { settings, .. } =
+            rt.handle(None, Some("p"), None, None, BoardCall::ThreadRulesGet).unwrap()
+        else {
+            panic!("expected ThreadRules");
+        };
+        let rules = BoardCall::ThreadRulesSet {
+            expected_revision: settings.revision,
+            all: all.to_owned(),
+            roles: vec![cf_proto::RoleRules { role, text: its.to_owned() }],
+            consensus_coordinator: coordinator.to_owned(),
+        };
+        rt.handle(None, Some("p"), None, None, rules).unwrap();
+    }
+
+    /// What the hook of a start of `session`, or of one just compacted, is given, and the revision of it.
+    fn start_hook(
+        rt: &Arc<BoardRuntime>,
+        grant: &str,
+        session: &str,
+        told: Option<String>,
+        compacted: bool,
+    ) -> (String, Option<String>) {
+        let news = BoardCall::TeamNews { told, compacted, starts: true, ends: false };
+        match rt.handle(Some(grant), None, Some(session), None, news).unwrap() {
+            BoardReply::TeamNews { news, revision } => (news.unwrap_or_default(), revision),
+            other => panic!("expected TeamNews, got {other:?}"),
+        }
+    }
+
+    /// Codex's launch counts on the hook of its start to give a conversation taken up its role. It takes
+    /// into account all the host says there: an imported session starts only where that hook is given the
+    /// role whole, and never with a pointer to it in its place.
+    #[tokio::test]
+    async fn an_imported_session_starts_only_where_its_start_hook_is_given_the_whole_role() {
+        use cf_harness::session_role::{fits_a_hook, ANSWER_MOST};
+        const ID: &str = "01a27925-0900-7abc-8000-0123456789ab";
+        assert_eq!(cf_harness::Codex::BRIEF_REPLACES_EARLIER, text::BRIEF_REPLACES_EARLIER);
+        let tmp = tempfile::tempdir().unwrap();
+        let home = cf_base::paths::canonical(tmp.path()).unwrap();
+        let (rt, project, counsel) = codex_member(&home, MemberRole::Counsel);
+        let ledger = rt.board.ledger();
+        ledger.member_set_consensus(counsel.id, true, false).unwrap();
+        let counsel = ledger.member(counsel.id).unwrap().unwrap();
+        let key = PaneKey::own(counsel.id);
+        write_rollout(&home, ID, &project.dir, "");
+        ledger.external_session_set(counsel.id, &rt.probe_session(&project.dir, "codex", &[], ID).unwrap()).unwrap();
+        ledger.conversation_set(counsel.id, None, "codex", ID, 10).unwrap();
+
+        // The most a block of rules holds, which takes twice that in an answer; and one that takes `bytes`.
+        let quotes = "\"".repeat(2_500);
+        let saves = |bytes: usize| {
+            let last = "\"".repeat(bytes / 2) + &"x".repeat(bytes % 2);
+            save_rules(&rt, MemberRole::Counsel, [&quotes, &quotes, &last]);
+        };
+        let fits = |bytes: usize| {
+            saves(bytes);
+            let brief = rt.brief_of(&counsel, key).whole();
+            fits_a_hook(&format!("{}\n\n{brief}", text::BRIEF_REPLACES_EARLIER), false, ANSWER_MOST)
+        };
+        let (mut most, mut past) = (1, 5_000);
+        assert!(fits(most) && !fits(past));
+        while past - most > 1 {
+            let half = (most + past) / 2;
+            *(if fits(half) { &mut most } else { &mut past }) = half;
+        }
+        // With that sentence left out of account, the last two would start, and be given a pointer. A launch
+        // names the team as well, which the host gives apart: room for that is left before the edge.
+        for (bytes, starts) in [(most - 200, true), (past, false), (most + 100, false)] {
+            saves(bytes);
+            let check = rt.check_conversation_off_turn(key).unwrap();
+            match rt.try_start(&counsel, key, None, &check) {
+                Ok((live, _pane)) => {
+                    assert!(starts, "{bytes} of {most}");
+                    let grant = live.grant.clone();
+                    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+                    let (said, _) = start_hook(&rt, &grant, ID, None, false);
+                    assert!(said.starts_with(text::BRIEF_REPLACES_EARLIER) && said.contains("You are **@me**"));
+                    rt.slots().remove(&key);
+                }
+                Err(why) => assert!(!starts && why.contains("Shorten the rules"), "{bytes} of {most}: {why}"),
+            }
+        }
+    }
+
+    /// Codex keeps nothing of what a hook gave as it compacts a conversation, and goes on from the
+    /// launch's own instructions. Taken up on a role those have no room for, it is told that by the hook of
+    /// its start, and again by the one that follows a compaction. One they hold is not told twice.
+    #[tokio::test]
+    async fn a_conversation_taken_up_on_a_long_role_is_told_it_again_once_compacted() {
+        for (rules, again) in [(0, false), (2_500, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = cf_base::paths::canonical(tmp.path()).unwrap();
+            let (rt, project, chief) = codex_member(&home, MemberRole::Chief);
+            let quotes = "\"".repeat(rules);
+            save_rules(&rt, MemberRole::Chief, [&quotes, &quotes, ""]);
+            write_rollout(&home, "thread-1", &project.dir, "");
+            rt.board.ledger().conversation_set(chief.id, None, "codex", "thread-1", 10).unwrap();
+
+            let key = PaneKey::own(chief.id);
+            let (live, _pane) = rt.try_start(&chief, key, None, &lifecycle::ConvCheck::Unchecked).unwrap();
+            assert_eq!(live.took_up.as_ref().map(|old| old.name.as_str()), Some("thread-1"));
+            let grant = live.grant.clone();
+            rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+            let asks = |told, compacted| start_hook(&rt, &grant, "thread-1", told, compacted);
+            let role = "You are **@me**";
+            let (said, revision) = asks(None, false);
+            assert!(said.contains(role), "{rules}: {said}");
+            asks(revision, false);
+            assert!(!asks(None, false).0.contains(role), "{rules}: told once");
+            assert_eq!(asks(None, true).0.contains(role), again, "{rules}");
+        }
+    }
+
+    /// A terminal the person touched before any turn, whose board link is yet to come up: it may come only
+    /// with the turn that nothing but the board's line would begin. It is started again on that line all
+    /// the same, and nothing is typed or run in it. One with the line in its prompt is left as it is, for
+    /// the person to enter or clear it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_touched_terminal_is_started_again_before_its_board_link_is_up() {
+        const CLICK: &[u8] = b"\x1b[<0;3;3M\x1b[<0;3;3m";
+        let cases: [(bool, &[&[u8]], bool); 5] = [
+            (false, &[CLICK], true),
+            (true, &[CLICK], false),
+            // What they wrote, what they sent, and the conversation they asked for.
+            (false, &[CLICK, b"half a thought"], false),
+            (false, &[CLICK, b"do this", b"\r"], false),
+            (false, &[b"/new", b"\r"], false),
+        ];
+        for (line_in_prompt, keys, again) in cases {
+            let case = format!("line in its prompt: {line_in_prompt}, {keys:?}");
+            let tmp = tempfile::tempdir().unwrap();
+            let team = fixture::Team::new(tmp.path());
+            let pane = command_pane(&team, "chief");
+            let head = team.rt.next_unread(pane.key).unwrap();
+            if line_in_prompt {
+                team.rt.step_at(pane.key, || UptimeMs(0));
+            }
+            let typed = if line_in_prompt { vec![Step::TypeLine { upto: head }] } else { Vec::new() };
+            assert_eq!(actions(&team.rt, pane.key), typed, "{case}");
+            for keys in keys {
+                team.rt.write_person_input_at(pane.handle.pane_id(), keys, || UptimeMs(1)).unwrap();
+            }
+            let pending = |live: &LivePane| live.link.as_ref().unwrap().state == fixture::State::Pending;
+            let runs = || team.rt.slots()[&pane.key].live.as_ref().map(pending);
+            team.rt.step_at(pane.key, || UptimeMs(PERSON_QUIET_MS));
+            assert_eq!(runs(), Some(true), "{case}: the person may be at it");
+            assert_eq!(actions(&team.rt, pane.key), typed, "{case}");
+            team.rt.step_at(pane.key, || UptimeMs(PERSON_QUIET_MS + 1));
+            assert_eq!(runs(), (!again).then_some(true), "{case}");
+            if again {
+                let ended = || !pane.handle.snapshot().alive;
+                tokio::time::timeout(teardown::PATIENCE, async {
+                    while !ended() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("ended, to be started again");
+            } else {
+                assert_eq!(actions(&team.rt, pane.key), typed, "{case}");
+            }
+        }
+    }
+
     /// A hook that names a conversation of which nothing can be read on disk: it may be a sub-agent's, or
     /// one beside the terminal's own, and is as if it had not come.
     #[tokio::test]

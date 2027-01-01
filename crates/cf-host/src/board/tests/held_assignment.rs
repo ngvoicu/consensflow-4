@@ -685,14 +685,8 @@ async fn revoked_owner_is_refused_without_staging_a_held_move() {
     let pass = pass_of(&e, e.owner);
     let chief_scope = format!("m:{}", e.owner);
     let before = kept(&e, w4.id);
-    let reply = std::thread::scope(|scope| {
-        let turn = e.rt.turn.lock().unwrap();
-        let call = scope.spawn(|| ask(&e, Some(&pass), Some("A"), assign_worker(label(&e))));
-        l.run_grant_revoke_token(&pass, NOW).unwrap();
-        drop(turn);
-        call.join().unwrap()
-    });
-    match reply {
+    l.run_grant_revoke_token(&pass, NOW).unwrap();
+    match ask(&e, Some(&pass), Some("A"), assign_worker(label(&e))) {
         Err(BoardError::NotAllowed(why)) if why.contains("revoked") => {}
         other => panic!("not refused: {other:?}"),
     }

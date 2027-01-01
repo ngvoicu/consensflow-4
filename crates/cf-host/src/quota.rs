@@ -515,7 +515,7 @@ fn probe_env(env: &Env) -> impl Iterator<Item = (&std::ffi::OsStr, &std::ffi::Os
     env.iter().filter(|(key, _)| {
         !cf_panes::session_variables::is_session_variable(key)
             && !key.to_string_lossy().to_ascii_uppercase().starts_with("CF4_")
-            && *key != "PATH"
+            && !key.eq_ignore_ascii_case("PATH")
     })
 }
 
@@ -1963,6 +1963,14 @@ mod tests {
             window_minutes: None,
         }];
         row
+    }
+
+    /// Windows calls it `Path`. A probe has the board's own, and no second one beside it.
+    #[test]
+    fn a_probe_is_given_no_path_but_the_boards_however_it_is_spelled() {
+        let env = Env::from_pairs([("Path", "/theirs"), ("PATH", "/usr/bin"), ("PATHEXT", ".EXE"), ("HOME", "/me")]);
+        let names: Vec<_> = probe_env(&env).map(|(name, _)| name).collect();
+        assert_eq!(names, ["HOME", "PATHEXT"]);
     }
 
     #[test]

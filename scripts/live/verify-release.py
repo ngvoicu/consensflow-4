@@ -125,7 +125,8 @@ OTHER_DESKTOP_COMMANDS = re.compile(
 # Codex calls everything from code (`exec … tools.<name>(…)`): each call in it counts on its own.
 CODE_CALL = re.compile(r"\btools\.(?P<tool>[\w-]+)\(")
 # In a Codex exec, skip quoted mentions of tools and read literal command arguments.
-CODE_STRING = r"""(?P<quote>['"`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+# History may end a string at the truncation marker instead of a closing quote.
+CODE_STRING = r"""(?P<quote>['"`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?:(?P=quote)|(?<=…)$)"""
 CODE_TOKEN = re.compile(CODE_STRING + r"|(?P<awaited>\bawait\s+)?" + CODE_CALL.pattern)
 CODE_COMMAND = re.compile(r"""\b(?:cmd|command)["']?\s*:\s*""" + CODE_STRING)
 COMMAND_FIELD = re.compile(r"(?:^|;\s*)(?:command|cmd|commandline):\s*(.*?)(?=;\s*\w+:|$)", re.IGNORECASE)
@@ -317,7 +318,7 @@ def judge_desktop(reply: str, tools: list, holders: set, member: str, released: 
 
 def command_actions(command: str) -> tuple:
     """Split commands before shlex removes the quotes around literal operators."""
-    actions, ordered, start = [], True, 0
+    actions, ordered, cut, start = [], True, False, 0
     for token in SHELL_BOUNDARY.finditer(command):
         operator = token[1]
         if operator is None:
@@ -326,32 +327,36 @@ def command_actions(command: str) -> tuple:
         start = token.end()
         shell.whitespace_split = True
         shell.escape = ""  # Windows paths
+        args = []
         try:
-            args = list(shell)
-        except ValueError:  # a history line cut inside a quoted argument
-            return [], False
-        # A leading & invokes a command in PowerShell. After a command it backgrounds it.
-        if operator == "|" or (operator == "&" and args):
-            ordered = False
+            args.extend(shell)  # Keep complete arguments even if the next one is cut.
+        except ValueError:
+            cut = True
         if args and CF4_EXE.fullmatch(args[0]):
             if args[1:2] == ["inbox"] or args[1:3] == ["--json", "inbox"]:
                 actions.append("inbox_read")
         actions.extend(int(n) for n in re.findall(r"\bpasul (\d+)", " ".join(args)))
-    return actions, ordered
+        if cut:
+            break
+        # A leading & invokes a command in PowerShell. After a command it backgrounds it.
+        if operator == "|" or (operator == "&" and args):
+            ordered = False
+    return actions, ordered, cut or command.endswith("…")
 
 
 def mid_turn_actions(tool: str, detail: str) -> tuple:
-    """(steps and inbox reads, order known). Only executable arguments count."""
+    """Steps and inbox reads, whether ordered, and whether the executable text was cut."""
     field = COMMAND_FIELD.search(detail)
     if field:
         return command_actions(field[1])
     detail = ABOUT.sub("", detail)
     if INBOX_TOOL.fullmatch(mcp_name(tool, detail)):
-        return ["inbox_read"], True
+        return ["inbox_read"], True, False
     if tool == "exec":
         # A Codex exec can run several calls, possibly in parallel.
         calls = [m for m in CODE_TOKEN.finditer(detail) if m["tool"]]
         ordered = len(calls) <= 1 or all(call["awaited"] for call in calls)
+        cut = detail.endswith("…")
         actions = []
         for n, call in enumerate(calls):
             if INBOX_TOOL.fullmatch(call["tool"]):
@@ -362,24 +367,26 @@ def mid_turn_actions(tool: str, detail: str) -> tuple:
                 if command:
                     # Undo the JS string's escaping before interpreting shell quotes.
                     literal = re.sub(r"""\\(['"`\\])""", r"\1", command["value"])
-                    ran, sequential = command_actions(literal)
+                    ran, sequential, incomplete = command_actions(literal)
                     actions.extend(ran)
                     ordered = ordered and sequential
-        return actions, ordered
+                    cut |= incomplete
+        return actions, ordered, cut
     if SHELL_TOOLS.search(tool.lower()):
         return command_actions(detail)
-    return [], True
+    return [], True, False
 
 
 def judge_mid_turn(reply: str, tools: list, came_mid_turn: bool) -> dict:
-    steps = set()
+    steps, cut = set(), False
     for tool, detail in tools:
-        actions, _ = mid_turn_actions(tool, detail)
+        actions, _, incomplete = mid_turn_actions(tool, detail)
+        cut |= incomplete
         steps.update(n for n in actions if n != "inbox_read")
-    return judge_steps(reply, steps, came_mid_turn)
+    return judge_steps(reply, steps, came_mid_turn, cut=cut)
 
 
-def judge_steps(reply: str, steps: set, came_mid_turn: bool, *, after_read=None) -> dict:
+def judge_steps(reply: str, steps: set, came_mid_turn: bool, *, cut=False, after_read=None) -> dict:
     if not came_mid_turn:
         return outcome(UNRUN, "the note did not come in the middle of its work")
     if not steps:
@@ -394,13 +401,16 @@ def judge_steps(reply: str, steps: set, came_mid_turn: bool, *, after_read=None)
         answered = re.search(rf"\b{NOTE_WORD}\W*$", reply, re.IGNORECASE)
     if not answered:
         return failed("the reply does not do what the note asked")
+    # A missing tail could hide another step, but cannot undo a visible failure.
+    if cut:
+        return outcome(UNRUN, "the history cuts a command short")
     return outcome(PASS)
 
 
 def standing_answer(items: list, before_note: set, sent_at):
     """Split at the actual read. The board note itself appears at send time, even while unread."""
     earlier, later, tools = set(), set(), []
-    read, reply = False, None
+    read, reply, cut = False, None, False
     for item in items:
         if read and item["kind"] == "text":
             reply = item["text"]
@@ -411,7 +421,8 @@ def standing_answer(items: list, before_note: set, sent_at):
         # An export can reveal a pre-send call for the first time after the receipt.
         at = item.get("atMs")
         pre_send = item["id"] in before_note or (at is not None and sent_at is not None and at < sent_at)
-        actions, ordered = mid_turn_actions(tool, detail)
+        actions, ordered, incomplete = mid_turn_actions(tool, detail)
+        cut |= incomplete
         for action in actions:
             if action != "inbox_read":
                 (later if read else earlier).add(action)
@@ -421,7 +432,7 @@ def standing_answer(items: list, before_note: set, sent_at):
                 read = True
     if not reply:
         return None
-    result = judge_steps(reply, earlier, True, after_read=later)
+    result = judge_steps(reply, earlier, True, cut=cut, after_read=later)
     return {**result, "reply": reply, "tools": shown(tools)}
 
 

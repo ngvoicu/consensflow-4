@@ -84,8 +84,15 @@ impl LivePane {
             && matches!(self.telling.state(), Some(ProgramState::Idle | ProgramState::Done))
     }
 
+    /// Also one only to be started again on its line ([`Step::StartAgain`]), which has nothing typed or
+    /// run in it: its board link may come up only with the turn that line begins.
     fn first_eligible(&self, now: UptimeMs, head: i64) -> bool {
-        self.supports_mcp && self.idle_before_first_read() && self.telling.held(now.as_u64(), Some(head)).is_none()
+        let unheld = match self.telling.held(now.as_u64(), Some(head)) {
+            None => true,
+            Some(Hold::ThreadUnconfirmed) => self.telling.untried(),
+            Some(_) => false,
+        };
+        self.supports_mcp && self.idle_before_first_read() && unheld
     }
 
     fn role_boot_ready(&self, now: UptimeMs) -> bool {

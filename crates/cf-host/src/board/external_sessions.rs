@@ -1,7 +1,7 @@
 //! Read-only import probes. Only the identity, verified locator and history cursor leave
 //! this module. Never include a harness response, record content or settings in an error.
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write as _};
 
 use cf_ledger::ExternalSession;
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,14 @@ const CONFLICT: &str =
 const LIMIT: &str = "session lookup exceeded its time, file count or size limit";
 const CHANGED: &str =
     "the imported session changed or could not be verified. Restore the original session or switch explicitly";
+/// How long a session may be looked for. Reading through the log found is not held to it: a
+/// session grows for as long as it is continued, and would one day not start again.
 const TIME: Duration = Duration::from_secs(4);
 const MAX_FILES: usize = 60_000;
 const MAX_HEADER: usize = 1024 * 1024;
+/// The most text read out of a compressed log: a small file may hold any amount. Codex's longest here
+/// are some 300 MiB.
+const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
 
 type Probe<T> = Result<T, &'static str>;
 
@@ -270,36 +275,14 @@ impl BoardRuntime {
     }
 
     pub(super) fn probe_session(&self, dir: &str, harness: &str, args: &[String], id: &str) -> Probe<ExternalSession> {
-        let adapter = self.harnesses.get(harness).ok_or("this harness is unavailable on the target host")?;
-        check_args(adapter.as_ref(), args)?;
-        let cwd = cf_base::paths::canonical(dir).map_err(|_| WRONG)?;
-        let folders = crate::history::Folders::of(&self.cfg.env).ok_or(UNKNOWN)?;
-        let env = folders.host_env();
-        let end = Instant::now() + TIME;
-        let (locator, boundary) = match harness {
-            "devin" => {
-                devin(&self.cfg.env, adapter.as_ref(), &cwd, id, end)?;
-                (None, Boundary::Devin { after_ms: self.wall_now().as_u64() })
+        let (locator, boundary) = match self.find_session(dir, harness, args, id)? {
+            Found::Log(path) => {
+                let (offset, digest) = digest(open_either(&path)?)?;
+                (Some(path.into_os_string().into_string().map_err(|_| UNKNOWN)?), Boundary::Log { offset, digest })
             }
-            "agy" => {
-                let root = env
-                    .path("ANTIGRAVITY_APP_DATA_DIR")
-                    .unwrap_or_else(|| env.profile_or_home().join(".gemini/antigravity-cli"));
-                let cursor = agy(&root, &cwd, id, end)?;
-                (None, Boundary::Agy(cursor))
-            }
-            "claude" | "codex" | "muse" | "pi" => {
-                let path = locate(&env, &cwd, harness, args, id, end)?;
-                let text = read_log(&path)?;
-                check_header(harness, id, &cwd, &text)?;
-                let boundary = Boundary::Log { offset: text.len(), digest: digest(&text) };
-                (Some(path.into_os_string().into_string().map_err(|_| UNKNOWN)?), boundary)
-            }
-            _ => return Err(UNKNOWN),
+            Found::Agy(cursor) => (None, Boundary::Agy(cursor)),
+            Found::Devin => (None, Boundary::Devin { after_ms: self.wall_now().as_u64() }),
         };
-        if Instant::now() >= end {
-            return Err(LIMIT);
-        }
         Ok(ExternalSession {
             harness: harness.into(),
             session_id: id.into(),
@@ -307,6 +290,36 @@ impl BoardRuntime {
             history_boundary: Some(serde_json::to_string(&boundary).map_err(|_| UNKNOWN)?),
             created_at_ms: self.board.now(),
         })
+    }
+
+    /// The session as its harness's store has it now, seen to be of this project's folder.
+    fn find_session(&self, dir: &str, harness: &str, args: &[String], id: &str) -> Probe<Found> {
+        let adapter = self.harnesses.get(harness).ok_or("this harness is unavailable on the target host")?;
+        check_args(adapter.as_ref(), args)?;
+        let cwd = cf_base::paths::canonical(dir).map_err(|_| WRONG)?;
+        let folders = crate::history::Folders::of(&self.cfg.env).ok_or(UNKNOWN)?;
+        let env = folders.host_env();
+        let end = Instant::now() + TIME;
+        match harness {
+            "devin" => {
+                devin(&self.cfg.env, adapter.as_ref(), &cwd, id, end)?;
+                Ok(Found::Devin)
+            }
+            "agy" => {
+                let root = env
+                    .path("ANTIGRAVITY_APP_DATA_DIR")
+                    .unwrap_or_else(|| env.profile_or_home().join(".gemini/antigravity-cli"));
+                agy(&root, &cwd, id, end).map(Found::Agy)
+            }
+            "claude" | "codex" | "muse" | "pi" => {
+                let path = locate(&env, &cwd, harness, args, id, end)?;
+                let mut head = Vec::new();
+                open_either(&path)?.take(MAX_HEADER as u64).read_to_end(&mut head).map_err(file_error)?;
+                check_header(harness, id, &cwd, &String::from_utf8_lossy(&head))?;
+                Ok(Found::Log(path))
+            }
+            _ => Err(UNKNOWN),
+        }
     }
 
     /// The saved pointer is authoritative even on recovery or a forced fresh start.
@@ -320,24 +333,26 @@ impl BoardRuntime {
         {
             return Err(CHANGED);
         }
-        let current =
-            self.probe_session(cwd.to_str().ok_or(WRONG)?, &member.harness, &member.args, &import.session_id)?;
-        if current.locator != import.locator {
-            return Err(CHANGED);
-        }
-        match (boundary(import)?, boundary(&current)?) {
-            (Boundary::Log { offset, digest: hash }, Boundary::Log { offset: now, digest: new }) => {
-                if offset != now || hash != new {
-                    let text = read_log(Path::new(current.locator.as_deref().ok_or(CHANGED)?))?;
-                    verify_prefix(&text, offset, &hash)?;
+        let found = self.find_session(cwd.to_str().ok_or(WRONG)?, &member.harness, &member.args, &import.session_id)?;
+        match (boundary(import)?, found) {
+            (Boundary::Log { offset, digest }, Found::Log(path)) => {
+                if uncompressed(&path) != uncompressed(Path::new(import.locator.as_deref().ok_or(CHANGED)?)) {
+                    return Err(CHANGED);
                 }
+                verify_prefix(&mut open_either(&path)?, offset, &digest)
             }
-            (Boundary::Agy(saved), Boundary::Agy(now)) if now >= saved => {}
-            (Boundary::Devin { .. }, Boundary::Devin { .. }) => {}
-            _ => return Err(CHANGED),
+            (Boundary::Agy(saved), Found::Agy(now)) if now >= saved => Ok(()),
+            (Boundary::Devin { .. }, Found::Devin) => Ok(()),
+            _ => Err(CHANGED),
         }
-        Ok(())
     }
+}
+
+/// Where the harness's own store has a session.
+enum Found {
+    Log(PathBuf),
+    Agy(AgyCursor),
+    Devin,
 }
 
 fn folder(raw: &str, cwd: &Path) -> Probe<()> {
@@ -348,11 +363,16 @@ fn folder(raw: &str, cwd: &Path) -> Probe<()> {
 }
 
 fn file_error(err: std::io::Error) -> &'static str {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        ABSENT
-    } else {
-        UNKNOWN
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ABSENT,
+        std::io::ErrorKind::FileTooLarge => LIMIT,
+        _ => UNKNOWN,
     }
+}
+
+/// As `Path::is_file`, which says no of one that is gone: that one may be there in its other form.
+fn is_file(path: &Path) -> Probe<bool> {
+    fs::metadata(path).map(|found| found.is_file()).map_err(file_error)
 }
 
 /// Resolve relative to the configured store, never through an entry pointing outside it.
@@ -360,7 +380,7 @@ fn regular(root: &Path, path: &Path) -> Probe<PathBuf> {
     let relative = path.strip_prefix(root).map_err(|_| UNKNOWN)?;
     let base = cf_base::paths::canonical(root).map_err(file_error)?;
     let real = cf_base::paths::canonical(path).map_err(file_error)?;
-    if real != base.join(relative) || !real.starts_with(&base) || !real.is_file() {
+    if real != base.join(relative) || !real.starts_with(&base) || !is_file(&real)? {
         return Err(UNKNOWN);
     }
     Ok(real)
@@ -442,7 +462,7 @@ fn locate(
     let root = cf_base::paths::canonical(root).map_err(file_error)?;
     let mut dirs = vec![(root.clone(), 0)];
     let mut seen = 0;
-    let mut found = None;
+    let mut found: Option<PathBuf> = None;
     let pi_suffix = format!("_{id}.jsonl");
 
     while let Some((dir, level)) = dirs.pop() {
@@ -454,7 +474,10 @@ fn locate(
             let entry = entry.map_err(file_error)?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let kind = entry.file_type().map_err(file_error)?;
+            let kind = match entry.file_type().map_err(file_error) {
+                Err(ABSENT) => continue,
+                kind => kind?,
+            };
             if level < depth && kind.is_dir() {
                 if harness == "pi"
                     || (name.len() == if level == 0 { 4 } else { 2 } && name.bytes().all(|b| b.is_ascii_digit()))
@@ -476,17 +499,25 @@ fn locate(
                 "muse" if level == 3 && name == id => entry.path().join("session.jsonl"),
                 _ => continue,
             };
-            if found.is_some() {
-                return Err("multiple session records match this ID. Resolve the duplicate before continuing");
-            }
-            found = Some(regular(&root, &path)?);
+            let path = match either(&path, |log| regular(&root, log)) {
+                // Gone since the folder was listed.
+                Err(ABSENT) => continue,
+                path => path?,
+            };
+            found = Some(match found {
+                None => path,
+                // The one log, seen both ways while Codex puts one in the place of the other.
+                Some(other) if uncompressed(&other) == uncompressed(&path) => path,
+                Some(_) => {
+                    return Err("multiple session records match this ID. Resolve the duplicate before continuing")
+                }
+            });
         }
     }
     found.ok_or(ABSENT)
 }
 
-fn check_header(harness: &str, id: &str, cwd: &Path, text: &str) -> Probe<()> {
-    let head = &text[..text.floor_char_boundary(text.len().min(MAX_HEADER))];
+fn check_header(harness: &str, id: &str, cwd: &Path, head: &str) -> Probe<()> {
     for line in head.lines().filter(|s| !s.trim().is_empty()).take(128) {
         if harness == "codex" {
             let (found, dir, _) = cf_harness::codex::record::session_meta(line).ok_or(UNKNOWN)?;
@@ -539,8 +570,14 @@ struct AgyCursor {
 
 impl AgyCursor {
     fn observe(&mut self, line: &str) -> Probe<Option<(u64, u64)>> {
-        let row: Value = serde_json::from_str(line).map_err(|_| UNKNOWN)?;
-        let Some(step) = row["step_index"].as_u64() else { return Ok(None) };
+        /// Only this of a line is kept: a tool's output in one may be of any length.
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(default)]
+            step_index: Value,
+        }
+        let row: Row = serde_json::from_str(line).map_err(|_| UNKNOWN)?;
+        let Some(step) = row.step_index.as_u64() else { return Ok(None) };
         if step == 0 && self.first_step > 1 {
             self.segment += 1;
             self.first_step = 0;
@@ -554,9 +591,6 @@ fn agy(root: &Path, cwd: &Path, id: &str, end: Instant) -> Probe<AgyCursor> {
     use rusqlite::{Connection, OpenFlags};
     let open = |path: PathBuf| -> Probe<Connection> {
         let path = regular(root, &path)?;
-        if path.metadata().map_err(file_error)?.len() > 512 * 1024 * 1024 {
-            return Err(LIMIT);
-        }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|_| UNKNOWN)?;
         db.progress_handler(1_000, Some(move || Instant::now() >= end)).map_err(|_| UNKNOWN)?;
@@ -598,12 +632,8 @@ fn agy(root: &Path, cwd: &Path, id: &str, end: Instant) -> Probe<AgyCursor> {
     let transcript = root.join("brain").join(id).join(".system_generated/logs/transcript_full.jsonl");
     match regular(root, &transcript) {
         Ok(path) => {
-            let text = read_log(&path)?;
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                if Instant::now() >= end {
-                    return Err(LIMIT);
-                }
-                cursor.observe(line)?;
+            for line in lines_of(&path)? {
+                cursor.observe(&line?)?;
             }
         }
         Err(ABSENT) => {}
@@ -665,7 +695,7 @@ fn devin(env: &Env, adapter: &dyn Harness, cwd: &Path, id: &str, end: Instant) -
 
 #[derive(Serialize, Deserialize)]
 enum Boundary {
-    Log { offset: usize, digest: String },
+    Log { offset: u64, digest: String },
     Agy(AgyCursor),
     Devin { after_ms: u64 },
 }
@@ -674,50 +704,106 @@ fn boundary(session: &ExternalSession) -> Probe<Boundary> {
     serde_json::from_str(session.history_boundary.as_deref().ok_or(CHANGED)?).map_err(|_| CHANGED)
 }
 
-fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+/// How many bytes `log` has, and their hash, without ever holding them.
+fn digest(mut log: impl Read) -> Probe<(u64, String)> {
+    let mut hash = Sha256::new();
+    let len = std::io::copy(&mut log, &mut hash).map_err(file_error)?;
+    Ok((len, format!("{:x}", hash.finalize())))
 }
 
-fn verify_prefix(text: &str, offset: usize, hash: &str) -> Probe<()> {
-    if digest(text.get(..offset).ok_or(CHANGED)?) != hash {
+/// Reads `log` past its first `offset` bytes, which are to be those that were there at the import.
+fn verify_prefix(log: &mut impl Read, offset: u64, hash: &str) -> Probe<()> {
+    let (len, found) = digest(log.take(offset))?;
+    if len != offset || found != hash {
         return Err(CHANGED);
     }
     Ok(())
 }
 
-fn read_log(path: &Path) -> Probe<String> {
-    if cf_base::paths::canonical(path).map_err(file_error)? != path || !path.is_file() {
+/// A log by the name it has uncompressed. Codex compresses one it has not used for a week
+/// (`….jsonl.zst`), and puts the plain one back as it resumes it: the same log either way.
+fn uncompressed(log: &Path) -> PathBuf {
+    if log.extension().is_some_and(|ext| ext == "zst") {
+        log.with_extension("")
+    } else {
+        log.to_owned()
+    }
+}
+
+/// Gives `look`'s answer for `log` as it is there now: plain, else compressed. The plain one is looked
+/// at again last, as it may have taken the other's place between the two looks.
+fn either<T>(log: &Path, look: impl Fn(&Path) -> Probe<T>) -> Probe<T> {
+    let plain = uncompressed(log);
+    let compressed = plain.with_added_extension("zst");
+    let mut looks = [&plain, &compressed, &plain].into_iter().map(|log| look(log));
+    looks.find(|seen| !matches!(seen, Err(ABSENT))).unwrap_or(Err(ABSENT))
+}
+
+fn open_either(log: &Path) -> Probe<Box<dyn Read>> {
+    either(log, open_log)
+}
+
+/// Reads no more than `left` bytes of `log`. One that goes on is an error and no end: an end would be
+/// taken for the log's own.
+struct Capped<R> {
+    log: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.log.read(into)?;
+        self.left = self.left.checked_sub(read as u64).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(read)
+    }
+}
+
+fn open_log(path: &Path) -> Probe<Box<dyn Read>> {
+    open_log_within(path, MAX_UNPACKED)
+}
+
+fn open_log_within(path: &Path, most_unpacked: u64) -> Probe<Box<dyn Read>> {
+    if cf_base::paths::canonical(path).map_err(file_error)? != path || !is_file(path)? {
         return Err(UNKNOWN);
     }
     let file = fs::File::open(path).map_err(file_error)?;
-    if file.metadata().map_err(file_error)?.len() > said::COPY_MOST {
-        return Err(LIMIT);
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        let log = crate::history::Decompressed::of(BufReader::new(file)).map_err(file_error)?;
+        return Ok(Box::new(Capped { log, left: most_unpacked }));
     }
-    let input: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "zst") {
-        Box::new(ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file)).map_err(|_| UNKNOWN)?)
-    } else {
-        Box::new(file)
-    };
-    let mut text = String::new();
-    input.take(said::COPY_MOST + 1).read_to_string(&mut text).map_err(file_error)?;
-    if text.len() as u64 > said::COPY_MOST {
-        return Err(LIMIT);
-    }
-    Ok(text)
+    Ok(Box::new(file))
 }
 
-/// Filter before parsing, including snapshots used for handover and the last reply.
+/// The lines of a log that hold anything, one at a time.
+fn lines_of(path: &Path) -> Probe<impl Iterator<Item = Probe<String>>> {
+    let lines = BufReader::new(open_log(path)?).lines();
+    Ok(lines.map(|line| line.map_err(file_error)).filter(|line| !matches!(line, Ok(line) if line.trim().is_empty())))
+}
+
+/// What an imported session's record has since the import, as the board copies it.
 pub(crate) fn imported_record(
     session: &ExternalSession,
     harness: &dyn Harness,
     place: &cf_harness::record::RecordPlace<'_>,
 ) -> Result<(String, bool), crate::history::Unread> {
-    let filtered = || -> Probe<String> {
+    record_since_import(session, harness, place, said::COPY_MOST)
+}
+
+/// Filter before parsing, including snapshots used for handover and the last reply. Of what was
+/// recorded since the import, its last `most` bytes, with whether anything before them was left out.
+pub(super) fn record_since_import(
+    session: &ExternalSession,
+    harness: &dyn Harness,
+    place: &cf_harness::record::RecordPlace<'_>,
+    most: u64,
+) -> Result<(String, bool), crate::history::Unread> {
+    let filtered = || -> Probe<(String, bool)> {
+        let mut since = crate::history::Tail::of(most);
         match boundary(session)? {
-            Boundary::Log { offset, digest: hash } => {
-                let mut text = read_log(Path::new(session.locator.as_deref().ok_or(CHANGED)?))?;
-                verify_prefix(&text, offset, &hash)?;
-                Ok(text.split_off(offset))
+            Boundary::Log { offset, digest } => {
+                let mut log = open_either(Path::new(session.locator.as_deref().ok_or(CHANGED)?))?;
+                verify_prefix(&mut log, offset, &digest)?;
+                std::io::copy(&mut log, &mut since).map_err(file_error)?;
             }
             Boundary::Agy(saved) => {
                 let root = place
@@ -725,21 +811,24 @@ pub(crate) fn imported_record(
                     .path("ANTIGRAVITY_APP_DATA_DIR")
                     .unwrap_or_else(|| place.env.profile_or_home().join(".gemini/antigravity-cli"));
                 let path = crate::history::record_location(harness, place, &session.session_id).map_err(|_| UNKNOWN)?;
-                let text = read_log(&regular(&root, &path)?)?;
-                let mut out = String::new();
                 let mut cursor = AgyCursor::default();
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    if cursor.observe(line)?.is_some_and(|position| position >= (saved.segment, saved.first_step)) {
-                        out.push_str(line);
-                        out.push('\n');
+                for line in lines_of(&regular(&root, &path)?)? {
+                    let line = line?;
+                    if cursor.observe(&line)?.is_some_and(|position| position >= (saved.segment, saved.first_step)) {
+                        writeln!(since, "{line}").map_err(file_error)?;
                     }
                 }
-                Ok(out)
             }
+            // One document, written anew whole: it is read whole or not at all.
             Boundary::Devin { after_ms } => {
                 let path = crate::history::record_location(harness, place, &session.session_id).map_err(|_| UNKNOWN)?;
                 let root = place.launch_dir.and_then(Path::parent).ok_or(UNKNOWN)?;
-                let text = read_log(&regular(root, &path)?)?;
+                let mut text = String::new();
+                let export = open_log(&regular(root, &path)?)?;
+                export.take(said::COPY_MOST + 1).read_to_string(&mut text).map_err(file_error)?;
+                if text.len() as u64 > said::COPY_MOST {
+                    return Err(LIMIT);
+                }
                 let mut export: Value = serde_json::from_str(&text).map_err(|_| UNKNOWN)?;
                 if export["session_id"] != session.session_id {
                     return Err(CHANGED);
@@ -747,11 +836,12 @@ pub(crate) fn imported_record(
                 export["steps"].as_array_mut().ok_or(UNKNOWN)?.retain(|step| {
                     step["timestamp"].as_str().and_then(cf_harness::record::iso_ms).is_some_and(|ms| ms > after_ms)
                 });
-                serde_json::to_string(&export).map_err(|_| UNKNOWN)
+                return Ok((serde_json::to_string(&export).map_err(|_| UNKNOWN)?, false));
             }
         }
+        Ok(since.text())
     };
-    filtered().map(|text| (text, false)).map_err(|why| crate::history::Unread::Why(why.into()))
+    filtered().map_err(|why| crate::history::Unread::Why(why.into()))
 }
 
 pub(super) fn member_record(
@@ -772,7 +862,71 @@ pub(super) fn member_record(
         .session_boundary(member_id, harness.id(), name)
         .map_err(|_| crate::history::Unread::Why(CHANGED.into()))?
     {
-        Some(session) => imported_record(&session, harness, place),
+        Some(session) => record_since_import(&session, harness, place, most),
         None => crate::history::record_text(harness, place, name, most),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compressed(text: &str) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// A log cut short where the cap is would be kept as one of that length, and what is private after
+    /// it told as said since the import.
+    #[test]
+    fn a_compressed_log_past_the_cap_is_refused_and_never_taken_to_end_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = cf_base::paths::canonical(tmp.path()).unwrap().join("rollout.jsonl.zst");
+        let text = "one line of it\n".repeat(10_000);
+        let len = text.len() as u64;
+        // The cap is on all of its frames together.
+        fs::write(&log, [compressed(&text[..90_000]), compressed(&text[90_000..])].concat()).unwrap();
+        let within = |most| open_log_within(&log, most).unwrap();
+        let (_, hash) = digest(text.as_bytes()).unwrap();
+
+        assert_eq!(digest(within(len)), Ok((len, hash.clone())));
+        assert_eq!(verify_prefix(&mut within(len), len, &hash), Ok(()));
+        for most in [len - 1, 1, 0] {
+            assert_eq!(digest(within(most)), Err(LIMIT), "{most}");
+            assert_eq!(verify_prefix(&mut within(most), len, &hash), Err(LIMIT), "{most}");
+        }
+    }
+
+    /// Codex compresses a log, or puts it back, in the middle of a look at it.
+    #[test]
+    fn a_log_swapped_for_its_other_form_between_two_looks_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = cf_base::paths::canonical(tmp.path()).unwrap().join("rollout.jsonl");
+        let packed = plain.with_added_extension("zst");
+        let put = |form: &Path| fs::write(form, if form == plain { b"said".to_vec() } else { compressed("said") });
+        for (from, to) in [(&plain, &packed), (&packed, &plain)] {
+            for swapped_after in 0..3 {
+                put(from).unwrap();
+                let _ = fs::remove_file(to);
+                let looks = std::cell::Cell::new(0);
+                let swap = || {
+                    put(to).unwrap();
+                    fs::remove_file(from).unwrap();
+                };
+                let found = either(from, |log| {
+                    if looks.replace(looks.get() + 1) == swapped_after {
+                        swap();
+                    }
+                    open_log(log)
+                });
+                let mut text = String::new();
+                found.unwrap().read_to_string(&mut text).unwrap();
+                assert_eq!(text, "said", "{from:?} swapped after {swapped_after} looks");
+            }
+        }
+        for form in [&plain, &packed] {
+            let _ = fs::remove_file(form);
+        }
+        assert_eq!(open_either(&plain).err(), Some(ABSENT));
+        assert_eq!(is_file(&plain), Err(ABSENT), "gone is not the same as no file");
     }
 }

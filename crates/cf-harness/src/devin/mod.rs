@@ -5,7 +5,8 @@
 //! the `cf4` command. Its role is told by a hook, in a config of the launch's own ([`config`]).
 //! Where there is none, it reads its role with its first inbox. A Chief or Counsel is then started
 //! on that read as its initial prompt: Devin 3000.18.2 runs it before anything typed meanwhile,
-//! with `--resume` too, and stays open after it.
+//! and stays open after it. A session imported from outside the board is not started without that
+//! hook: the host refuses a launch of one that is not briefed.
 //!
 //! Its conversation is kept by its export. Devin names each session itself and hands the name
 //! to no command; with `--export <file>` it writes the conversation it is in to that file,
@@ -180,10 +181,9 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-- <the board's request to read the role>",
-        why: "for the Chief and Counsel whose role no hook tells, in a conversation that is new or \
-              was imported: Devin's initial prompt, run before anything typed meanwhile. Not where \
-              the team member's own arguments hold a prompt: the board then types the request once \
-              Devin is idle",
+        why: "for the Chief and Counsel whose role no hook tells, in a new conversation: Devin's \
+              initial prompt, run before anything typed meanwhile. Not where the team member's own \
+              arguments hold a prompt: the board then types the request once Devin is idle",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
     Flag {
@@ -402,6 +402,10 @@ impl Harness for Devin {
             None => (Vec::new(), false),
         };
         args.extend(own_args);
+        // Not briefed: the person's config cannot be carried, or the role's answer is past what a
+        // hook may give (16,000 bytes, `session_role::ANSWER_MOST`). A role that grows past that while
+        // the terminal runs is not given cut: its hook then gives a short pointer to where the agent
+        // reads it (`session_role::answer_to`).
         let own_prompt = member.args.iter().any(|arg| arg == "--")
             || crate::any_option(member.args, &["-p", "--print", "--prompt-file"]);
         if let Some(line) = member.role_boot.filter(|_| !briefed && !own_prompt) {
@@ -800,6 +804,32 @@ mod tests {
         let spec = launch_own(crate::OwnSettings::Read("not json"), &own);
         assert!(!spec.briefed && spec.files.is_empty());
         assert_eq!(spec.args[spec.args.len() - own.len()..], own);
+    }
+
+    /// The host starts no imported session on a launch that is not briefed, and tells the person the
+    /// harness's own reason where there is one.
+    #[test]
+    fn a_session_taken_up_says_when_no_hook_can_tell_its_role_and_is_given_no_prompt_unasked() {
+        use crate::OwnSettings::{Read, Unread};
+        let (short, long) = ("You are the Chief.", "x".repeat(crate::session_role::ANSWER_MOST));
+        for (own_settings, role_brief, briefed, warned) in [
+            (Read("{}"), short, true, false),
+            (Read(r#"{"mcpServers":{"mine":{}}}"#), short, false, true),
+            (Read("not json"), short, false, true),
+            (Unread, short, false, true),
+            (Read("{}"), &*long, false, false),
+        ] {
+            let member = crate::MemberLaunch {
+                conversation: Some(crate::Conversation::TakeUp { name: "quiet-heron" }),
+                own_settings,
+                role_brief,
+                ..crate::tests::member_launch(&[], false)
+            };
+            let spec = Devin.launch(&member);
+            assert_eq!((spec.briefed, Devin.launch_warning(&member).is_some()), (briefed, warned), "{own_settings:?}");
+            assert!(spec.args.windows(2).any(|pair| pair == ["--resume", "quiet-heron"]));
+            assert!(!spec.args.iter().any(|arg| arg == "--"), "{:?}", spec.args);
+        }
     }
 
     #[test]

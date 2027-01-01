@@ -7,7 +7,7 @@
 //! reasoning is told where its harness wrote it readably, and its tool calls when they are asked
 //! for (`--tools`); what a tool gave back, never. What was said is told as it was said.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
@@ -222,38 +222,90 @@ fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
 }
 
 fn read_end_zst(file: std::fs::File, most: u64) -> Result<(String, bool), String> {
-    let cap = usize::try_from(most).unwrap_or(usize::MAX);
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file))
+    let record = Decompressed::of(std::io::BufReader::new(file))
         .map_err(|e| format!("its compressed record could not be read: {e}"))?;
-    let mut tail = std::collections::VecDeque::new();
-    let mut buf = [0u8; 8192];
-    let mut total: u64 = 0;
-    loop {
-        let n = decoder.read(&mut buf).map_err(|e| format!("its compressed record could not be read: {e}"))?;
-        if n == 0 {
-            break;
+    let mut tail = Tail::of(most);
+    let total = std::io::copy(&mut record.take(ZST_DECOMPRESS_MOST + 1), &mut tail)
+        .map_err(|e| format!("its compressed record could not be read: {e}"))?;
+    if total > ZST_DECOMPRESS_MOST {
+        return Err("its compressed record is larger than the read limit".to_owned());
+    }
+    Ok(tail.text())
+}
+
+/// What a compressed record holds, each of its frames in turn. Zstandard lets a file be several, and
+/// `ruzstd`'s own reader ends with the first: what follows would go unread, and nobody told.
+pub(crate) struct Decompressed<R> {
+    from: R,
+    frame: ruzstd::decoding::FrameDecoder,
+}
+
+impl<R: BufRead> Decompressed<R> {
+    pub(crate) fn of(from: R) -> std::io::Result<Self> {
+        let mut record = Self { from, frame: ruzstd::decoding::FrameDecoder::new() };
+        if !record.next_frame()? {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        total = total.saturating_add(n as u64);
-        if total > ZST_DECOMPRESS_MOST {
-            return Err("its compressed record is larger than the read limit".to_owned());
+        Ok(record)
+    }
+
+    /// Begins the next frame. False at the end of the file; anything else there but a frame is an error.
+    fn next_frame(&mut self) -> std::io::Result<bool> {
+        if self.from.fill_buf()?.is_empty() {
+            return Ok(false);
         }
-        if cap == 0 {
-            continue;
-        }
-        let slice = &buf[..n];
-        if slice.len() >= cap {
-            tail.clear();
-            tail.extend(&slice[slice.len() - cap..]);
-        } else {
-            let overflow = (tail.len() + slice.len()).saturating_sub(cap);
-            if overflow > 0 {
-                tail.drain(..overflow);
+        self.frame.init(&mut self.from).map_err(std::io::Error::other)?;
+        Ok(true)
+    }
+}
+
+impl<R: BufRead> Read for Decompressed<R> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        use ruzstd::decoding::BlockDecodingStrategy::UptoBlocks;
+        loop {
+            while self.frame.can_collect() == 0 && !self.frame.is_finished() {
+                self.frame.decode_blocks(&mut self.from, UptoBlocks(1)).map_err(std::io::Error::other)?;
             }
-            tail.extend(slice);
+            let read = self.frame.read(into)?;
+            if read > 0 || into.is_empty() || !self.next_frame()? {
+                return Ok(read);
+            }
         }
     }
-    let bytes: Vec<u8> = tail.into_iter().collect();
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), total > most))
+}
+
+/// The last bytes of all that is written to it: a record is read through it a piece at a time,
+/// however long it is.
+pub(crate) struct Tail {
+    most: usize,
+    kept: std::collections::VecDeque<u8>,
+    cut: bool,
+}
+
+impl Tail {
+    pub(crate) fn of(most: u64) -> Self {
+        Self { most: usize::try_from(most).unwrap_or(usize::MAX), kept: Default::default(), cut: false }
+    }
+
+    /// What it kept, with whether anything before that was left out.
+    pub(crate) fn text(self) -> (String, bool) {
+        (String::from_utf8_lossy(&Vec::from(self.kept)).into_owned(), self.cut)
+    }
+}
+
+impl std::io::Write for Tail {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let fits = &bytes[bytes.len().saturating_sub(self.most)..];
+        let over = (self.kept.len() + fits.len()).saturating_sub(self.most);
+        self.cut |= over > 0 || fits.len() < bytes.len();
+        self.kept.drain(..over);
+        self.kept.extend(fits);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Why a record was not read.
@@ -1642,6 +1694,67 @@ mod tests {
         frame.extend_from_slice(&header.to_le_bytes()[..3]);
         frame.extend_from_slice(payload);
         frame
+    }
+
+    #[test]
+    fn a_tail_keeps_the_last_bytes_written_to_it_in_pieces_of_any_length() {
+        use std::io::Write as _;
+        for (pieces, kept) in [
+            (&["abc", "d"][..], ("abcd", false)),
+            (&["abc", "de"], ("bcde", true)),
+            (&["abcdefg"], ("defg", true)),
+            (&["abcd", "efghij", "k"], ("hijk", true)),
+            (&[], ("", false)),
+        ] {
+            let mut tail = Tail::of(4);
+            for piece in pieces {
+                tail.write_all(piece.as_bytes()).unwrap();
+            }
+            assert_eq!(tail.text(), (kept.0.to_owned(), kept.1), "{pieces:?}");
+        }
+    }
+
+    /// A record is read to the end of its file, whatever number of frames it was written in. What is no
+    /// whole frame is an error, and never the record's end.
+    #[test]
+    fn a_compressed_record_is_read_whole_through_each_of_its_frames() {
+        let frame = |text: &str| {
+            ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("rollout.jsonl.zst");
+        let read = |bytes: &[u8], most| {
+            std::fs::write(&record, bytes).unwrap();
+            read_end(&record, most)
+        };
+        let long = "a long line\n".repeat(20_000);
+        let whole = [frame("first\n"), frame(""), frame(&long), frame("last\n")].concat();
+        assert_eq!(read(&whole, 1024 * 1024), Ok((format!("first\n{long}last\n"), false)));
+        assert_eq!(read(&whole, 5), Ok(("last\n".to_owned(), true)));
+        for broken in [&[][..], &whole[..whole.len() - 1], &[&*whole, b"x"].concat(), &[&*whole, b"no frame"].concat()]
+        {
+            let why = read(broken, 1024 * 1024).unwrap_err();
+            assert!(why.starts_with("its compressed record could not be read"), "{why}");
+        }
+    }
+
+    /// Where a tail begins is a byte count, which may fall inside a character: that one is lost, and
+    /// nothing after it. One that only came in two pieces is whole.
+    #[test]
+    fn a_tail_cut_inside_a_character_still_reads() {
+        use std::io::Write as _;
+        for (most, kept) in [
+            (9, ("aé✓bcd", false)),
+            (8, ("é✓bcd", true)),
+            (7, ("\u{fffd}✓bcd", true)),
+            (5, ("\u{fffd}\u{fffd}bcd", true)),
+        ] {
+            let mut tail = Tail::of(most);
+            for byte in "aé✓bcd".as_bytes() {
+                tail.write_all(&[*byte]).unwrap();
+            }
+            assert_eq!(tail.text(), (kept.0.to_owned(), kept.1), "{most}");
+        }
     }
 
     #[test]
