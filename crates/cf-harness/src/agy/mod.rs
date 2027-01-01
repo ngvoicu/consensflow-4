@@ -62,8 +62,9 @@ const FLAGS: &[Flag] = &[
               (`scripts/live/check-agy-hooks.py`, 2026-12-23). Neither hook asks the board \
               anything between turns, so an idle member stays idle. News past what a hook may \
               print (16,000 bytes) is not \
-              printed, and on Windows no hooks are written where the cf4 command's path holds `\"` \
-              or `%`: the team is then told with the next inbox read, and a 404 ends the turn",
+              printed, and on Windows hooks that run cf4 are omitted where its path holds `\"` \
+              or `%`: the team is then told with the next inbox read, and a 404 ends the turn. \
+              For everyone except the Chief, a separate PreToolUse hook denies ask_question",
     },
     Flag {
         flag: "--dangerously-skip-permissions",
@@ -500,6 +501,20 @@ fn rule_text(cwd: &std::path::Path, role_brief: &str) -> String {
 /// How long agy lets each of the board's hooks run, in seconds (matches ConsensFlow 3).
 const HOOK_SECONDS: u32 = 10;
 
+/// The matcher identifies the tool, so the hook needs neither the event nor a script file.
+fn deny_ask_hook_command(windows: bool) -> String {
+    let reason = "Do not use ask_question in this terminal; use the board or reply in plain text.";
+    if windows {
+        // Avoid nested double quotes when the whole command is passed as one argument to cmd.exe /c.
+        format!(
+            "powershell.exe -NoProfile -NonInteractive -Command \
+             $reply=[ordered]@{{decision='deny';reason='{reason}'}}; ConvertTo-Json -Compress -InputObject $reply"
+        )
+    } else {
+        format!(r#"printf '%s\n' '{{"decision":"deny","reason":"{reason}"}}'"#)
+    }
+}
+
 /// Reason returned by Antigravity's launch-scoped `PreToolUse` deny hook when Browser Use is
 /// managed by ConsensFlow (`eval-bcu-06.md` §2.3).
 pub const DENY_BROWSER_HOOK_REASON: &str = "Browser Use is managed by ConsensFlow on this host.";
@@ -847,15 +862,16 @@ exit 0
 /// `--quiet` on `SessionStart` tells the board agy's `conversation_id` at launch and again on `/new`.
 /// The first `PreInvocation` of each turn repeats it with `--turn` for standing seats or `--quiet`
 /// for kept task conversations. `--mid-turn` marks the first call even without `--quiet` and asks
-/// what waits on later calls ([`hook::of_turns`]). With `deny_browser_cmd`, adds a
-/// `PreToolUse` deny group matching `invoke_subagent` (`BCU-07`). Never writes to `~/.gemini` or the
-/// project's own `.agents`.
+/// what waits on later calls ([`hook::of_turns`]). Separate `PreToolUse` groups guard
+/// `invoke_subagent` for managed browsing and `ask_question` for everyone except the Chief.
+/// Never writes to `~/.gemini` or the project's own `.agents`.
 fn hooks_json(member: &MemberLaunch<'_>, windows: bool, deny_browser_cmd: Option<&str>) -> Option<String> {
     let syntax = if windows { Syntax::Cmd } else { Syntax::Posix };
     let quiet = (member.conversation.is_some() || member.pre_turn).then_some(Asked::Quiet);
     let turns = hook::of_turns(member).iter().map(|&(_, asked)| asked);
     let before_a_model_call = quiet.filter(|_| !member.pre_turn).into_iter().chain(turns);
     let mut hooks = serde_json::Map::new();
+    let handler = |command: &str| serde_json::json!({ "type": "command", "command": command, "timeout": HOOK_SECONDS });
     // agy's own hooks guide: each of these events takes its handlers in a flat list.
     for (event, asked) in [
         ("Stop", vec![Asked::Stop]),
@@ -865,20 +881,22 @@ fn hooks_json(member: &MemberLaunch<'_>, windows: bool, deny_browser_cmd: Option
         let handlers: Vec<_> = asked
             .into_iter()
             .filter_map(|asked| syntax.command(member.cf4, asked))
-            .map(|command| serde_json::json!({ "type": "command", "command": command, "timeout": HOOK_SECONDS }))
+            .map(|command| handler(&command))
             .collect();
         if !handlers.is_empty() {
             hooks.insert(event.to_owned(), handlers.into());
         }
     }
-    if let Some(deny_cmd) = deny_browser_cmd {
-        hooks.insert(
-            "PreToolUse".to_owned(),
-            serde_json::json!([{
-                "matcher": "invoke_subagent",
-                "hooks": [{ "type": "command", "command": deny_cmd, "timeout": HOOK_SECONDS }],
-            }]),
-        );
+    let group = |matcher: &str, command: &str| serde_json::json!({ "matcher": matcher, "hooks": [handler(command)] });
+    let mut groups = Vec::new();
+    if let Some(command) = deny_browser_cmd {
+        groups.push(group("invoke_subagent", command));
+    }
+    if member.board_only_ask {
+        groups.push(group("^ask_question$", &deny_ask_hook_command(windows)));
+    }
+    if !groups.is_empty() {
+        hooks.insert("PreToolUse".to_owned(), groups.into());
     }
     if hooks.is_empty() {
         return None;
@@ -1648,6 +1666,36 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
     }
 
     #[test]
+    fn board_only_ask_denies_ask_question_with_or_without_the_browser_guard() {
+        use cf_proto::MemberRole::{Chief, Counsel, Worker};
+
+        let ask = serde_json::json!({
+            "matcher": "^ask_question$",
+            "hooks": [{ "type": "command", "command": deny_ask_hook_command(cfg!(windows)), "timeout": 10 }],
+        });
+        for role in [Chief, Counsel, Worker] {
+            let member = MemberLaunch {
+                pre_turn: role.outlives_tasks(),
+                ..crate::tests::member_launch(&[], role.asks_on_board_only())
+            };
+            for browser in [false, true] {
+                let mut caps = crate::capabilities::LaunchCapabilities::default();
+                caps.agy.deny_browser_subagent = browser;
+                let spec = Agy.launch_with_capabilities(&member, &caps);
+                let hooks = hooks_of(&spec);
+                let groups = hooks["consensflow"]["PreToolUse"].as_array().map(Vec::as_slice).unwrap_or_default();
+                assert_eq!(groups.len(), usize::from(browser) + usize::from(role != Chief), "{role:?}");
+                if browser {
+                    assert_eq!(groups[0]["matcher"], "invoke_subagent");
+                }
+                if role != Chief {
+                    assert_eq!(groups.last(), Some(&ask));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn deny_browser_subagent_merges_pre_tool_use_hook_with_stop_and_turn_hooks() {
         let mut caps = crate::capabilities::LaunchCapabilities::default();
         caps.agy.deny_browser_subagent = true;
@@ -1681,6 +1729,42 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "hook must exit 0 cleanly: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn powershell() -> Option<&'static str> {
+        if cfg!(windows) {
+            Some("powershell.exe")
+        } else {
+            cf_process::Program::new("pwsh").arg("-Version").output().ok().map(|_| "pwsh")
+        }
+    }
+
+    #[test]
+    fn ask_question_hook_prints_a_deny_decision() {
+        use cf_process::Program;
+
+        let check = |program: Program| {
+            let out = run_deny_hook(&program, "{}");
+            let reply: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "decision": "deny",
+                    "reason": "Do not use ask_question in this terminal; use the board or reply in plain text.",
+                })
+            );
+        };
+        #[cfg(unix)]
+        check(Program::new("/bin/sh").arg("-c").arg(deny_ask_hook_command(false)));
+
+        let command = deny_ask_hook_command(true);
+        #[cfg(windows)]
+        check(Program::new("cmd.exe").args(["/d", "/c", &command]));
+        #[cfg(not(windows))]
+        if let Some(shell) = powershell() {
+            let args = command.strip_prefix("powershell.exe ").unwrap();
+            check(Program::new(shell).args(args.split_whitespace()));
+        }
     }
 
     fn check_deny_hook(runtime: &str, program: cf_process::Program) {
@@ -1843,10 +1927,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
 
     #[test]
     fn deny_browser_hook_checks_antigravity_events_with_powershell() {
-        let shell = if cfg!(windows) { "powershell.exe" } else { "pwsh" };
-        if !cfg!(windows) && cf_process::Program::new(shell).arg("-Version").output().is_err() {
-            return;
-        }
+        let Some(shell) = powershell() else { return };
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join(deny_browser_hook_filename(true));
         std::fs::write(&script, deny_browser_hook_script(true)).unwrap();

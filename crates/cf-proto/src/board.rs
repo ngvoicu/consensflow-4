@@ -104,9 +104,10 @@ impl MemberRole {
         matches!(self, Self::Chief)
     }
 
-    /// Only the Chief and Counsel can ask the person directly in their terminal.
+    /// Only the Chief may use native question tools. Withhold them from task takers and all
+    /// Counsels, including the Consensus Coordinator, to keep unattended terminals and rounds moving.
     pub const fn asks_on_board_only(self) -> bool {
-        self.takes_tasks()
+        !matches!(self, Self::Chief)
     }
 
     /// Whether this member is the person's read-only advisor (`@counsel`).

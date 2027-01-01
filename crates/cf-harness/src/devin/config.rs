@@ -1,5 +1,5 @@
 //! Devin's config for one launch: a copy of the person's `config.json` with the board's hooks and
-//! without those of Devin's own tools the board's stand in for.
+//! the tools disabled for this member.
 //!
 //! Devin takes a hook, or a tool switched off, for one run only from a `--config` that stands in
 //! place of the person's. The copy may hold what they sign in with: it is the launch's alone, its
@@ -21,6 +21,9 @@ const BROWSER_TOOLS: [&str; 3] = ["browser_preview", "close_browser_preview", "b
 
 /// Devin's own tool for the desktop, which Computer Use stands in for where it is ConsensFlow's.
 const COMPUTER_TOOLS: [&str; 1] = ["computer"];
+
+/// Only the Chief may ask the person a question in the terminal.
+const ASK_TOOLS: [&str; 1] = ["ask_user_question"];
 
 /// The events the board has a hook for in some launch.
 const HOOKED: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "PostCompaction"];
@@ -55,14 +58,17 @@ pub(super) struct Own {
     pub briefed: bool,
 }
 
-/// Devin's own tools that a launch with `caps` switches off.
-pub(super) fn tools_off(caps: &LaunchCapabilities) -> Vec<&'static str> {
+/// Devin's own tools switched off for this launch.
+pub(super) fn tools_off(caps: &LaunchCapabilities, board_only_ask: bool) -> Vec<&'static str> {
     let mut off = Vec::new();
     if caps.browser_effective == HarnessEffectiveIntegration::ConsensFlow {
         off.extend(BROWSER_TOOLS);
     }
     if caps.computer_effective == HarnessEffectiveIntegration::ConsensFlow {
         off.extend(COMPUTER_TOOLS);
+    }
+    if board_only_ask {
+        off.extend(ASK_TOOLS);
     }
     off
 }

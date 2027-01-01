@@ -25,10 +25,10 @@ const FLAGS: &[Flag] = &[
     Flag { flag: "--session-id <id>", why: "start on the name the board assigned" },
     Flag { flag: "--resume <id>", why: "take up this member's previous session" },
     Flag { flag: "--rules <brief>", why: "give each new session the role brief and the member's own rules" },
-    Flag { flag: "--no-plan", why: "keep unattended tasks out of plan review" },
+    Flag { flag: "--no-plan", why: "keep Counsels and task takers out of plan review" },
     Flag {
         flag: "--disallowed-tools AskQuestion,SwitchMode,CreatePlan",
-        why: "keep questions on the board and tasks out of plan mode",
+        why: "withhold native questions and plan mode from everyone except the Chief",
     },
     Flag { flag: "--deny MCPTool(<server>__*)", why: "exclude competing browser tools for this launch" },
     Flag { flag: "TERM_PROGRAM=ConsensFlow4", why: "identify the terminal to Grok" },
@@ -239,7 +239,7 @@ impl Harness for Grok {
         let own = self.own_pick(member.args);
         let (their_rules, mut own_args) = pick::take_out(&flags, &flags.merged, &self.drop_fixed(&own.rest));
         // Also remove a dangling --cwd and the attached -pPROMPT spelling.
-        // On tasks we supply --no-plan once, even if the member included it.
+        // For Counsels and task takers we supply --no-plan once, even if the member included it.
         // Grok rejects --no-memory together with its legacy --experimental-memory.
         let mut options = true;
         own_args.retain(|arg| {
@@ -452,21 +452,23 @@ mod tests {
 
     #[test]
     fn new_and_resumed_sessions_carry_the_plugin_rules_and_launch_only_picks() {
+        use cf_proto::MemberRole::{Chief, Counsel, Worker};
+
         let args =
             ["--rules", "first", "--rules=second", "--trust", "--permission-mode=plan", "--verbose"].map(str::to_owned);
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         for (conversation, flag) in
             [(Conversation::New { name }, "--session-id"), (Conversation::TakeUp { name }, "--resume")]
         {
-            for (pre_turn, folder) in [(true, "standing"), (false, "task")] {
+            for (role, folder) in [(Chief, "standing"), (Counsel, "standing"), (Worker, "task")] {
                 let member = MemberLaunch {
                     conversation: Some(conversation),
                     model: Some("example"),
                     effort: Some("high"),
-                    pre_turn,
+                    pre_turn: role.outlives_tasks(),
                     role_brief: "role",
                     role_boot: Some("Read your role."),
-                    ..member_launch(&args, !pre_turn)
+                    ..member_launch(&args, role.asks_on_board_only())
                 };
                 let spec = Grok.launch(&member);
                 let plugin = std::path::Path::new("/launch").join(".grok").join(folder);
@@ -483,7 +485,7 @@ mod tests {
                     "role\n\nfirst\n\nsecond",
                     "--no-memory",
                 ];
-                if !pre_turn {
+                if role != Chief {
                     expected.extend(["--no-plan", "--disallowed-tools", "AskQuestion,SwitchMode,CreatePlan"]);
                 }
                 expected.push("--verbose");

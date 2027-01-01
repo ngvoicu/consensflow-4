@@ -233,6 +233,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
                 assert_eq!(tools.contains(&tool), role.coordinates(), "{case}: {tool}");
             }
             assert_eq!(tools.contains(&"task_finish"), role.takes_tasks(), "{case}");
+            assert_eq!(tools.contains(&"ask"), !role.is_counsel(), "{case}");
             for tool in ["inbox_read", "role_read", "say", "task_show"] {
                 assert!(tools.contains(&tool), "{case}: {tool}");
             }
@@ -240,6 +241,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
             assert_eq!(tools.contains(&"consensus_close"), member == BriefRole::ConsensusCoordinator, "{case}");
 
             // 3. Launch invariants for native executable vs Windows `.cmd`/`.bat` batch shim.
+            assert_eq!(role.asks_on_board_only(), !matches!(role, MemberRole::Chief), "{case}");
             for via_batch_shim in [false, true] {
                 let launch_dir = tmp.path().join(format!("{id}-{name}-{via_batch_shim}"));
                 let agent_env = vec![

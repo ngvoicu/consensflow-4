@@ -59,7 +59,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c tools.experimental_request_user_input.enabled=false",
-        why: "withholds the question tool for task takers, after their own settings",
+        why: "withholds the question tool from everyone except the Chief, after the member's own settings",
     },
     Flag {
         flag: "-c projects={\"<the project's folder>\"={trust_level=\"trusted\"}}",

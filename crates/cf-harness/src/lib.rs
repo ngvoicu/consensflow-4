@@ -284,8 +284,8 @@ pub struct MemberLaunch<'a> {
     /// What the agent is told about its place on the board, added to the harness's own
     /// instructions for this launch.
     pub role_brief: &'a str,
-    /// Whether this member must ask its delegator on the board. Where the harness supports
-    /// it, withhold native question tools for this launch.
+    /// Withhold native question tools for everyone except the Chief. Only task takers
+    /// are directed to ask their delegator on the board.
     pub board_only_ask: bool,
     /// Leave native memory to the harness only on opted-in hosts and never on blind tasks.
     pub native_memory_enabled: bool,

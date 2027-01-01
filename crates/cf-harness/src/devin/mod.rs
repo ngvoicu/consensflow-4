@@ -172,12 +172,14 @@ const FLAGS: &[Flag] = &[
               the team member's role, one the Chief and Counsel what changed of the team as a turn \
               starts, one the board that a session of theirs was compacted (its next turn then tells \
               the whole team, and to read the role), and one says how many messages wait after a tool call. \
+              It disables ask_user_question for everyone except the Chief. \
               Where Browser Use is ConsensFlow's, it switches off Devin's browser_preview, \
               close_browser_preview and browser_tab tools too, and where Computer Use is, its \
               computer tool. The person's own file is never written, and a team member's own --config \
-              is the one copied. Not where that file cannot be read, or still holds MCP servers, \
-              which Devin moves to its mcp_config.json as it starts on it: the role is then read with \
-              the first inbox, and both are Devin's own",
+              is the one copied. If that file cannot be read or still holds MCP servers, Devin \
+              uses the original config and moves any servers to mcp_config.json. The role is then \
+              read with the first inbox. Devin keeps its own browser and computer tools, and \
+              ask_user_question stays enabled even for Counsels and task takers",
     },
     Flag {
         flag: "-- <the board's request to read the role>",
@@ -243,10 +245,16 @@ impl Harness for Devin {
 
     fn launch_warning(&self, member: &MemberLaunch<'_>) -> Option<String> {
         (!config::can_be_carried(member.own_settings)).then(|| {
-            crate::without_hooks(
+            let warning = crate::without_hooks(
                 "Devin's config.json could not be copied for it: it cannot be read, or still holds MCP servers. Start \
                  Devin once by itself, which moves them, or correct the file. Then restart this terminal.",
-            )
+            );
+            // An import that cannot start keeps only the reason after the inbox notice.
+            if member.board_only_ask {
+                format!("Devin's native ask_user_question tool stays enabled until you fix the config and restart. {warning}")
+            } else {
+                warning
+            }
         })
     }
     fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
@@ -392,7 +400,8 @@ impl Harness for Devin {
         if conversation == crate::Named::FromItsRecord {
             own_args = crate::pick::take_out(&flags, &OWN_EXPORT, &own_args).1;
         }
-        let (files, briefed) = match config::of_launch(member, cfg!(windows), &config::tools_off(caps)) {
+        let tools_off = config::tools_off(caps, member.board_only_ask);
+        let (files, briefed) = match config::of_launch(member, cfg!(windows), &tools_off) {
             Some(own) => {
                 own_args = crate::pick::take_out(&flags, &OWN_CONFIG, &own_args).1;
                 let file = config::copy_in(member.launch_dir);
@@ -833,21 +842,47 @@ mod tests {
     }
 
     #[test]
-    fn devins_own_tools_are_off_only_where_consensflows_stand_in_for_them() {
+    fn board_only_ask_warns_when_devin_cannot_disable_native_questions() {
+        use crate::OwnSettings::{Read, Unread};
+
+        for board_only_ask in [false, true] {
+            let mut member = crate::tests::member_launch(&[], board_only_ask);
+            assert_eq!(Devin.launch_warning(&member), None);
+            for settings in [Unread, Read("not json"), Read(r#"{"mcpServers":{"mine":{}}}"#)] {
+                member.own_settings = settings;
+                let warning = Devin.launch_warning(&member).unwrap();
+                assert_eq!(warning.contains("ask_user_question"), board_only_ask, "{warning}");
+            }
+        }
+    }
+
+    #[test]
+    fn board_only_ask_and_managed_tools_merge_with_devins_disabled_tools_once() {
         use cf_proto::HarnessEffectiveIntegration::{ConsensFlow, Native};
+        use serde_json::json;
+
         let pages = ["browser_preview", "close_browser_preview", "browser_tab"];
-        for (browser_effective, computer_effective, off) in [
-            (ConsensFlow, ConsensFlow, serde_json::json!([pages[0], pages[1], pages[2], "computer"])),
-            (ConsensFlow, Native, serde_json::json!(pages)),
-            (Native, ConsensFlow, serde_json::json!(["computer"])),
-            (Native, Native, serde_json::Value::Null),
+        let theirs = r#"{"disabled_tools":["webfetch","ask_user_question"]}"#;
+        for (browser_effective, computer_effective, board_only_ask, settings, off) in [
+            (Native, Native, false, "{}", Value::Null),
+            (Native, Native, true, "{}", json!(["ask_user_question"])),
+            (ConsensFlow, Native, false, "{}", json!(pages)),
+            (Native, ConsensFlow, false, "{}", json!(["computer"])),
+            (ConsensFlow, ConsensFlow, false, "{}", json!([pages[0], pages[1], pages[2], "computer"])),
+            (
+                ConsensFlow,
+                ConsensFlow,
+                true,
+                theirs,
+                json!(["webfetch", "ask_user_question", pages[0], pages[1], pages[2], "computer"]),
+            ),
         ] {
             let caps =
                 crate::capabilities::LaunchCapabilities { browser_effective, computer_effective, ..Default::default() };
-            let mut member = crate::tests::member_launch(&[], false);
-            member.own_settings = crate::OwnSettings::Read("{}");
+            let mut member = crate::tests::member_launch(&[], board_only_ask);
+            member.own_settings = crate::OwnSettings::Read(settings);
             let spec = Devin.launch_with_capabilities(&member, &caps);
-            let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+            let config: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
             assert_eq!(config["disabled_tools"], off);
         }
     }

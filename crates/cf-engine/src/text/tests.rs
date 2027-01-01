@@ -668,15 +668,13 @@ fn expected_ask(channel: Channel) -> &'static str {
 }
 
 #[test]
-fn only_task_takers_must_ask_on_the_board() {
+fn only_task_takers_are_told_to_ask_on_the_board() {
     for (role, channel, brief) in every_brief() {
-        let board_only = MemberRole::TAKING.contains(&role);
-        assert_eq!(role.asks_on_board_only(), board_only, "{role:?}");
         let ask = expected_ask(channel);
         let when = "When blocked or in need of a decision";
         let blocked = format!("\n- {when}, {ask} and end your turn.\n");
-        assert_eq!(brief.matches(&blocked).count(), usize::from(board_only), "{role:?}/{channel:?}:\n{brief}");
-        // No blanket ban on the harness's own questions or messages to the user.
+        assert_eq!(brief.matches(&blocked).count(), usize::from(role.takes_tasks()), "{role:?}/{channel:?}:\n{brief}");
+        // Native tools are controlled at launch, without adding a rule to the brief.
         assert!(!brief.contains("Never use your harness's own question"), "{role:?}/{channel:?}:\n{brief}");
     }
 }
@@ -1665,7 +1663,7 @@ fn approved_previews_follow_the_assembled_briefs_line_for_line() {
                 assert!(text.lines().any(|own| own == line), "{role:?} preview lacks {line:?}:\n{text}");
             }
         }
-        assert_eq!(text.contains(NEUTRAL_ASK), role.asks_on_board_only(), "{role:?}:\n{text}");
+        assert_eq!(text.contains(NEUTRAL_ASK), role.takes_tasks(), "{role:?}:\n{text}");
         for (channel, board) in [(Channel::Cli, "`cf4 board`"), (Channel::Mcp, "`board_show`")] {
             let text = text
                 .replace("`board_show` / `cf4 board`", board)

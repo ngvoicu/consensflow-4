@@ -434,7 +434,7 @@ async fn a_codex_log_there_in_both_forms_is_imported_only_where_they_hold_the_sa
     put(&long, &long);
     let chief = continuing(&rt, &project, "codex", ID);
     let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
-    assert_eq!(session.locator.as_deref(), plain.to_str());
+    assert_eq!(session.locator.as_deref(), cf_base::paths::canonical(&plain).unwrap().to_str());
     let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
     for gone in [None, Some(&plain), Some(&packed)] {
         put(&long, &long);

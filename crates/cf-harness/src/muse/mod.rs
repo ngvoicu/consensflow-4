@@ -48,10 +48,7 @@ const FLAGS: &[Flag] = &[
         why: "on Muse Code 1.5.5 or later, skip the first-run colour picker, which reports idle \
               and takes the board's first Enter. Set for this launch only, without saving a theme",
     },
-    Flag {
-        flag: "--disable-request-user-input",
-        why: "withholds native questions for task takers, who ask on the board",
-    },
+    Flag { flag: "--disable-request-user-input", why: "withholds native questions from everyone except the Chief" },
     Flag {
         flag: "-c managed_hooks_path=\"<its launch folder>/muse-hooks.json\"",
         why: "the board's hooks for this run, which Muse Code runs beside the person's own and puts \

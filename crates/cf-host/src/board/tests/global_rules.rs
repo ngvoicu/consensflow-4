@@ -591,7 +591,7 @@ async fn blind_task_launch_and_live_briefs_hide_only_denied_commands() {
 }
 
 #[tokio::test]
-async fn launches_require_board_questions_for_task_takers_only() {
+async fn launches_allow_native_questions_only_for_the_chief() {
     let tmp = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let rt =
@@ -602,9 +602,9 @@ async fn launches_require_board_questions_for_task_takers_only() {
         let key = if role.takes_tasks() { routed_task_on(&rt, &p, &member) } else { PaneKey::own(member.id) };
         rt.start_pane(&member, key);
         let (brief, board_only_ask) = seen.lock().unwrap().pop().expect("harness launch");
-        assert_eq!(board_only_ask, role.takes_tasks(), "{role:?}");
-        assert_eq!(brief.contains("When blocked or "), board_only_ask, "{role:?}");
-        assert!(!brief.contains("nobody answers in this terminal"), "{role:?}: no blanket ban on native questions");
+        assert_eq!(board_only_ask, !matches!(role, MemberRole::Chief), "{role:?}");
+        assert_eq!(brief.contains("When blocked or "), role.takes_tasks(), "{role:?}");
+        assert!(!brief.contains("nobody answers in this terminal"), "{role:?}: keep tool policy out of the brief");
     }
 }
 

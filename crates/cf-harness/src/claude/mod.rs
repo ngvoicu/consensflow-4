@@ -33,7 +33,7 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--disallowedTools AskUserQuestion",
-        why: "withholds the question tool for task takers, who ask on the board",
+        why: "withholds the question tool from everyone except the Chief",
     },
     Flag {
         flag: "--append-system-prompt-file <launch folder>/role.md",
