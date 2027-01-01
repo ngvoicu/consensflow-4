@@ -442,7 +442,7 @@ impl BoardRuntime {
 
     /// Takes the run `(pane_id, run_gen)` of `key`'s out of the member's hands, to be ended
     /// ([`Self::end_lost_link`]) and then started again on the same task and conversation
-    /// ([`Self::start_for`]). Only while its board link is lost still, and everything it must
+    /// ([`Self::start_for_at`]). Only while its board link is lost still, and everything it must
     /// cross nothing of is looked at here, with the person's input to it and the board's turn
     /// both held: nothing comes between the look and the taking. Its one start again for this
     /// incident is spent by this, whatever comes of it. `now` may be a little behind: that only
@@ -602,7 +602,7 @@ impl BoardRuntime {
 
     /// Ends a terminal left in its error that the person's Try again, or a new message after it,
     /// asked for ([`Self::quota_recoveries_due`]), so that the next pass starts it again on its
-    /// conversation ([`Self::start_for`]) and it reads what waits for it; a worker cut off in
+    /// conversation ([`Self::start_for_at`]) and it reads what waits for it; a worker cut off in
     /// the middle of its task, with nothing to read there, is written one line about it
     /// (`Board::started_again`) once its terminal's end is proven. Its run is taken as any
     /// protected stop's (T-700): under the board's turn and its input's gate, only while
@@ -684,7 +684,7 @@ impl BoardRuntime {
 
     /// Ends the run [`Self::take_to_start_again`] took, with neither the board's turn nor the
     /// person's input held meanwhile, and has the next pass start its terminal again
-    /// ([`Self::start_for`]): only where its own end is confirmed and proven, and it may still be
+    /// ([`Self::start_for_at`]): only where its own end is confirmed and proven, and it may still be
     /// started. Says whether it is.
     pub(super) fn end_to_start_again(&self, run: &cf_ledger::StopRun) -> bool {
         let ledger = self.board.ledger();
@@ -945,6 +945,10 @@ impl BoardRuntime {
 
     /// [`Self::deliver`], with everything judged as of `now`.
     pub(super) fn deliver_at(self: &Arc<Self>, now: UptimeMs) {
+        self.deliver_with(now, || {});
+    }
+
+    pub(super) fn deliver_with(self: &Arc<Self>, now: UptimeMs, before_unread: impl FnOnce()) {
         // A lost link can already be due when this wait expires. Both recovery and
         // deferred changes must see the pane at rest on this same pass.
         for live in self.slots().values_mut().filter_map(|slot| slot.live.as_mut()) {
@@ -979,12 +983,17 @@ impl BoardRuntime {
             recovering.insert(key);
             self.end_off_the_pass(key, move |me| me.end_to_start_again(&run));
         }
+        let start = |key| {
+            if !self.waits_to_start(key, now) {
+                self.start_for_at(key, now);
+            }
+        };
         // One whose end was just confirmed: whether it is started is decided now, also where
         // nothing waits for it any more.
         let owed: Vec<PaneKey> =
             self.slots().iter().filter(|(_, slot)| slot.link_start_owed).map(|(key, _)| *key).collect();
         for key in owed {
-            self.start_for(key);
+            start(key);
         }
         // A terminal of a task its member no longer holds (accepted, or given to another by a
         // path that did not end it) is ended, and forgotten.
@@ -999,8 +1008,9 @@ impl BoardRuntime {
             .map(|(key, _)| *key)
             .collect();
         for key in again {
-            if !self.project_of_member(key.member).is_some_and(|project| project.archived) {
-                self.start_as_new(key);
+            let archived = self.project_of_member(key.member).is_some_and(|project| project.archived);
+            if !archived && !self.waits_to_start(key, now) {
+                self.start_as_new_at(key, now);
             }
         }
         // A Switch that waits for its Chief's or Counsel's turn to end.
@@ -1020,6 +1030,7 @@ impl BoardRuntime {
         for member_id in changed {
             self.change_at_rest(member_id);
         }
+        before_unread();
         let Ok(members) = self.board.ledger().members_with_unread() else {
             return;
         };
@@ -1031,12 +1042,13 @@ impl BoardRuntime {
                 if recovering.contains(&key) || self.next_unread(key).is_none() || self.task_awaits_recovery(key) {
                     continue;
                 }
-                let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
+                let (has_pane, start_as_new) =
+                    self.slots().get(&key).map_or((false, false), |slot| (slot.live.is_some(), slot.start_as_new));
                 self.more_may_have_arrived(key);
                 if has_pane {
                     self.step(key);
-                } else {
-                    self.start_for(key);
+                } else if !start_as_new {
+                    start(key);
                 }
                 self.tell_of_what_did_not_arrive(key);
             }

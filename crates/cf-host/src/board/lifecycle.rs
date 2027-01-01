@@ -591,7 +591,7 @@ impl BoardRuntime {
     /// lets that terminal be started again, and what was kept for it until then (the record of its
     /// program, its input's gate) goes with it. One not confirmed keeps it held, and one of any
     /// other run changes nothing. Where the board had ended it for its lost board link, and that
-    /// incident is still open, the next pass decides on its one start ([`Self::start_for`]).
+    /// incident is still open, the next pass decides on its one start ([`Self::start_for_at`]).
     ///
     /// It only ever lifts a hold that was set under the board's turn, so a caller that does not
     /// hold the turn is safe too.
@@ -2137,10 +2137,19 @@ impl BoardRuntime {
         self.announce(key.member);
     }
 
+    #[cfg(test)]
     pub(super) fn start_as_new(self: &Arc<Self>, key: PaneKey) {
+        self.start_as_new_at(key, self.uptime_ms());
+    }
+
+    pub(super) fn start_as_new_at(self: &Arc<Self>, key: PaneKey, now: UptimeMs) {
         // Not waited for: whoever holds the turn may be changing this member, and the next
         // pass comes in a moment.
         let Some(_turn) = self.turn_if_free() else { return };
+        // A manual start may have come between the pass's first look and this turn.
+        if self.waits_to_start(key, now) {
+            return;
+        }
         if key.task.is_none() && !matches!(self.board.ledger().switch_of(key.member), Ok(None)) {
             return;
         }
@@ -2165,6 +2174,11 @@ impl BoardRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn start_for(self: &Arc<Self>, key: PaneKey) {
+        self.start_for_at(key, self.uptime_ms());
+    }
+
     /// Starts a terminal that has something to read and no pane running. This is a change of
     /// the board, made with the board's turn held from the look to the terminal being the
     /// member's: a task is never accepted in between. Leftover cleanup runs before taking
@@ -2174,7 +2188,18 @@ impl BoardRuntime {
     /// just confirmed ([`TerminalSlot::link_start_owed`]) and everything that let it be ended is
     /// looked at again and still holds. If anything does not, that start is not made later
     /// either: it is the person's.
-    pub(super) fn start_for(self: &Arc<Self>, key: PaneKey) {
+    pub(super) fn start_for_at(self: &Arc<Self>, key: PaneKey, now: UptimeMs) {
+        self.start_for_with_cleanup(key, now, || self.see_to_what_was_left(key.member).unwrap_or_default());
+    }
+
+    pub(super) fn start_for_with_cleanup(
+        self: &Arc<Self>,
+        key: PaneKey,
+        now: UptimeMs,
+        cleanup: impl FnOnce() -> SeenTo,
+    ) {
+        // Only start_as_new_at may retry a failed resume, even when there is unread mail.
+        let needs_fresh_start = || self.slots().get(&key).is_some_and(|slot| slot.start_as_new);
         let can_start = || -> Option<(Member, Option<i64>)> {
             let recovery = {
                 let slots = self.slots();
@@ -2205,6 +2230,9 @@ impl BoardRuntime {
         // stalls concurrent board calls (`ARCH-09`).
         let recovery = {
             let Some(_turn) = self.turn_if_free() else { return };
+            if needs_fresh_start() {
+                return;
+            }
             let Some((_, recovery)) = can_start() else {
                 self.slots().get_mut(&key).and_then(TerminalSlot::decide_restart);
                 return;
@@ -2212,18 +2240,24 @@ impl BoardRuntime {
             recovery
         };
         // Clean up leftovers and check record existence OUTSIDE `self.turn` (`ARCH-09`, rules T1–T5).
-        let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
+        let seen_to = cleanup();
         let pre_conv = self.check_conversation_off_turn(key).unwrap_or_default();
         let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Looked at again, now that nothing else changes.
-        let starts = can_start();
-        // A different run taken while we were looking gets its own decision.
-        let decision = self
-            .slots()
-            .get_mut(&key)
-            .filter(|slot| slot.restart_run() == recovery)
-            .and_then(TerminalSlot::decide_restart);
-        if let Some((member, _)) = starts.filter(|(_, current)| *current == recovery) {
+        // A manual start or failed resume during cleanup defers this start. Leave the restart
+        // owed and keep the processes cleanup ended for the next launch below.
+        let start = if needs_fresh_start() || self.waits_to_start(key, now) {
+            None
+        } else {
+            let starts = can_start();
+            // A different run taken while we were looking gets its own decision.
+            let decision = self
+                .slots()
+                .get_mut(&key)
+                .filter(|slot| slot.restart_run() == recovery)
+                .and_then(TerminalSlot::decide_restart);
+            starts.filter(|(_, current)| *current == recovery).map(|(member, _)| (member, decision))
+        };
+        if let Some((member, decision)) = start {
             let check = match (recovery, decision) {
                 (Some(_), Some(LinkRestart::Taken { prior, .. })) => self.check_restart(&member, key, prior, pre_conv),
                 (None, _) => Ok(pre_conv),

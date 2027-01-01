@@ -2,9 +2,10 @@
 //! [`StartFacts::bar`], and says as whom it asks. Nothing is read here: what the answer goes by was
 //! read by [`BoardRuntime::start_facts`](super::BoardRuntime::start_facts).
 //!
-//! What is no bar to a start is not here: a quota threshold holds back new work alone, which is for
-//! the engine's routing to say; what a running terminal waits for is its telling's (`Hold`); and
-//! whether there is anything to start it for is the asker's to know.
+//! Routing applies quota thresholds to new work. A running terminal's telling owns its `Hold`.
+//! The caller decides whether there is work to start it for. Only the delivery loop defers starts
+//! while another terminal comes up ([`waits_to_start`](super::BoardRuntime::waits_to_start)), so
+//! the person's Start and Resume stay immediate.
 
 /// All that may hold one terminal back, read at one moment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

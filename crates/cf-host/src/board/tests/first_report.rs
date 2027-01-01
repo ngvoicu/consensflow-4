@@ -30,6 +30,10 @@ struct Mute {
     as_codex: bool,
     /// It names its session itself, and writes it down where Codex does.
     names_itself: bool,
+    /// Pace starts as for Claude Code.
+    starts_alone: bool,
+    /// One action during an off-turn conversation lookup.
+    on_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The conversation each launch took up.
     took_up: Mutex<Vec<Option<String>>>,
     /// The line each launch was given for what waits.
@@ -54,6 +58,22 @@ impl Harness for Mute {
 
     fn board_link(&self) -> bool {
         self.as_codex
+    }
+
+    fn starts_alone(&self) -> bool {
+        self.starts_alone
+    }
+
+    fn record_at(
+        &self,
+        place: &cf_harness::record::RecordPlace<'_>,
+        name: &str,
+    ) -> Result<cf_harness::record::RecordAt, String> {
+        let action = self.on_lookup.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+        MockHarness("mute").record_at(place, name)
     }
 
     fn session_scan(&self) -> Option<cf_harness::scan::SessionScan> {
@@ -103,7 +123,7 @@ struct Silent {
     harness: Arc<Mute>,
     project: cf_ledger::Project,
     key: PaneKey,
-    _tmp: tempfile::TempDir,
+    tmp: Arc<tempfile::TempDir>,
 }
 
 impl Silent {
@@ -146,14 +166,33 @@ impl Silent {
             rt.board.ledger().task_set_given_by(key.task.unwrap(), Some(chief.id)).unwrap();
             key
         };
-        Self { rt, harness, project, key, _tmp: tmp }
+        Self { rt, harness, project, key, tmp: Arc::new(tmp) }
+    }
+
+    /// The Chief of another project of the same host, on the same harness, with nothing started in it.
+    fn beside(&self) -> Self {
+        let project = project_of(&self.rt, self.tmp.path(), "q");
+        let seat = member_on(&self.rt, &project, "seat", MemberRole::Chief, "mute", None);
+        let (rt, harness) = (Arc::clone(&self.rt), Arc::clone(&self.harness));
+        Self { rt, harness, project, key: PaneKey::own(seat.id), tmp: Arc::clone(&self.tmp) }
     }
 
     fn start_with_nothing_to_read(&self) {
         self.person(BoardCall::MemberStart { name: "seat".into() });
+        self.mark_all_read();
+    }
+
+    fn mark_all_read(&self) {
         for waiting in self.rt.board.ledger().unread_for_member(self.key.member).unwrap() {
             self.rt.board.ledger().mark_read(&[waiting.id], 1).unwrap();
         }
+    }
+
+    fn schedule_retry_now(&self) {
+        let ledger = self.rt.board.ledger();
+        proven_stop(ledger, self.key);
+        let block = block_on(ledger, self.key);
+        ledger.member_retry_schedule(block.key(), cf_ledger::RetryWhen::At(NOW)).unwrap();
     }
 
     async fn asks(&self) {
@@ -197,7 +236,7 @@ impl Silent {
 
     #[track_caller]
     fn person(&self, call: BoardCall) -> BoardReply {
-        self.rt.handle(None, Some("p"), None, None, call).unwrap()
+        self.rt.handle(None, Some(&self.project.slug), None, None, call).unwrap()
     }
 
     /// A call from its own terminal.
@@ -649,7 +688,7 @@ async fn the_session_of_one_that_names_it_itself_is_looked_for_once() {
             live.launched_at_ms = launched;
         });
         s.rt.write_person_input(s.pane().pane_id(), b"hello\r").unwrap();
-        sessions::codex_thread_proof::write_rollout(s._tmp.path(), "scanned", &s.project.dir, r#","source":"cli""#);
+        sessions::codex_thread_proof::write_rollout(s.tmp.path(), "scanned", &s.project.dir, r#","source":"cli""#);
         if waits {
             s.mail();
         }
@@ -1144,7 +1183,7 @@ async fn a_prompts_hook_heard_before_its_turns_report_proves_the_conversation() 
         s.reports("idle").await;
         let _link = s.links();
         let root = r#","source":"cli""#;
-        sessions::codex_thread_proof::write_rollout(s._tmp.path(), "root-1", &s.project.dir, root);
+        sessions::codex_thread_proof::write_rollout(s.tmp.path(), "root-1", &s.project.dir, root);
         let hook = || {
             let call = starts.map_or(BoardCall::Started, |starts| BoardCall::TeamNews {
                 told: None,
@@ -1176,4 +1215,288 @@ async fn a_prompts_hook_heard_before_its_turns_report_proves_the_conversation() 
         s.until("its conversation written down", |s| s.conversation().as_deref() == Some("root-1")).await;
         assert!(proven().1, "{starts:?}");
     }
+}
+
+/// Two seats of one host, each with a message waiting and no terminal.
+fn two_waiting(starts_alone: bool) -> (Silent, Silent) {
+    let first = Silent::seated(MemberRole::Chief, Mute { starts_alone, ..Mute::default() });
+    let second = first.beside();
+    for seat in [&first, &second] {
+        seat.mail();
+    }
+    (first, second)
+}
+
+/// The same, once a pass has started the first of them.
+async fn one_coming_up() -> (Silent, Silent) {
+    let (first, second) = two_waiting(true);
+    first.with_the_turn(|| first.rt.deliver());
+    first.asks().await;
+    (first, second)
+}
+
+/// Any report releases the next start, even in another project. Waiting out the deadline is harmless.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_starts_alone_waits_until_the_one_before_it_reports_or_ten_seconds() {
+    for state in ["idle", "working", "blocked", "clear"] {
+        let (first, next) = one_coming_up().await;
+        let at = first.start() + 1;
+        next.pass_at(at);
+        assert_eq!(next.running(), None, "{state}");
+        first.reports(state).await;
+        next.pass_at(at);
+        assert!(next.running().is_some(), "{state}");
+    }
+
+    let (first, next) = one_coming_up().await;
+    let opens = first.start() + 10_000;
+    assert_eq!(first.sleeps(first.start()), Some(10_000));
+    next.pass_at(opens - 1);
+    assert_eq!((next.running(), next.sleeps(opens - 1)), (None, Some(1)));
+    assert_eq!((next.told(), next.rt.slots()[&next.key].failed_starts), (vec![], 0));
+    assert!(!next.rt.slots()[&next.key].unreported_restart_spent);
+    assert_eq!(next.shown_held(Viewer::Person).0.as_deref(), Some(Hold::NoPane.reason()));
+    next.pass_at(opens);
+    assert!(next.running().is_some());
+    // The original terminal still has a minute from its query to report.
+    let after_both = next.start() + 10_000;
+    assert_eq!(first.sleeps(after_both), Some(first.asked() + 60_000 - after_both));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn those_that_do_not_start_alone_are_started_together() {
+    let (first, next) = two_waiting(false);
+    first.pass_at(first.rt.uptime_ms().as_u64());
+    assert!(first.running().is_some() && next.running().is_some());
+}
+
+/// A manual start in another project can publish a terminal while cleanup has the turn free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_start_during_cleanup_defers_the_restart_and_keeps_its_process_notes() {
+    let (waiting, manual) = two_waiting(true);
+    let (rt, key) = (&waiting.rt, waiting.key);
+    let prior = rt.previous_conversation(key);
+    let incident = LinkIncident { relaunched: true, ..LinkIncident::new(text::BoardLinkNotice::Lost, rt.wall_now()) };
+    rt.slots().insert(
+        key,
+        TerminalSlot {
+            link_incident: Some(incident),
+            link_start_owed: true,
+            link_restart: Some(lifecycle::LinkRestart::Taken { run_gen: 1, prior }),
+            ..Default::default()
+        },
+    );
+    let now = rt.uptime_ms();
+    assert!(!rt.waits_to_start(key, now));
+    rt.start_for_with_cleanup(key, now, || {
+        assert!(rt.turn.try_lock().is_ok());
+        manual.start_with_nothing_to_read();
+        assert!(rt.waits_to_start(key, now));
+        SeenTo { ended: vec!["node (12)".into()], ..Default::default() }
+    });
+    assert_eq!((waiting.running(), waiting.starts().len()), (None, 1));
+    {
+        let slots = rt.slots();
+        assert!(slots[&key].link_start_owed);
+        assert_eq!(slots[&key].ended_before, ["node (12)"]);
+    }
+    manual.asks().await;
+    manual.reports("idle").await;
+    waiting.pass_at(now.as_u64());
+    assert_eq!(waiting.starts().len(), 2);
+    assert!(!rt.slots()[&key].link_start_owed);
+    waiting.asks().await;
+    waiting.reports("idle").await;
+    assert!(format!("{:?}", waiting.calls(BoardCall::Inbox)).contains("node (12)"));
+}
+
+/// A quota retry checks its saved conversation before it claims the schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_start_during_lookup_leaves_the_scheduled_retry_due() {
+    let (waiting, manual) = two_waiting(true);
+    let (rt, key) = (&waiting.rt, waiting.key);
+    let ledger = rt.board.ledger();
+    ledger.conversation_set(key.member, key.task, "mute", KEPT, 1).unwrap();
+    waiting.schedule_retry_now();
+    let manual = Arc::new(manual);
+    let other = Arc::clone(&manual);
+    *waiting.harness.on_lookup.lock().unwrap() = Some(Box::new(move || {
+        assert!(other.rt.turn.try_lock().is_ok());
+        other.start_with_nothing_to_read();
+    }));
+    waiting.with_the_turn(|| rt.run_due_retries());
+    assert_eq!((waiting.running(), waiting.starts().len()), (None, 1));
+    assert_eq!(ledger.member_retries_scheduled().unwrap().len(), 1);
+    manual.asks().await;
+    manual.reports("idle").await;
+    waiting.with_the_turn(|| rt.run_due_retries());
+    assert_eq!(waiting.starts(), [None, Some(KEPT.to_owned())]);
+    assert!(ledger.member_retries_scheduled().unwrap().is_empty());
+}
+
+/// A failed `--after` resume leaves its predecessor available to ordinary conversation lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_before_unread_delivery_cannot_resume_a_failed_predecessor() {
+    let worker = Silent::seated(MemberRole::Worker, Mute { starts_alone: true, ..Mute::default() });
+    let (rt, key) = (&worker.rt, worker.key);
+    let ledger = rt.board.ledger();
+    let previous = ledger.task_add(worker.project.id, "Earlier", "Decide.", 1).unwrap();
+    ledger.conversation_set(key.member, Some(previous.id), "mute", KEPT, 1).unwrap();
+    ledger.conversation_archive_for_task(previous.id, 2, false).unwrap();
+    ledger.task_set_continue_from(key.task.unwrap(), Some(previous.id)).unwrap();
+    worker.mail();
+    rt.start_for(key);
+    worker.asks().await;
+    assert_eq!(worker.starts(), [Some(KEPT.to_owned())]);
+    let blocker = worker.beside();
+    blocker.start_with_nothing_to_read();
+    blocker.asks().await;
+    worker.pane().write_input(b"\n\x04").unwrap();
+    worker.until("fresh start owed", |s| s.rt.slots()[&key].start_as_new).await;
+    assert!(
+        matches!(rt.check_conversation_off_turn(key), Some(lifecycle::ConvCheck::Checked(name, true)) if name == KEPT)
+    );
+    let now = rt.uptime_ms();
+    rt.deliver_with(now, || {
+        assert!(rt.slots()[&key].start_as_new);
+        assert!(rt.next_unread(key).is_some());
+        assert!(rt.waits_to_start(key, now));
+        rt.reported(blocker.key, &blocker.running().unwrap(), Some((ProgramState::Idle, None)));
+        assert!(!rt.waits_to_start(key, now));
+    });
+    assert_eq!(worker.running(), None);
+    rt.start_for(key);
+    assert!(rt.slots()[&key].start_as_new);
+    worker.pass_at(now.as_u64());
+    assert!(worker.running().is_some());
+    assert_eq!(worker.starts(), [Some(KEPT.to_owned()), None, None]);
+}
+
+/// A fresh conversation after a failed resume is still owed even with no mail to start it for.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_as_new_waits_for_a_report_an_exit_or_ten_seconds_then_starts_once() {
+    for release in ["report", "exit", "timeout"] {
+        let first = Silent::started(MemberRole::Chief, Mute { starts_alone: true, ..Mute::default() }).await;
+        let next = first.beside();
+        next.rt.slots().entry(next.key).or_default().start_as_new = true;
+        let start = first.start();
+        for at in [start, start + 9_999] {
+            next.pass_at(at);
+            // A manual start could have arrived after the delivery loop's first check.
+            next.rt.start_as_new_at(next.key, UptimeMs::from_raw(at));
+            assert!(next.rt.slots()[&next.key].start_as_new, "{release}");
+            assert_eq!((next.running(), next.starts().len()), (None, 1), "{release}");
+        }
+
+        let mut at = start + 9_999;
+        match release {
+            "report" => first.reports("idle").await,
+            "exit" => first.ends_by_itself().await,
+            _ => at += 1,
+        }
+        next.pass_at(at);
+        assert!(next.running().is_some(), "{release}");
+        assert!(!next.rt.slots()[&next.key].start_as_new, "{release}");
+        next.pass_at(at + 1);
+        assert_eq!(next.starts(), [None, None], "{release}");
+    }
+}
+
+/// A report or exit alone wakes the running host well before its ten-second deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_or_the_end_of_the_one_before_it_wakes_the_host_for_the_next() {
+    for ends in [false, true] {
+        let (first, next) = two_waiting(true);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let looping = tokio::spawn(Arc::clone(&first.rt).run(stopped));
+        first.until("the first", |s| s.running().is_some()).await;
+        first.asks().await;
+        // It is not started again once it ends.
+        first.mark_all_read();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(next.running(), None, "{ends}");
+        let since = Instant::now();
+        first.pane().write_input(if ends { b"\n\x04" } else { b"\nidle\n" }).unwrap();
+        next.until("the next", |s| s.running().is_some()).await;
+        assert!(since.elapsed() < Duration::from_secs(5), "{ends}: {:?}", since.elapsed());
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+    }
+}
+
+/// Both manual starts run at once. If both lose status, they restart one at a time without alerts.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_that_lost_their_status_together_are_started_again_one_by_one() {
+    let (first, next) = two_waiting(true);
+    for seat in [&first, &next] {
+        seat.person(BoardCall::MemberStart { name: "seat".into() });
+        assert!(!seat.rt.slots()[&seat.key].unreported_restart_spent);
+    }
+    first.asks().await;
+    next.asks().await;
+    let (was, next_was) = (first.pane(), next.pane());
+    first.pass_at(first.asked().max(next.asked()) + 60_000);
+    // The end of each is confirmed on its own: the next pass may start either.
+    let ended = |seat: &Silent| {
+        let slots = seat.rt.slots();
+        slots[&seat.key].live.is_none() && slots[&seat.key].start_blocked().is_none()
+    };
+    first.until("both ended", |_| ended(&first) && ended(&next)).await;
+
+    assert!(!was.snapshot().alive && !next_was.snapshot().alive);
+    let both_spent = || {
+        let slots = first.rt.slots();
+        slots[&first.key].unreported_restart_spent && slots[&next.key].unreported_restart_spent
+    };
+    assert!(both_spent());
+    first.with_the_turn(|| first.rt.deliver());
+    let (running, waiting, prior) =
+        if first.running().is_some() { (&first, &next, &next_was) } else { (&next, &first, &was) };
+    running.asks().await;
+    for _ in 0..5 {
+        first.with_the_turn(|| first.rt.deliver());
+        assert!(both_spent());
+    }
+    assert_eq!((waiting.running(), waiting.told(), first.starts().len()), (None, vec![], 3));
+    running.reports("idle").await;
+    waiting.started_again(prior).await;
+    assert!(waiting.rt.slots()[&waiting.key].unreported_restart_spent);
+    waiting.reports("idle").await;
+    for seat in [&first, &next] {
+        seat.rt.deliver();
+        assert!(format!("{:?}", seat.calls(BoardCall::Inbox)).contains("Look at this."));
+        assert_eq!(seat.told(), Vec::<String>::new());
+        assert!(!seat.rt.slots()[&seat.key].unreported_restart_spent);
+    }
+    assert_eq!(first.starts().len(), 4);
+}
+
+/// Resume starts every requested terminal immediately and returns the complete list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_project_starts_all_that_start_alone_at_once() {
+    let first = Silent::seated(MemberRole::Chief, Mute { starts_alone: true, ..Mute::default() });
+    member_on(&first.rt, &first.project, "counsel", MemberRole::Counsel, "mute", None);
+    first.person(BoardCall::ProjectClose);
+    let reply = first.person(BoardCall::ProjectResume);
+    let BoardReply::ProjectResumed { started, not_started, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!((started, not_started.len(), first.starts().len()), (vec!["seat".into(), "counsel".into()], 0, 2));
+}
+
+/// When a shared limit resets, the second retry stays due until the first reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn retries_that_fall_due_together_are_started_one_by_one() {
+    let (first, next) = two_waiting(true);
+    let ledger = first.rt.board.ledger();
+    first.schedule_retry_now();
+    next.schedule_retry_now();
+    let pass = || first.with_the_turn(|| first.rt.run_due_retries());
+    let due = || ledger.member_retries_scheduled().unwrap().len();
+    pass();
+    first.asks().await;
+    pass();
+    assert_eq!((next.running(), due()), (None, 1));
+    first.reports("idle").await;
+    pass();
+    assert!(next.running().is_some());
+    assert_eq!(due(), 0);
 }

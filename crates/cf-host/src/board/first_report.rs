@@ -9,6 +9,10 @@
 //! So a terminal that asked, that nobody used and that something waits for is started again, once.
 //! Every other one is left running, and whoever answers for it is told.
 //!
+//! Concurrent Claude Code starts can cause that stall. The delivery loop paces starts and restarts
+//! across projects until the previous terminal reports, exits or reaches the startup deadline
+//! ([`BoardRuntime::waits_to_start`]).
+//!
 //! Such a terminal is judged by what is known of it, never by [`Hold::Starting`], which Codex's
 //! first turn shows too, and never by what its agent or its hooks do, which say nothing of its
 //! prompt.
@@ -18,6 +22,8 @@ use super::*;
 /// How long the first report is waited for once its harness has asked: healthy starts were seen to
 /// read the answer up to 21 s late.
 const REPORTS_WITHIN_MS: u64 = 60_000;
+/// The latest observed Claude Code query came 7.6 s after launch. Allow another 2 s for its answer.
+const COMES_UP_WITHIN_MS: u64 = 10_000;
 /// How long a harness that has not asked is waited for. It may wait to be signed in, or have been
 /// told not to report.
 const ASKS_WITHIN_MS: u64 = 180_000;
@@ -60,6 +66,11 @@ pub(super) enum Judged {
 }
 
 impl Unreported {
+    /// When a harness that [starts alone](Harness::starts_alone) stops holding up the next start.
+    fn comes_up_by(&self) -> UptimeMs {
+        self.started.saturating_add_ms(COMES_UP_WITHIN_MS)
+    }
+
     /// When its first report is overdue.
     fn due(&self) -> UptimeMs {
         match self.asked {
@@ -140,9 +151,31 @@ impl BoardRuntime {
         })
     }
 
-    /// When a pass is next to look whether `live`'s first report is overdue.
+    /// Wake for the next start as well as for the first report's own deadline.
     pub(super) fn next_first_report_look(&self, live: &LivePane, now: UptimeMs) -> Option<UptimeMs> {
-        self.unreported(live)?.next_look(now)
+        let unreported = self.unreported(live)?;
+        let by = unreported.comes_up_by();
+        if by > now && self.starts_alone(&live.started_on.0) {
+            return Some(by);
+        }
+        unreported.next_look(now)
+    }
+
+    /// Defer a board start while another terminal on this host is coming up. A report, exit or
+    /// deadline wakes the loop. The person's starts are immediate and can also make the board wait.
+    pub(super) fn waits_to_start(&self, key: PaneKey, now: UptimeMs) -> bool {
+        self.member_running(key).is_some_and(|member| self.starts_alone(&member.harness))
+            && self
+                .slots()
+                .values()
+                .filter_map(|slot| slot.live.as_ref())
+                .filter(|live| self.starts_alone(&live.started_on.0))
+                .filter_map(|live| self.unreported(live))
+                .any(|unreported| now < unreported.comes_up_by())
+    }
+
+    fn starts_alone(&self, harness: &str) -> bool {
+        self.harnesses.get(harness).is_some_and(|harness| harness.starts_alone())
     }
 
     /// Notes that `call` came from the terminal that runs with `pass`: something there uses the

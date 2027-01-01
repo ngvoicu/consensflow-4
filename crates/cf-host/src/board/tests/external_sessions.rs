@@ -225,8 +225,10 @@ fn reopened(rt: &Arc<BoardRuntime>, project: &cf_ledger::Project, member: &Membe
 
 /// Makes `file` longer by more than the board ever reads of a record, as one line.
 fn grow_past_the_cap(file: &Path) {
-    let mut file = fs::OpenOptions::new().append(true).open(file).unwrap();
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = fs::OpenOptions::new().write(true).open(file).unwrap();
     file.set_len(file.metadata().unwrap().len() + crate::said::COPY_MOST + 1024 * 1024).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
     writeln!(file).unwrap();
 }
 

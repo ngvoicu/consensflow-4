@@ -448,6 +448,12 @@ impl Harness for Claude {
         FLAGS
     }
 
+    /// Claude Code asks once at startup whether the terminal takes status reports. Concurrent
+    /// starts in a large folder can stall it past the 2 s timeout (`anthropics/claude-code#110826`).
+    fn starts_alone(&self) -> bool {
+        true
+    }
+
     fn global_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
         let dir = env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| env.profile_or_home().join(".claude"));
         Some(dir.join("settings.json"))

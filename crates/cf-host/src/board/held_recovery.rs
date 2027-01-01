@@ -204,8 +204,16 @@ impl BoardRuntime {
                 break;
             }
             let Ok(Some(key)) = self.retry_candidate(&block) else { continue };
+            // Leave this retry due so the next pass can claim it.
+            if self.waits_to_start(key, self.uptime_ms()) {
+                continue;
+            }
             let checked = self.check_conversation_off_turn(key);
             let Some(_turn) = self.turn_if_free() else { break };
+            // A manual start could have taken the turn during the record lookup.
+            if self.waits_to_start(key, self.uptime_ms()) {
+                continue;
+            }
             match self.claim_if_eligible(&block, RetryTrigger::Scheduled) {
                 Ok(Some(attempt)) => self.launch_retry(attempt, checked),
                 Ok(None) | Err(BoardError::Ledger(LedgerError::StaleBlock)) => (),

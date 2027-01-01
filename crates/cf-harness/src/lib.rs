@@ -761,6 +761,11 @@ pub trait Harness: Send + Sync {
     fn working_line_is_title(&self) -> bool {
         false
     }
+    /// Whether the board should wait for this harness's first status report before starting
+    /// another of its terminals. Concurrent starts can prevent status reporting for a whole run.
+    fn starts_alone(&self) -> bool {
+        false
+    }
     /// How the harness's models are read, with no model turn. None where the adapter reads
     /// none.
     fn model_read(&self, _place: &models::ReadPlace<'_>) -> Option<models::ModelRead> {
@@ -1526,6 +1531,13 @@ mod tests {
     fn only_agys_working_line_is_its_title() {
         for harness in all() {
             assert_eq!(harness.working_line_is_title(), harness.id() == "agy", "{}", harness.id());
+        }
+    }
+
+    #[test]
+    fn only_claude_code_starts_alone() {
+        for harness in all() {
+            assert_eq!(harness.starts_alone(), harness.id() == "claude", "{}", harness.id());
         }
     }
 
