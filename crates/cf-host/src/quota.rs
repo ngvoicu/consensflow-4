@@ -3134,6 +3134,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"bucket_id":
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         let profile = rt.configure_claude_quota(&mut spec, &dir, layers);
         rt.quota.register_launch(PaneKey::own(member.id), member, &own, profile);

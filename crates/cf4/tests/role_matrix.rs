@@ -265,6 +265,7 @@ fn harness_role_launch_matrix_with_and_without_batch_shim() {
                     pre_turn: role.outlives_tasks(),
                     native_memory_enabled: false,
                     role_boot: None,
+                    waiting: None,
                 };
                 let spec = harness.launch(&req);
                 assert!(!spec.env.iter().any(|(k, _)| k == "CF4_BRIEF"), "{case}: dead CF4_BRIEF is set");

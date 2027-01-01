@@ -3076,6 +3076,16 @@ impl BoardRuntime {
         let standing_terminal = member.standing() && key.task.is_none();
         let role_untold = kept.is_none() || imported.is_some();
         let role_boot = (standing_terminal && role_untold).then(|| text::role_boot(supports_mcp));
+        let reminder_standing = ledger
+            .reminder_of(member.id, key.task)
+            .map_err(|e| format!("failed to check standing reminder: {e}"))?
+            .is_some();
+        // Nothing holds its line back but what would hold back one typed there: a reminder not
+        // answered yet, or its member at work in another of its terminals.
+        let waiting = (!reminder_standing && matches!(self.sibling_owns_turn(key), Ok(false)))
+            .then(|| self.next_unread(key))
+            .flatten()
+            .map(|_| text::pointer(supports_mcp));
         // Asked of the very program the launch starts, and only where its adapter wants to know.
         let version = || {
             let program = pre_resolved.as_ref()?.as_ref().ok()?;
@@ -3109,6 +3119,7 @@ impl BoardRuntime {
             // before each turn, where its harness has a hook for it (`BCC-05`).
             pre_turn: standing_terminal,
             role_boot,
+            waiting,
         };
         let mut spec = harness.launch_on_installed(&launch, &cap_plan.launch, &version, &accepts);
         let launch_warning = harness.launch_warning(&launch);
@@ -3161,7 +3172,7 @@ impl BoardRuntime {
             }
         }
 
-        let boot_launched = role_boot.is_some_and(|line| spec.starts_on(line));
+        let starts_on_a_line = [role_boot, waiting].into_iter().flatten().any(|line| spec.starts_on(line));
         let config = pane_config_for_launch(
             program.to_string_lossy().into_owned(),
             cwd.to_string_lossy().into_owned(),
@@ -3309,10 +3320,6 @@ impl BoardRuntime {
         // Said on this terminal's line, which is shown from now: what of it was left alone is
         // not said again at the member's next starts while it runs.
         self.left_alone_said(member.id, &seen_to.left_alone_newly);
-        let reminder_standing = ledger
-            .reminder_of(member.id, key.task)
-            .map_err(|e| format!("failed to check standing reminder: {e}"))?
-            .is_some();
         // Started: its slot holds the folder until the pane is put in it, in the same lock
         // ([`Self::start_pane_with`]), and its recorded capabilities stay live with the pane.
         launching.started();
@@ -3338,7 +3345,7 @@ impl BoardRuntime {
         if expected_resume_id.is_some() {
             telling = telling.waiting_for_its_session(self.uptime_ms().as_u64());
         }
-        if boot_launched {
+        if starts_on_a_line {
             telling.role_boot_launched(self.uptime_ms().as_u64());
         } else if standing_terminal && !spec.briefed && (took_up.is_none() || imported.is_some()) {
             telling.ask_for_role_boot();

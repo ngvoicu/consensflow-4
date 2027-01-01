@@ -96,17 +96,16 @@ fn what_comes_after_two_dashes_is_read_or_refused_and_never_dropped() {
     // A harness's hook is never an error.
     assert!(matches!(parsed(&["session-role", "/x", "--", "y"]).unwrap().command, Command::SessionRole { .. }));
     let hook = |args: &[&str]| match parsed(args).unwrap().command {
-        Command::SessionRole { role, mode, payload } => (role, mode, payload),
+        Command::SessionRole { role, mode } => (role, mode),
         other => panic!("{other:?}"),
     };
-    assert_eq!(hook(&["session-role", "/r.md"]), (Some(PathBuf::from("/r.md")), SessionRoleMode::Role, None));
-    assert_eq!(hook(&["session-role", "--quiet"]), (None, SessionRoleMode::Quiet, None));
-    assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn, None));
-    assert_eq!(hook(&["session-role", "--mid-turn"]), (None, SessionRoleMode::MidTurn, None));
-    assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard, None));
-    assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop, None));
-    assert_eq!(hook(&["session-role", "--permission-timeout"]), (None, SessionRoleMode::PermissionTimeout, None));
-    assert_eq!(hook(&["session-role", "--notify", "{}"]), (None, SessionRoleMode::Notify, Some("{}".to_owned())));
+    assert_eq!(hook(&["session-role", "/r.md"]), (Some(PathBuf::from("/r.md")), SessionRoleMode::Role));
+    assert_eq!(hook(&["session-role", "--quiet"]), (None, SessionRoleMode::Quiet));
+    assert_eq!(hook(&["session-role", "--turn"]), (None, SessionRoleMode::Turn));
+    assert_eq!(hook(&["session-role", "--mid-turn"]), (None, SessionRoleMode::MidTurn));
+    assert_eq!(hook(&["session-role", "--guard"]), (None, SessionRoleMode::Guard));
+    assert_eq!(hook(&["session-role", "--stop"]), (None, SessionRoleMode::Stop));
+    assert_eq!(hook(&["session-role", "--permission-timeout"]), (None, SessionRoleMode::PermissionTimeout));
 }
 
 /// `m-4335`: a project is archived and restored by name of the project alone.

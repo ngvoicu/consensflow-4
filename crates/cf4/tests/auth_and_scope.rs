@@ -5,6 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(unix)]
+#[path = "common/codex.rs"]
+mod codex;
 mod common;
 
 use common::*;
@@ -1066,8 +1069,8 @@ fn a_compacted_sessions_hook_gives_the_new_rules_and_the_team_and_never_says_to_
     }
 }
 
-/// A sub-agent of a team member (`T-1102`), on a real host, as Codex 0.177.4 names its sessions: its
-/// `notify`, its `cf4` and its call on the MCP server it shares with its parent leave the team
+/// A sub-agent of a team member (`T-1102`), on a real host, as Codex 0.180.0 names its sessions: the
+/// hook of its prompt, its `cf4` and its call on the MCP server it shares with its parent leave the team
 /// member's conversation and unread mail as they were. The parent goes on, on that same server too,
 /// and in a thread begun anew (`/new`), whose name is then kept.
 #[cfg(unix)]
@@ -1091,8 +1094,10 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
              CODEX_THREAD_ID={thread} CODEX_SESSION_ID={session};"
         )
     };
-    let notify = |thread: &str, client: &str| {
-        format!("cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"{thread}\"{client}}}';")
+    codex::prompt_taken_in(&scene.root.join("home"), &scene.project, "root-1");
+    let prompt_of = |agent: &str| {
+        let event = format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"root-1"{agent}}}"#);
+        format!("printf %s '{event}' | cf4 session-role --quiet;")
     };
     scene.member(
         "counsel1",
@@ -1100,8 +1105,8 @@ fn a_sub_agent_reaches_neither_its_team_members_inbox_nor_its_conversation() {
         &[
             &format!(
                 "unset STANDIN_SESSION CF4_SESSION_FROM; {} {} {} cf4 inbox > '{child_said}' 2>&1; echo $? > '{child_done}'",
-                notify("root-1", ",\"client\":\"codex-tui\""),
-                notify("child-1", ""),
+                prompt_of(""),
+                prompt_of(r#","agent_id":"child-1","agent_type":"default""#),
                 shell("child-1", "root-1"),
             ),
             &format!(
@@ -1147,12 +1152,18 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     let scene = Scene::bare_told_by_its_hook(Door::Command);
     let agy_event = scene.o("agy-start.json");
     let agy_child = scene.o("agy-child.json");
+    let codex_event = scene.o("codex-prompt.json");
     let muse_event = scene.o("muse-start.json");
     let stale_role = scene.o("muse-role.md");
     std::fs::write(&agy_event, r#"{"conversation_id":"agy-root-1","root_conversation_id":"agy-root-1"}"#).unwrap();
     std::fs::write(&agy_child, r#"{"conversation_id":"agy-child-2","root_conversation_id":"agy-root-1"}"#).unwrap();
     std::fs::write(&muse_event, r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"muse-sess-7"}"#)
         .unwrap();
+    // All three have Codex's door here: what a hook names there counts only with its rollout on disk.
+    let on_disk = |session: &str| codex::prompt_taken_in(&scene.root.join("home"), &scene.project, session);
+    on_disk("agy-root-1");
+    on_disk("muse-sess-7");
+    std::fs::write(&codex_event, on_disk("codex-thread-9")).unwrap();
     std::fs::write(&stale_role, "STALE ROLE").unwrap();
 
     let agy_out = scene.o("agy.out");
@@ -1174,7 +1185,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
         "counsel1",
         "counsel",
         &[&format!(
-            "unset STANDIN_SESSION; cf4 session-role --notify '{{\"type\":\"agent-turn-complete\",\"thread-id\":\"codex-thread-9\",\"client\":\"codex-tui\"}}' < /dev/null > '{codex_out}' 2> '{codex_err}'; \
+            "unset STANDIN_SESSION; cf4 session-role --quiet < '{codex_event}' > '{codex_out}' 2> '{codex_err}'; \
              echo ok > '{codex_done}'"
         )],
     );
@@ -1188,7 +1199,7 @@ fn session_role_hooks_capture_and_resume_conversations_before_any_inbox_call() {
     );
 
     scene.cf4(&["say", "chief", "Trigger agy hook."]);
-    scene.cf4_as_chief(&["say", "counsel1", "Trigger codex notify hook."]);
+    scene.cf4_as_chief(&["say", "counsel1", "Trigger codex hook."]);
     scene.cf4_as_chief(&["say", "counsel2", "Trigger muse hook."]);
 
     wait(20, "all three hooks to finish", || {

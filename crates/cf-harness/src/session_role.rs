@@ -98,7 +98,7 @@ fn field_given(object: &Value, key: &str) -> bool {
 /// Keys that may hold a root session/conversation/thread identifier in harness hook payloads,
 /// ordered from most specific (`agy`) to general (`muse`/`devin`/`codex`).
 const SESSION_ID_KEYS: &[&str] =
-    &["conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "threadId", "thread-id"];
+    &["conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "threadId"];
 
 /// Maximum length of a captured session identifier.
 pub(crate) const SESSION_ID_MAX_LEN: usize = 200;
@@ -115,12 +115,6 @@ fn object_is_helper(object: &Value) -> bool {
     // Grok Build's sub-agent events name the sub-agent's own session, and say whose they are by these
     // last two alone. An `agent_type` alone says nothing: the terminal's own agent may have one.
     if ["agent_id", "parent_session_id", "subagentType", "subagent_type"].iter().any(|key| field_given(object, key)) {
-        return true;
-    }
-    // Codex runs `notify` as a sub-agent's turn ends too, with the sub-agent's thread. It names its
-    // `client` for the terminal's own thread alone: at its start, after `/new`, `/fork` and
-    // `codex resume` (0.177.4).
-    if object.get("type").and_then(Value::as_str) == Some("agent-turn-complete") && !field_given(object, "client") {
         return true;
     }
     let root = object
@@ -375,7 +369,7 @@ pub fn permission_timeout_answer(event: &[u8], timeout_secs: u64) -> Option<Stri
 }
 
 /// Extracts the terminal's own root session/conversation/thread ID from a harness hook JSON
-/// payload (`SessionStart`, Codex `notify`, etc.), ignoring malformed payloads, oversized input,
+/// payload (`SessionStart`, `UserPromptSubmit`, etc.), ignoring malformed payloads, oversized input,
 /// invalid IDs, and helper/sub-agent events.
 pub fn session_id_of(event: &[u8]) -> Option<String> {
     let event = own_event(event)?;
@@ -1147,14 +1141,9 @@ mod tests {
                 Some("agy-3"),
             ),
             (json!({ "hook_event_name": "SessionStart", "session_id": "muse-1" }).to_string(), Some("muse-1")),
-            (
-                json!({ "type": "agent-turn-complete", "thread-id": "codex-1", "client": "codex-tui" }).to_string(),
-                Some("codex-1"),
-            ),
             (json!({ "threadId": "codex-2" }).to_string(), Some("codex-2")),
             (json!({ "thread_id": "codex-3" }).to_string(), Some("codex-3")),
             // Child/helper agents must be ignored so they never clobber the pane's root conversation.
-            (json!({ "type": "agent-turn-complete", "thread-id": "codex-child" }).to_string(), None),
             (json!({ "conversation_id": "child-1", "root_conversation_id": "root-1" }).to_string(), None),
             (json!({ "payload": { "conversationId": "child-2", "rootConversationId": "root-1" } }).to_string(), None),
             (json!({ "hook_event_name": "SessionStart", "session_id": "s-2", "agent_id": "a-1" }).to_string(), None),

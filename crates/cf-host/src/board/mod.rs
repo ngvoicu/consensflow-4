@@ -245,7 +245,7 @@ struct LivePane {
     /// meanwhile, and a late or foreign callback whose `(pane_id, run_gen, token)` differs is ignored.
     dispatch: Option<Dispatch>,
     /// Link connection id that proved this pane's live root conversation via `Proof::Call` (`CID-06`).
-    /// `None` when unproven or proven via `Proof::TurnEnd`; cleared when a new link connection
+    /// `None` when unproven or proven via `Proof::Prompt`; cleared when a new link connection
     /// becomes ready or the proof is no longer fresh.
     proof_conn: Option<u64>,
     /// Its turn just ended with its task under way, and its harness's record is being read for
@@ -591,17 +591,29 @@ impl LivePane {
         conn: Option<u64>,
     ) -> (bool, Option<SessionToKeep>) {
         let proved = self.telling.thread_proved(session, how);
-        if proved {
+        let to_keep = if proved {
             self.proof_conn = conn;
-        } else if !self.telling.thread_fresh() {
-            self.proof_conn = None;
-        }
-        let proved_at = proved.then(|| self.telling.selection());
-        let to_keep = self.finish_session_heard(session, proved_at);
+            self.finish_session_heard(session, Some(self.telling.selection()))
+        } else {
+            None
+        };
         if !self.telling.thread_fresh() {
             self.proof_conn = None;
         }
         (proved && self.telling.thread_fresh(), to_keep)
+    }
+
+    /// Of a turn that just began: the conversation a prompt's hook had named ahead of its report, where
+    /// that proves it ([`Telling::prompt_named_early`]), as [`Self::thread_proved`] has it of one in its
+    /// turn, with the selection it is proven at.
+    fn proven_as_its_turn_began(&mut self) -> Option<(String, u64, SessionToKeep)> {
+        let session = self.telling.turn_session()?.to_owned();
+        self.proof_conn = None;
+        if !self.telling.thread_fresh() {
+            return None;
+        }
+        let to_keep = self.finish_session_heard(&session, Some(self.telling.selection()))?;
+        Some((session, self.telling.selection(), to_keep))
     }
 
     /// Its harness named the session it is in (an agent's call, a hook): told to its telling.
@@ -1277,7 +1289,8 @@ struct TerminalSlot {
     link_stop_since: Option<EpochMs>,
     /// When the member's cooldown ends, by the board's clock, if it alone held up the first
     /// delivery (including its owed Enter), the recovery of a lost board link after its settle, or
-    /// the start again of a terminal whose harness never reported.
+    /// the start again of a terminal whose harness never reported, or that the person touched before
+    /// any turn.
     /// The board looks again then. Each pass finds this time anew.
     rest_until: Option<EpochMs>,
     /// That end is confirmed, and the one start it allows is still to be decided: by the next

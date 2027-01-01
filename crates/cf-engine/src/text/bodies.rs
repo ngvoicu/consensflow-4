@@ -374,6 +374,8 @@ pub(crate) fn member_child_blocked_body(
     let (on, screen) = (on_task(task), screen_command(role, name, task));
     let waits = blocked_waits_phrase(kind);
     let child = match child_label(child_id) {
+        // Codex's names for what it asks before its first prompt (0.180.0).
+        Some(label) if label.starts_with("startup/") => format!("a startup question of its harness's ({label})"),
         Some(label) => format!("a sub-agent ({label})"),
         None => "a sub-agent".to_owned(),
     };

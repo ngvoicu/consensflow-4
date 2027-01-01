@@ -20,8 +20,6 @@ pub enum SessionRoleMode {
     Role,
     /// `--quiet`: tell the host the session the hook names, and print nothing.
     Quiet,
-    /// `--notify <payload>`: as `--quiet`, its event given as an argument (Codex's `notify`).
-    Notify,
     /// `--turn`: as a turn starts, tell the host the session and print what changed of the team
     /// since the terminal was last told (`BCC-05`).
     Turn,
@@ -56,7 +54,6 @@ pub enum Command {
     SessionRole {
         role: Option<PathBuf>,
         mode: SessionRoleMode,
-        payload: Option<String>,
     },
     Board {
         watch: bool,
@@ -151,7 +148,6 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["session-role", ..] => Shape {
             switches: &[
                 "--quiet",
-                "--notify",
                 "--turn",
                 "--mid-turn",
                 "--guard",
@@ -207,9 +203,7 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         // A harness's hook is never an error, whatever it is handed.
         ["session-role", ..] => {
-            let mode = if line.switch("--notify") {
-                SessionRoleMode::Notify
-            } else if line.switch("--turn") {
+            let mode = if line.switch("--turn") {
                 SessionRoleMode::Turn
             } else if line.switch("--mid-turn") {
                 SessionRoleMode::MidTurn
@@ -228,19 +222,14 @@ pub(crate) fn parse_for(args: &[String], cwd: &Path, member: bool) -> Result<Inv
             } else {
                 SessionRoleMode::Role
             };
-            let notify = mode == SessionRoleMode::Notify;
-            let first = line.words.get(1).or_else(|| line.after.first()).cloned();
+            let role = line.words.get(1).or_else(|| line.after.first()).map(PathBuf::from);
             return Ok(Invocation {
                 socket,
                 project,
                 machine,
                 json,
                 spec_body,
-                command: Command::SessionRole {
-                    role: (!notify).then(|| first.as_ref().map(PathBuf::from)).flatten(),
-                    mode,
-                    payload: notify.then_some(first).flatten(),
-                },
+                command: Command::SessionRole { role, mode },
                 text_source: None,
             });
         }

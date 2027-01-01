@@ -322,6 +322,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         }
     }
 

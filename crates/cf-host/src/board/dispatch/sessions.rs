@@ -11,10 +11,26 @@ pub(super) struct SessionLook {
     skipped: bool,
     /// What is on disk of the conversation it would leave.
     checked_before: lifecycle::ConvCheck,
-    /// Whether it names a Codex root rollout on disk (`CID-06`).
-    root_rollout: bool,
-    /// The call is the hook's own, as its harness starts ([`BoardCall::Started`]).
-    started: bool,
+    /// What its Codex rollout on disk says of it (`CID-06`).
+    rollout: Rollout,
+    /// The call is a hook's that names its session.
+    by_a_hook: bool,
+    /// It is that of a prompt its harness takes up: not of a compaction, and not the hook's second
+    /// call, which says that its news was handed on.
+    by_a_prompt: bool,
+}
+
+/// What is on disk of the session a call names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollout {
+    /// The call is from no Codex terminal.
+    NotCodex,
+    /// Not found, or not to be read.
+    Unread,
+    /// A conversation of the terminal's own.
+    Root,
+    /// A sub-agent's, or a side conversation's.
+    Beside,
 }
 
 impl BoardRuntime {
@@ -36,7 +52,9 @@ impl BoardRuntime {
         call: &BoardCall,
         skipped: bool,
     ) -> SessionLook {
-        let started = matches!(call, BoardCall::Started);
+        let by_a_prompt =
+            matches!(call, BoardCall::Started | BoardCall::TeamNews { told: None, compacted: false, ends: false, .. });
+        let by_a_hook = matches!(call, BoardCall::Started | BoardCall::TeamNews { .. });
         // What is on disk of a conversation the session this call names would leave, looked at
         // before the board's turn, and only where it may be left unused. Never runs on memory
         // calls or blind tasks (`B2` / T-1500).
@@ -44,21 +62,24 @@ impl BoardRuntime {
             (Caller::Member(member), Some(session)) if !skipped => self.checked_before_leaving(member, session),
             _ => lifecycle::ConvCheck::Unchecked,
         };
-        // Whether `session` names a Codex root rollout on disk (`CID-06`), checked off-turn and
-        // off-slots only when a live command-door pane could accept proof from this call.
-        let root_rollout = match (caller, request.session) {
-            (Caller::Member(member), Some(session)) if !skipped && (request.bound.is_some() || started) => {
+        // Looked at off-turn and off-slots, and only for a live command-door pane (`CID-06`).
+        let rollout = match (caller, request.session) {
+            (Caller::Member(member), Some(session)) if !skipped => {
                 let key = self.key_of_caller(member);
                 let is_command_door = self
                     .slots()
                     .get(&key)
                     .and_then(|slot| slot.live.as_ref())
                     .is_some_and(|live| matches!(live.door, DeliveryDoor::Command { .. }));
-                is_command_door && self.is_codex_root_rollout(session)
+                if is_command_door {
+                    self.codex_rollout(session)
+                } else {
+                    Rollout::NotCodex
+                }
             }
-            _ => false,
+            _ => Rollout::NotCodex,
         };
-        SessionLook { skipped, checked_before, root_rollout, started }
+        SessionLook { skipped, checked_before, rollout, by_a_hook, by_a_prompt }
     }
 
     /// Takes note of the session the call names. Gives whether that lets what waits for its terminal
@@ -80,20 +101,25 @@ impl BoardRuntime {
         // slot. With no terminal running or being started, nothing is kept.
         let (proved_info, to_keep) = match self.slots().get_mut(&key) {
             Some(TerminalSlot { live: Some(live), .. }) => {
-                let is_command_door = matches!(live.door, DeliveryDoor::Command { .. });
                 let held = live.telling.held_for_a_session();
-                let (proved, conn_id, to_keep) = if look.root_rollout && is_command_door {
-                    if let Some(conn_id) = request.bound.and_then(|scope| scope.proved_conn(live, request.pass)) {
+                let bound_to = request.bound.and_then(|scope| scope.proved_conn(live, request.pass));
+                let its_own = request.bound.is_none() && request.pass == Some(live.grant.as_str());
+                let (proved, conn_id, to_keep) = match (look.rollout, bound_to) {
+                    (Rollout::Root, Some(conn_id)) => {
                         let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::Call, Some(conn_id));
                         (proved, Some(conn_id), to_keep)
-                    } else if request.bound.is_none() && look.started && request.pass == Some(live.grant.as_str()) {
-                        let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::TurnEnd, None);
-                        (proved, None, to_keep)
-                    } else {
-                        (false, None, live.session_heard(session))
                     }
-                } else {
-                    (false, None, live.session_heard(session))
+                    (Rollout::Root, None) if its_own && look.by_a_prompt => {
+                        if !live.telling.in_turn() && self.reports_a_turn(live) {
+                            live.telling.prompt_named_early(session);
+                        }
+                        let (proved, to_keep) = live.thread_proved(session, cf_engine::Proof::Prompt, None);
+                        (proved, None, to_keep)
+                    }
+                    (Rollout::Beside, _) => (false, None, None),
+                    // A hook may be of a conversation left: one that proves nothing is not noted either.
+                    (Rollout::Root | Rollout::Unread, _) if look.by_a_hook => (false, None, None),
+                    _ => (false, None, live.session_heard(session)),
                 };
                 // Grok Build may report nothing more once it has taken a conversation up (2.0.31).
                 let_go = held && !live.telling.held_for_a_session();
@@ -123,6 +149,12 @@ impl BoardRuntime {
         woke_proof || let_go
     }
 
+    /// Whether `live`'s harness reports that it is in a turn, recorded ([`Self::record_report`]) or not yet.
+    fn reports_a_turn(&self, live: &LivePane) -> bool {
+        let root = self.panes.get(&live.pane_id).and_then(|pane| pane.snapshot().root_status);
+        root.is_some_and(|root| root.state == ProgramState::Working)
+    }
+
     /// The session its agent's own call (or its harness's hook) named for `key`'s terminal, as
     /// its pane heard it ([`SessionToKeep`]). Where that is the name its conversation is taken up
     /// by (Codex), it is written down as it is heard: kept in the store, for a host that comes
@@ -144,7 +176,7 @@ impl BoardRuntime {
         self.keep_the_agents_session_with_proof(member, key, heard, session, checked, None);
     }
 
-    fn keep_the_agents_session_with_proof(
+    pub(in crate::board) fn keep_the_agents_session_with_proof(
         self: &Arc<Self>,
         member: &Member,
         key: PaneKey,
@@ -254,23 +286,20 @@ impl BoardRuntime {
         }
     }
 
-    /// Whether `session` has a Codex rollout on disk whose first line parses as a root
-    /// `session_meta` matching `session` (`CID-06`, `record::session_meta`). Called off-turn and
-    /// off-slots.
-    fn is_codex_root_rollout(&self, session: &str) -> bool {
-        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
-            return false;
-        };
+    /// What the first line of `session`'s Codex rollout says of it (`CID-06`,
+    /// `record::session_meta`). Called off-turn and off-slots.
+    fn codex_rollout(&self, session: &str) -> Rollout {
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else { return Rollout::Unread };
         let place = folders.place(Path::new(""), None);
-        let Some(path) = crate::history::record_path(&cf_harness::codex::Codex, &place, session) else {
-            return false;
-        };
-        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("zst") {
-            return false;
+        let first_line = crate::history::record_path(&cf_harness::codex::Codex, &place, session)
+            .filter(|path| path.extension().and_then(std::ffi::OsStr::to_str) != Some("zst"))
+            .and_then(|path| crate::history::read_first_line(&path));
+        match first_line {
+            None => Rollout::Unread,
+            Some(line) => match cf_harness::codex::record::session_meta(&line) {
+                Some((id, _, _)) if id == session => Rollout::Root,
+                _ => Rollout::Beside,
+            },
         }
-        let Some(first_line) = crate::history::read_first_line(&path) else {
-            return false;
-        };
-        cf_harness::codex::record::session_meta(&first_line).is_some_and(|(id, _, _)| id == session)
     }
 }

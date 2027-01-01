@@ -1017,11 +1017,18 @@ mod links {
         }
 
         fn with_harnesses(role: MemberRole, harnesses: Vec<Arc<dyn Harness>>) -> Self {
+            Self::in_env(role, harnesses, &[])
+        }
+
+        /// On a host whose terminals are started with `vars` too, as from the person's login shell.
+        fn in_env(role: MemberRole, harnesses: Vec<Arc<dyn Harness>>, vars: &[(&str, &str)]) -> Self {
             let tmp = member_calls::project_scratch();
             let clock = Arc::new(ManualClock::at(10_000));
             let mut rt = make_runtime_with(tmp.path(), clock.clone(), harnesses);
+            let unshared = Arc::get_mut(&mut rt).unwrap();
+            vars.iter().for_each(|&(name, value)| unshared.cfg.env.set(name, value));
             // Leave room for an older, expired 180s deadline before a current loss.
-            Arc::get_mut(&mut rt).unwrap().began = Instant::now() - Duration::from_secs(300);
+            unshared.began = Instant::now() - Duration::from_secs(300);
             let team = fixture::Team::with_runtime(tmp.path(), rt.clone());
             let project = rt.board.ledger().project(1).unwrap().unwrap();
             let owner = rt.board.ledger().chief(project.id).unwrap().unwrap().id;
@@ -1308,7 +1315,7 @@ mod links {
         }
 
         fn prove(&self) {
-            self.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+            self.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::Call)));
         }
 
         fn command(&self) {
@@ -3239,7 +3246,7 @@ mod links {
         for outcome in [Outcome::Exit(true), Outcome::Exit(false), Outcome::TimedOut, Outcome::NotStarted] {
             let r = Run::timed_worker();
             r.timed_door(Run::queue_door(30_000));
-            r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+            r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::Call)));
             let selection = r.live(|live| live.telling.selection());
             r.wait_for_settle(0);
             r.pass(1_500);
@@ -3542,7 +3549,7 @@ mod links {
         // a timeout, with the original reservation as the sole time origin.
         let r = Run::timed_worker();
         r.timed_door(Run::queue_door(30_000));
-        r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+        r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::Call)));
         let selection = r.live(|live| live.telling.selection());
         r.wait_for_settle(0);
         r.pass(1_500);
@@ -4351,7 +4358,7 @@ mod links {
                         };
                         live.telling = Telling::new(way_of(&live.door), 0, 0);
                         live.telling.status(0, Some(Idle));
-                        assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd));
+                        assert!(live.telling.thread_proved("current", cf_engine::Proof::Call));
                     } else {
                         live.link.as_mut().unwrap().writes = Some(Default::default());
                     }
@@ -5018,7 +5025,8 @@ mod links {
                     typed.push('\r');
                 }
                 c.r.keys(1_300, b"\x1b[C");
-                for at in [1_301, 1_300 + TYPED_GRACE_MS, 1_300 + PERSON_QUIET_MS, LATER, DAY] {
+                // Left alone for longer, it is started again on the line (`first_report`, `T-3533`).
+                for at in [1_301, 1_300 + TYPED_GRACE_MS, 1_299 + PERSON_QUIET_MS] {
                     c.r.pass(at);
                     assert_eq!(c.did(), (typed.clone(), vec![]), "entered {entered}, at {at}");
                 }
@@ -5080,15 +5088,14 @@ mod links {
                 c.r.keys(1_300, if entered { b"\x1b[C" } else { b"\x15" });
                 let retire_at = if entered { 1_300 + TYPED_GRACE_MS } else { 1_301 };
                 c.r.pass(retire_at);
-                assert_eq!(c.held(1_300 + PERSON_QUIET_MS), Some(Hold::ThreadUnconfirmed), "entered {entered}");
                 assert_eq!(c.did(), (typed.clone(), vec![]), "entered {entered}");
                 assert_eq!(c.reminder(), None, "entered {entered}");
 
-                // Person clears/runs their own turn; its turn-end hook proves the conversation.
+                // Person clears/runs their own turn, in which the conversation is proven.
                 c.r.keys(LATER, b"my own turn");
                 c.r.keys(LATER + 10, b"\r");
                 c.turn_without_a_read();
-                c.r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::TurnEnd)));
+                c.r.live(|live| assert!(live.telling.thread_proved("current", cf_engine::Proof::Call)));
 
                 c.r.pass(LATER + 10 + PERSON_QUIET_MS);
                 assert_eq!(c.did(), (typed, vec![head]), "entered {entered}: native Step::Run must deliver");
@@ -5307,6 +5314,34 @@ mod links {
                 c.only_ran(&[head]);
                 assert_eq!(c.reminder(), Some(head));
             }
+        }
+
+        /// The host's own start of the command: in the environment of the terminal, which has what the
+        /// person's login shell alone sets, and not in the host process's own (`T-3533`).
+        #[tokio::test]
+        async fn a_message_is_handed_in_with_the_environment_of_its_terminal() {
+            const CODEX_HOME: &str = "/set/in/the/login/shell/alone";
+            let r = Run::in_env(MemberRole::Worker, vec![], &[("CODEX_HOME", CODEX_HOME)]);
+            let head = r.queue("m1");
+            let c = Codex::proven(r);
+            let r = &c.r;
+            let seen = r._tmp.path().join("seen");
+            r.live(|live| {
+                let DeliveryDoor::Command { program, args, .. } = &mut live.door else { panic!("no command") };
+                *program = "/bin/sh".into();
+                *args = vec!["-c".into(), format!("/usr/bin/env > '{}'", seen.display())];
+                live.link.as_mut().unwrap().writes = None;
+            });
+            let mut changes = r.rt.subscribe();
+            r.pass(LATER);
+            while r.live(|live| live.command_running()) {
+                tokio::time::timeout(teardown::PATIENCE, changes.recv()).await.expect("over by now").unwrap();
+            }
+            assert_eq!(c.reminder(), Some(head));
+            let seen = std::fs::read_to_string(seen).unwrap();
+            let set = |name: &str| seen.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+            assert_eq!(set("CODEX_HOME"), Some(CODEX_HOME));
+            assert_eq!(set("HOME"), r.rt.cfg.env.text("HOME"));
         }
 
         #[tokio::test]

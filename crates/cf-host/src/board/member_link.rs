@@ -419,8 +419,10 @@ impl BoardRuntime {
                     wall,
                 );
             }
-            link.conn = Some(conn.clone());
-            if matches!(live.door, cf_harness::DeliveryDoor::Command { .. }) {
+            // The run's first is of the conversation its terminal was started on, however late it
+            // comes. One after it may be another's.
+            let another = link.conn.replace(conn.clone()).is_some();
+            if another && matches!(live.door, cf_harness::DeliveryDoor::Command { .. }) {
                 live.telling.selection_changed();
                 live.proof_conn = None;
             }

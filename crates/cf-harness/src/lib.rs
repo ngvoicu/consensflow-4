@@ -314,6 +314,10 @@ pub struct MemberLaunch<'a> {
     /// conversation told it yet. A launch that is not briefed gives it to the harness as its
     /// initial prompt, which runs ahead of whatever the person types ([`LaunchSpec::starts_on`]).
     pub role_boot: Option<&'a str>,
+    /// The line that has the agent read its inbox, where something waits for it there as its terminal
+    /// starts. Codex is started on it, briefed or not: nothing may be typed into its terminal once the
+    /// person has had a hand in it, and what it asks as it starts has them do so first (`CID-I1`).
+    pub waiting: Option<&'a str>,
 }
 
 /// What the person is told of a launch that cannot have the board's hooks ([`Harness::launch_warning`]):
@@ -889,6 +893,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         }
     }
 
@@ -1098,6 +1103,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -1329,6 +1335,7 @@ mod tests {
                         pre_turn,
                         native_memory_enabled: false,
                         role_boot: Some("Read your role."),
+                        waiting: None,
                     },
                     &caps,
                     &|| None,
@@ -1458,6 +1465,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);

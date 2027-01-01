@@ -37,7 +37,8 @@ fn add_command(args: &mut Vec<String>, event: &str, command: &str) -> String {
     format!(r#"{key}={{trusted_hash="sha256:{hash:x}"}}"#)
 }
 
-/// Every launch has the hooks of its turns ([`hook::of_turns`]). A standing seat and a resumed task
+/// Every launch has the hooks of its turns ([`hook::of_turns`]), and one that names the conversation
+/// each prompt goes into, which proves it (`CID-06`). A standing seat and a resumed task
 /// also get their current role as the session starts, from the file given back. Even with a native cf4.exe,
 /// an unresolved batch shim sends -c through cmd.exe before Codex can read commandWindows.
 /// The nested quotes and <session-flags> redirection characters are unsafe there.
@@ -54,8 +55,12 @@ pub(super) fn install(member: &MemberLaunch<'_>, args: &mut Vec<String>) -> Opti
         .flatten()
         .map(|command| ("SessionStart", command));
     let tells_role = start.is_some();
-    let turns =
-        hook::of_turns(member).iter().filter_map(|&(event, asked)| Some((event, syntax.command(member.cf4, asked)?)));
+    // A standing seat's own hook of a prompt names the conversation as it asks for the team's news.
+    let names_it = (!member.pre_turn).then_some(("UserPromptSubmit", Asked::Quiet));
+    let turns = names_it
+        .iter()
+        .chain(hook::of_turns(member))
+        .filter_map(|&(event, asked)| Some((event, syntax.command(member.cf4, asked)?)));
     let trust: Vec<_> =
         start.into_iter().chain(turns).map(|(event, command)| add_command(args, event, &command)).collect();
     if !trust.is_empty() {
@@ -104,8 +109,12 @@ mod tests {
             assert!(!spec.args.iter().any(|a| a.contains("bypass-hook-trust")));
             let taking_tasks = Codex.launch(&MemberLaunch { pre_turn: false, ..member });
             assert!(taking_tasks.args.iter().any(|a| a.contains("'/app/cf4' session-role --mid-turn")));
+            assert!(taking_tasks.args.iter().any(|a| a.contains("'/app/cf4' session-role --quiet")));
+            // The quiet hook's as Codex 0.180.0 lists it, trusted.
             assert!(taking_tasks.args.iter().any(|a| a.starts_with("hooks.state=")
                 && a.ends_with(concat!(
+                    r#""/<session-flags>/config.toml:user_prompt_submit:0:0"={trusted_hash="#,
+                    r#""sha256:87806882c6189bed04491607b77faa14fd8a0180530f304f0de2e2655fd03a6c"},"#,
                     r#""/<session-flags>/config.toml:post_tool_use:0:0"={trusted_hash="#,
                     r#""sha256:8ddac95d17dc70e03b54a79b516d8f7b7eb8d6ec65df8c05b82fbc5bd0710062"}}"#
                 ))));
@@ -125,10 +134,10 @@ mod tests {
             let events = args.iter().filter_map(|arg| arg.strip_prefix("hooks.")?.split_once('='));
             events.map(|(event, _)| event.to_owned()).collect::<Vec<_>>()
         };
-        assert_eq!(events(&member), ["PostToolUse", "state"]);
+        assert_eq!(events(&member), ["UserPromptSubmit", "PostToolUse", "state"]);
         assert!(Codex.launch(&member).files.is_empty());
         let member = MemberLaunch { conversation: Some(Conversation::TakeUp { name: "existing" }), ..member };
-        assert_eq!(events(&member), ["SessionStart", "PostToolUse", "state"]);
+        assert_eq!(events(&member), ["SessionStart", "UserPromptSubmit", "PostToolUse", "state"]);
         let standing = MemberLaunch { pre_turn: true, ..member };
         assert_eq!(events(&standing), ["SessionStart", "UserPromptSubmit", "PostToolUse", "state"]);
         let through_a_shim = MemberLaunch { via_batch_shim: true, pre_turn: true, ..member };
@@ -171,6 +180,20 @@ mod tests {
         for event in ["session_start", "user_prompt_submit", "post_tool_use"] {
             let key = format!(r"C:\\<session-flags>\\config.toml:{event}:0:0");
             assert!(settings[3].contains(&key), "{}", settings[3]);
+        }
+        // One that takes tasks, in a new conversation: its role is in its launch.
+        let taking_tasks = Codex.launch(&MemberLaunch { pre_turn: false, ..member });
+        let settings: Vec<_> = taking_tasks.args.iter().filter(|a| a.starts_with("hooks.")).collect();
+        assert_eq!(settings.len(), 3);
+        for (setting, event, asked) in
+            [(settings[0], "UserPromptSubmit", "--quiet"), (settings[1], "PostToolUse", "--mid-turn")]
+        {
+            let command = format!(r"& 'C:\\Program Files\\ConsensFlow 4\\cf4.exe' session-role {asked}");
+            assert!(setting.starts_with(&format!("hooks.{event}=")) && setting.contains(&command), "{setting}");
+        }
+        for event in ["user_prompt_submit", "post_tool_use"] {
+            let key = format!(r"C:\\<session-flags>\\config.toml:{event}:0:0");
+            assert!(settings[2].contains(&key), "{}", settings[2]);
         }
     }
 }

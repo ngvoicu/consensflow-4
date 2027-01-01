@@ -32,6 +32,8 @@ struct Mute {
     names_itself: bool,
     /// The conversation each launch took up.
     took_up: Mutex<Vec<Option<String>>>,
+    /// The line each launch was given for what waits.
+    waiting: Mutex<Vec<Option<String>>>,
 }
 
 impl Harness for Mute {
@@ -63,6 +65,7 @@ impl Harness for Mute {
             Some(cf_harness::Conversation::TakeUp { name }) => Some(name.to_owned()),
             _ => None,
         });
+        self.waiting.lock().unwrap().push(member.waiting.map(str::to_owned));
         let asks = if self.never_asks { "" } else { r"printf '\033]7501;?\007'" };
         let script = format!(
             r#"/bin/stty -echo
@@ -87,6 +90,8 @@ impl Harness for Mute {
                 enter_after_ms: 300,
                 taken_within_ms: 30_000,
             };
+            spec.status.first_turn_within_ms = 180_000;
+            spec.args.extend(member.waiting.map(str::to_owned));
         }
         spec
     }
@@ -959,4 +964,216 @@ async fn nothing_is_started_beside_one_whose_end_is_not_confirmed() {
     assert!(s.rt.end_to_start_again(run));
     s.started_again(&first).await;
     assert_eq!(s.starts().len(), 2);
+}
+
+/// As Codex: what waits is what its terminal is started on.
+fn as_codex() -> Mute {
+    Mute { as_codex: true, ..Mute::default() }
+}
+
+impl Silent {
+    fn lines_started_on(&self) -> Vec<Option<String>> {
+        self.harness.waiting.lock().unwrap().clone()
+    }
+
+    fn person_presses(&self, keys: &[u8]) {
+        self.rt.write_person_input(self.pane().pane_id(), keys).unwrap();
+    }
+
+    /// Its board link is up, as Codex's is once it is at its prompt.
+    fn links(&self) -> (BoundMember, LinkConn) {
+        let (grant, role) = self.live(|live| (live.grant.clone(), live.link.as_ref().unwrap().role));
+        let (pid, conn) = (self.pane().program().unwrap().pid, LinkConn::new());
+        let scope = self.rt.bind_member(pid, conn.clone(), Some(grant), Some(role), None).unwrap();
+        self.rt.ready_member(&scope).unwrap();
+        (scope, conn)
+    }
+
+    /// What a pass does in its terminal once the person has left it alone for long enough. Gives when.
+    fn left_alone(&self) -> u64 {
+        let later = self.rt.uptime_ms().as_u64() + cf_engine::telling::PERSON_QUIET_MS + 1_000;
+        self.step_at(later);
+        later
+    }
+
+    fn step_at(&self, at: u64) {
+        self.with_the_turn(|| self.rt.step_at(self.key, || UptimeMs::from_raw(at)));
+    }
+
+    /// A Chief's, idle on the conversation it has, its board link up, and nothing to read.
+    async fn idle_as_codex() -> (Self, (BoundMember, LinkConn)) {
+        let s = Self::started_after(MemberRole::Chief, as_codex(), |rt, key| {
+            rt.board.ledger().conversation_set(key.member, key.task, "mute", KEPT, 1).unwrap();
+        })
+        .await;
+        s.reports("idle").await;
+        let link = s.links();
+        (s, link)
+    }
+}
+
+const CLICK: &[u8] = b"\x1b[<0;3;3M\x1b[<0;3;3m";
+
+/// `T-3533`: what waits as a Codex terminal starts is what it is started on. A reminder that stands is
+/// not repeated by it (`CID-I5`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_is_started_on_the_line_for_what_waits_there() {
+    let line = Some(text::POINTER_MCP.to_owned());
+    for (mail, reminded, expected) in [(false, false, None), (true, false, line), (true, true, None)] {
+        let s = Silent::seated(MemberRole::Chief, as_codex());
+        if mail {
+            let head = s.mail();
+            if reminded {
+                let (member_id, task_id) = (s.key.member, s.key.task);
+                let thread = "told".to_owned();
+                let reminder = cf_ledger::Reminder { member_id, task_id, head, run_gen: 0, thread, sent_at_ms: 1 };
+                assert_eq!(s.rt.board.ledger().reminder_set(&reminder).unwrap(), cf_ledger::ReminderSet::Written);
+            }
+            s.rt.start_for(s.key);
+        } else {
+            s.start_with_nothing_to_read();
+        }
+        s.asks().await;
+        assert_eq!(s.lines_started_on().last(), Some(&expected), "mail {mail}, reminded {reminded}");
+        assert_eq!(s.live(|live| live.telling.role_boot_submitted()), expected.is_some());
+    }
+}
+
+/// `T-3533` as it was: its harness has a question of its own before it starts, which the person answers.
+/// Nothing may be typed there from then on, and nothing needs to be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_answered_at_startup_holds_nothing_back() {
+    let s = Silent::seated(MemberRole::Worker, as_codex());
+    s.person(BoardCall::MemberStart { name: "seat".into() });
+    s.asks().await;
+    s.reports("blocked").await;
+    s.person_presses(b"\x1b[B");
+    s.person_presses(b"\r");
+    s.reports("idle").await;
+    let later = s.left_alone();
+    let held = s.live(|live| live.telling.held(later, Some(1)));
+    assert_eq!((held, s.lines_started_on()), (None, vec![Some(text::POINTER_MCP.to_owned())]));
+    s.reports("working").await;
+    s.until("its turn", |s| s.live(|live| live.telling.in_turn())).await;
+    let (scope, _conn) = s.links();
+    let (pass, before) = (s.live(|live| live.grant.clone()), s.unread());
+    s.rt.handle_member(&scope, Some(&pass), None, Some("its own"), None, BoardCall::Inbox).unwrap();
+    assert!(s.unread() < before);
+}
+
+/// A click, and no word of the person's (`T-3533`): no turn can prove the conversation, as only the line
+/// would begin one. Left alone, the terminal is started again on it, and on its conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_touched_before_any_turn_is_started_again_on_the_line() {
+    let (s, _link) = Silent::idle_as_codex().await;
+    let first = s.pane();
+    s.person_presses(CLICK);
+    s.mail();
+    s.step_at(s.rt.uptime_ms().as_u64() + 1_000);
+    assert_eq!(s.running().as_deref(), Some(first.pane_id()), "the person may be at it");
+    s.left_alone();
+    s.started_again(&first).await;
+    assert_eq!(s.starts(), [Some(KEPT.to_owned()), Some(KEPT.to_owned())]);
+    assert_eq!(s.lines_started_on(), [None, Some(text::POINTER_MCP.to_owned())]);
+    assert_eq!(s.unread(), 1);
+
+    // What they wrote and did not send, what they sent and Codex has yet to take up, the conversation they
+    // asked for, and one that had a turn.
+    let kept: [(bool, &[&[u8]]); 4] = [
+        (false, &[CLICK, b"half a thought"]),
+        (false, &[CLICK, b"do this", b"\r"]),
+        (false, &[b"/new", b"\r"]),
+        (true, &[CLICK]),
+    ];
+    for (turn, keys) in kept {
+        let (s, _link) = Silent::idle_as_codex().await;
+        let first = s.pane();
+        if turn {
+            s.reports("working").await;
+            s.until("its turn", |s| s.live(|live| live.telling.in_turn())).await;
+            s.reports("done").await;
+            s.until("its end", |s| !s.live(|live| live.telling.in_turn())).await;
+        }
+        keys.iter().for_each(|keys| s.person_presses(keys));
+        s.mail();
+        s.left_alone();
+        assert_eq!(s.running().as_deref(), Some(first.pane_id()), "turn {turn}, {keys:?}");
+    }
+}
+
+/// Its member rests, or is kept from starting otherwise: the touched terminal is left running and held as
+/// what it is, not as one told and not read, and it is started again once that is over, with no key of the
+/// person's (`T-3546`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_touched_terminal_of_a_member_that_rests_is_started_again_once_the_rest_is_over() {
+    let cases: [(bool, Step, Step); 2] = [
+        (
+            true,
+            |s| s.rt.board.ledger().member_cooldown_set(s.key.member, NOW + 5_000, "errors").unwrap(),
+            |s| s.rt.board.ledger().member_cooldown_clear(s.key.member).unwrap(),
+        ),
+        (false, |s| s.rt.set_paused(s.project.id, true), |s| s.rt.set_paused(s.project.id, false)),
+    ];
+    for (rests, begins, ends) in cases {
+        let (s, _link) = Silent::idle_as_codex().await;
+        let first = s.pane();
+        s.person_presses(CLICK);
+        s.mail();
+        begins(&s);
+        let later = s.left_alone();
+        assert_eq!(s.running().as_deref(), Some(first.pane_id()), "rests {rests}");
+        let (held, told) = s.live(|live| (live.telling.held(later, Some(1)), live.telling.told()));
+        assert_eq!((held, told), (Some(Hold::ThreadUnconfirmed), (None, 0)), "rests {rests}");
+        assert!(s.told().is_empty(), "rests {rests}: {:?}", s.told());
+        // The end of a rest is waited for by the clock. What ends the other wakes the board.
+        assert_eq!(s.sleeps(later).is_some_and(|ms| ms <= 5_100), rests);
+        ends(&s);
+        s.step_at(later);
+        s.started_again(&first).await;
+        assert_eq!(s.lines_started_on().last(), Some(&Some(text::POINTER_MCP.to_owned())), "rests {rests}");
+    }
+}
+
+/// The harness runs a prompt's hook as it begins the turn, and the report of that turn waits for the board's
+/// turn while the hook does not: the hook can be heard first (`T-3546`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompts_hook_heard_before_its_turns_report_proves_the_conversation() {
+    for starts in [None, Some(false), Some(true)] {
+        let harness = Mute { as_codex: true, names_itself: true, ..Mute::default() };
+        let s = Silent::started(MemberRole::Chief, harness).await;
+        s.reports("idle").await;
+        let _link = s.links();
+        let root = r#","source":"cli""#;
+        sessions::codex_thread_proof::write_rollout(s._tmp.path(), "root-1", &s.project.dir, root);
+        let hook = || {
+            let call = starts.map_or(BoardCall::Started, |starts| BoardCall::TeamNews {
+                told: None,
+                compacted: false,
+                starts,
+                ends: false,
+            });
+            let pass = s.live(|live| live.grant.clone());
+            s.rt.handle(Some(&pass), None, Some("root-1"), None, call).unwrap();
+        };
+        let proven = || s.live(|live| (live.telling.in_turn(), live.telling.thread_fresh()));
+        s.person_presses(b"hi");
+        s.person_presses(b"\r");
+        // Of no turn its harness reports: it may be of a conversation left.
+        hook();
+        {
+            let _turn = s.rt.turn.lock().unwrap();
+            s.pane().write_input(b"\nworking\n").unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            while s.pane().snapshot().root_status.is_none_or(|root| root.state != ProgramState::Working) {
+                assert!(Instant::now() < deadline, "its report");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hook();
+            assert_eq!((proven(), s.conversation()), ((false, false), None), "{starts:?}");
+        }
+        s.until("its turn", |s| s.live(|live| live.telling.in_turn())).await;
+        assert_eq!(proven(), (true, true), "{starts:?}");
+        s.until("its conversation written down", |s| s.conversation().as_deref() == Some("root-1")).await;
+        assert!(proven().1, "{starts:?}");
+    }
 }

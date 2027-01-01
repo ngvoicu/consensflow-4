@@ -531,8 +531,8 @@ pub(crate) enum Owner<'a> {
 
 /// Read-only discovery of the session an unnamed terminal's harness began on its own
 /// ([`cf_harness::Harness::session_scan`]), for a terminal still with no name for its
-/// conversation (a turn paused before Codex's `notify` ran, or the person's own `notify` kept;
-/// Muse Code whose own settings name a file of hooks, which leaves the board's out).
+/// conversation (Codex started through a batch file, which has none of the board's hooks; Muse
+/// Code whose own settings name a file of hooks, which leaves the board's out).
 ///
 /// Walks the harness's day folders from the day before `since_ms` on (UTC), never further down
 /// than a day's own entries (a child agent's session is not looked at), for a session begun at or

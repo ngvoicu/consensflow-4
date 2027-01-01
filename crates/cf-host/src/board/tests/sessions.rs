@@ -2851,7 +2851,7 @@ pub(super) mod standing_resume {
     }
 }
 
-/// CID-06: conversation proof on the command door (`Proof::Call`, `Proof::TurnEnd`, root rollout
+/// CID-06: conversation proof on the command door (`Proof::Call`, `Proof::Prompt`, root rollout
 /// validation, non-proving sources, newer link connection voiding, and A -> B -> A).
 #[cfg(unix)]
 pub(super) mod codex_thread_proof {
@@ -2912,6 +2912,7 @@ pub(super) mod codex_thread_proof {
         let tmp = tempfile::tempdir().unwrap();
         let team = fixture::Team::new(tmp.path());
         let pane = command_pane(&team, "chief");
+        a_turn_that_proves_nothing(&team, &pane);
         let (scope1, conn1) = team.ready(&pane);
         write_rollout(tmp.path(), "root-1", "/work/demo", r#","source":"cli""#);
         write_rollout(tmp.path(), "root-2", "/work/demo", r#","source":"cli""#);
@@ -2967,73 +2968,195 @@ pub(super) mod codex_thread_proof {
         assert!(team.rt.board.ledger().reminder_of(pane.key.member, pane.key.task).unwrap().is_some());
     }
 
-    #[tokio::test]
-    async fn cid06_turn_end_hook_proves_and_only_hears_after_sent_command() {
-        let tmp = tempfile::tempdir().unwrap();
-        let team = fixture::Team::new(tmp.path());
+    /// A terminal the person has a hand in, its conversation on disk, and something waiting for it.
+    fn touched(tmp: &Path, conversations: &[&str]) -> (fixture::Team, fixture::Pane) {
+        let team = fixture::Team::new(tmp);
         let pane = command_pane(&team, "chief");
+        for name in conversations {
+            write_rollout(tmp, name, "/work/demo", r#","source":"cli""#);
+        }
+        with_telling(&team, &pane, |telling| telling.keys(0, b"\x1b[B"));
+        (team, pane)
+    }
+
+    fn with_telling<T>(team: &fixture::Team, pane: &fixture::Pane, change: impl FnOnce(&mut Telling) -> T) -> T {
+        change(&mut team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling)
+    }
+
+    fn reports(team: &fixture::Team, pane: &fixture::Pane, at: u64, state: ProgramState) {
+        with_telling(team, pane, |telling| telling.status(at, Some(state)));
+    }
+
+    /// Without one, a touched terminal is started again instead (`T-3533`).
+    fn a_turn_that_proves_nothing(team: &fixture::Team, pane: &fixture::Pane) {
+        reports(team, pane, 0, ProgramState::Working);
+        reports(team, pane, 0, ProgramState::Done);
+    }
+
+    /// The hook of a prompt, run with its terminal's own pass.
+    fn prompt_in(team: &fixture::Team, pane: &fixture::Pane, session: &str, call: BoardCall) {
+        team.rt.handle(Some(&pane.pass), None, Some(session), None, call).unwrap();
+    }
+
+    fn fresh(team: &fixture::Team, pane: &fixture::Pane) -> bool {
+        with_telling(team, pane, |telling| telling.thread_fresh())
+    }
+
+    fn saved(team: &fixture::Team, pane: &fixture::Pane) -> Option<String> {
+        team.rt.board.ledger().conversation_of(pane.key.member, None).unwrap().map(|(_, name)| name)
+    }
+
+    const AS_A_TURN_STARTS: BoardCall =
+        BoardCall::TeamNews { told: None, compacted: false, starts: false, ends: false };
+    const AS_A_SESSION_STARTS: BoardCall =
+        BoardCall::TeamNews { told: None, compacted: false, starts: true, ends: false };
+
+    /// The person's own turn, in which the agent calls nothing of the board's, is enough: the message goes
+    /// to the conversation that turn's hook named, whatever `notify` of theirs Codex runs as it ends.
+    #[tokio::test]
+    async fn cid06_a_prompts_hook_proves_the_conversation_its_turn_runs_in() {
+        for hook in [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (team, pane) = touched(tmp.path(), &["root-1", "root-2"]);
+            let _conn = team.ready(&pane);
+            // Not between turns, and of no other pass: neither proven nor written down.
+            prompt_in(&team, &pane, "root-1", hook.clone());
+            assert!(!fresh(&team, &pane) && saved(&team, &pane).is_none());
+            reports(&team, &pane, 200, ProgramState::Working);
+            prompt_in(&team, &pane, "root-1", hook.clone());
+            assert!(fresh(&team, &pane));
+            assert_eq!(saved(&team, &pane).as_deref(), Some("root-1"));
+            reports(&team, &pane, 500, ProgramState::Done);
+            let later = UptimeMs(PERSON_QUIET_MS + 1_000);
+            let selection = with_telling(&team, &pane, |telling| telling.selection());
+            let upto = team.rt.next_unread(pane.key).unwrap();
+            team.rt.step_at(pane.key, || later);
+            assert_eq!(actions(&team.rt, pane.key), [Step::Run { session: "root-1".into(), upto, selection }]);
+        }
+    }
+
+    /// `/new` typed in a turn: the conversation left runs on, and its hooks come behind the one shown. They
+    /// prove nothing, and the one shown stays the one to come back to.
+    #[tokio::test]
+    async fn cid06_a_hook_of_a_conversation_left_proves_nothing_and_is_not_written_down() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (team, pane) = touched(tmp.path(), &["left", "shown"]);
         let _conn = team.ready(&pane);
-        write_rollout(tmp.path(), "hook-1", "/work/demo", r#","source":"cli""#);
-        write_rollout(tmp.path(), "hook-2", "/work/demo", r#","source":"cli""#);
-
-        // User sends a message and a turn starts.
-        {
-            let mut slots = team.rt.slots();
-            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
-            live.telling.keys(100, b"hello");
-            live.telling.keys(100, b"\r");
-            live.telling.status(200, Some(ProgramState::Working));
+        reports(&team, &pane, 200, ProgramState::Working);
+        prompt_in(&team, &pane, "left", BoardCall::Started);
+        with_telling(&team, &pane, |telling| {
+            telling.keys(300, b"/new");
+            telling.keys(300, b"\r");
+        });
+        reports(&team, &pane, 310, ProgramState::Idle);
+        reports(&team, &pane, 400, ProgramState::Working);
+        prompt_in(&team, &pane, "shown", BoardCall::Started);
+        assert!(fresh(&team, &pane));
+        reports(&team, &pane, 500, ProgramState::Done);
+        // What was queued there is taken up only once its own turn ends. Its hook may have news to hand on,
+        // and says so in a call of its own.
+        let handed_on = BoardCall::TeamNews { told: Some("r-1".into()), compacted: false, starts: false, ends: false };
+        // So does the hook of a compaction there.
+        let compacts = |starts| BoardCall::TeamNews { told: None, compacted: true, starts, ends: false };
+        let hooks =
+            [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS, handed_on, compacts(true), compacts(false)];
+        let shown_stands = |when: &str| {
+            for hook in &hooks {
+                prompt_in(&team, &pane, "left", hook.clone());
+                assert!(fresh(&team, &pane), "{when}: {hook:?}");
+                assert_eq!(saved(&team, &pane).as_deref(), Some("shown"), "{when}: {hook:?}");
+            }
+        };
+        shown_stands("between turns");
+        // Nor is any of it kept for the turn that comes next: that one is still of the conversation shown.
+        reports(&team, &pane, 600, ProgramState::Working);
+        assert!(fresh(&team, &pane));
+        let (known, named) = with_telling(&team, &pane, |telling| {
+            (telling.known_session().map(str::to_owned), telling.turn_session().map(str::to_owned))
+        });
+        assert_eq!((known.as_deref(), named), (Some("shown"), None));
+        assert_eq!(saved(&team, &pane).as_deref(), Some("shown"));
+        for hook in &hooks[3..] {
+            prompt_in(&team, &pane, "left", hook.clone());
+            assert!(fresh(&team, &pane), "in a turn: {hook:?}");
+            assert_eq!(saved(&team, &pane).as_deref(), Some("shown"), "in a turn: {hook:?}");
         }
-        // Turn-end hook arriving while Working is refused (heard only).
-        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
-        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
-
-        // Turn finishes: turn-end hook now proves hook-1 with proof_conn == None.
-        team.rt
-            .slots()
-            .get_mut(&pane.key)
-            .unwrap()
-            .live
-            .as_mut()
-            .unwrap()
-            .telling
-            .status(500, Some(ProgramState::Done));
-        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
-        {
-            let slots = team.rt.slots();
-            let live = slots[&pane.key].live.as_ref().unwrap();
-            assert!(live.telling.thread_fresh());
-            assert_eq!(live.proof_conn, None);
-        }
-
-        // User sends `/new` + Enter, then Esc: proof is voided, and a trailing turn-end hook
-        // for hook-1 is refused because selection changed since the last turn began.
-        {
-            let mut slots = team.rt.slots();
-            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
-            live.telling.keys(600, b"/new");
-            live.telling.keys(600, b"\r");
-            live.telling.keys(700, b"\x1b");
-        }
-        team.rt.handle(Some(&pane.pass), None, Some("hook-1"), None, BoardCall::Started).unwrap();
-        assert!(!team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
-        let later = UptimeMs(700 + PERSON_QUIET_MS + 1);
-        team.rt.step_at(pane.key, || later);
+        // In a turn of the one shown, nobody can tell which of the two it is.
+        prompt_in(&team, &pane, "left", BoardCall::Started);
+        prompt_in(&team, &pane, "shown", BoardCall::Started);
+        reports(&team, &pane, 700, ProgramState::Done);
+        assert!(!fresh(&team, &pane));
+        team.rt.step_at(pane.key, || UptimeMs(PERSON_QUIET_MS + 1_000));
         assert!(actions(&team.rt, pane.key).is_empty());
+    }
 
-        // After a fresh turn completes with no command since it began, hook proves hook-2.
-        {
-            let mut slots = team.rt.slots();
-            let live = slots.get_mut(&pane.key).unwrap().live.as_mut().unwrap();
-            live.telling.status(later.as_u64(), Some(ProgramState::Working));
-            live.telling.status(later.as_u64() + 100, Some(ProgramState::Done));
+    /// A hook that names a conversation of which nothing can be read on disk: it may be a sub-agent's, or
+    /// one beside the terminal's own, and is as if it had not come.
+    #[tokio::test]
+    async fn cid06_a_hook_of_a_conversation_that_cannot_be_read_says_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (team, pane) = touched(tmp.path(), &["root-1"]);
+        let _conn = team.ready(&pane);
+        let unread = write_rollout(tmp.path(), "unread", "/work/demo", "");
+        std::fs::write(unread, b"\xff\xfe").unwrap();
+        for turn in [false, true] {
+            if turn {
+                reports(&team, &pane, 200, ProgramState::Working);
+                prompt_in(&team, &pane, "root-1", BoardCall::Started);
+            }
+            let before = (fresh(&team, &pane), saved(&team, &pane));
+            assert_eq!(before, (turn, turn.then(|| "root-1".to_owned())));
+            for session in ["nowhere", "unread"] {
+                for hook in [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS] {
+                    prompt_in(&team, &pane, session, hook.clone());
+                    let after = (fresh(&team, &pane), saved(&team, &pane));
+                    assert_eq!(after, before, "{session}, turn {turn}: {hook:?}");
+                }
+            }
         }
-        team.rt.handle(Some(&pane.pass), None, Some("hook-2"), None, BoardCall::Started).unwrap();
-        assert!(team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.thread_fresh());
-        let sel = team.rt.slots()[&pane.key].live.as_ref().unwrap().telling.selection();
-        let head = team.rt.next_unread(pane.key).unwrap();
-        team.rt.step_at(pane.key, || UptimeMs(later.as_u64() + 200));
-        assert_eq!(actions(&team.rt, pane.key), [Step::Run { session: "hook-2".into(), upto: head, selection: sel }]);
+    }
+
+    /// `/side` opens a conversation beside the terminal's own, with a record of its own on disk (Codex
+    /// 0.180.0): what it asks the board, and its hooks, say nothing of the one to write to.
+    #[tokio::test]
+    async fn cid06_a_side_conversation_is_neither_proven_nor_written_down() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (team, pane) = touched(tmp.path(), &["root-1"]);
+        let beside = r#","source":"cli","thread_source":"tui_side_chat","forked_from_id":"root-1""#;
+        write_rollout(tmp.path(), "side-1", "/work/demo", beside);
+        let (scope, _conn) = team.ready(&pane);
+        let look = |session| {
+            let show = BoardCall::Show { tasks: None };
+            team.rt.handle_member(&scope, Some(&pane.pass), None, Some(session), None, show).unwrap();
+        };
+        look("root-1");
+        with_telling(&team, &pane, |telling| {
+            telling.keys(100, b"/side what is this");
+            telling.keys(100, b"\r");
+        });
+        reports(&team, &pane, 200, ProgramState::Working);
+        prompt_in(&team, &pane, "side-1", AS_A_SESSION_STARTS);
+        look("side-1");
+        reports(&team, &pane, 500, ProgramState::Done);
+        assert!(!fresh(&team, &pane));
+        assert_eq!(saved(&team, &pane).as_deref(), Some("root-1"));
+        look("root-1");
+        assert!(fresh(&team, &pane));
+    }
+
+    /// The board's server may be up only after the first prompt went in (Codex waits a second for it). That
+    /// first connection takes nothing back; one after it does.
+    #[tokio::test]
+    async fn cid06_a_server_slow_to_start_leaves_the_first_turns_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (team, pane) = touched(tmp.path(), &["root-1"]);
+        reports(&team, &pane, 200, ProgramState::Working);
+        prompt_in(&team, &pane, "root-1", BoardCall::Started);
+        for (stands, state) in [(true, ProgramState::Done), (false, ProgramState::Done)] {
+            reports(&team, &pane, 500, state);
+            let _conn = team.ready(&pane);
+            assert_eq!(fresh(&team, &pane), stands);
+        }
     }
 
     #[tokio::test]
@@ -3049,7 +3172,8 @@ pub(super) mod codex_thread_proof {
         let zst_path = tmp.path().join(".codex/sessions/2026/12/15/rollout-2026-12-15T10-00-00-zst-only.jsonl.zst");
         std::fs::write(&zst_path, b"not-uncompressed").unwrap();
 
-        // Touch the pane so only a proven thread can dispatch anything.
+        // Touch the pane, after a turn that proved nothing, so only a proven thread can dispatch anything.
+        a_turn_that_proves_nothing(&team, &pane);
         team.rt.slots().get_mut(&pane.key).unwrap().live.as_mut().unwrap().telling.keys(0, b"\x1b[B");
         let later = UptimeMs(PERSON_QUIET_MS + 1);
 
@@ -3185,8 +3309,8 @@ pub(super) mod codex_thread_proof {
 
     /// A key before any proof, and a command sent in a proven terminal: each leaves its
     /// conversation unconfirmed, also once Esc is pressed, and nothing is typed or run there
-    /// until a bound call of the run's own proves it. The turn-end hook's half is
-    /// [`cid06_turn_end_hook_proves_and_only_hears_after_sent_command`].
+    /// until a bound call of the run's own proves it. The half of a prompt's hook is
+    /// [`cid06_a_hook_of_a_conversation_left_proves_nothing_and_is_not_written_down`].
     #[tokio::test]
     async fn cid_m17_after_a_key_or_a_sent_command_only_a_proving_call_has_it_told() {
         for (proven_before, keys) in [(false, &["\x1b[B", "\x1b"][..]), (true, &["/new", "\r", "\x1b"])] {
@@ -3200,6 +3324,7 @@ pub(super) mod codex_thread_proof {
                     .handle_member(&scope, Some(&pane.pass), None, Some(root), None, BoardCall::Show { tasks: None })
                     .unwrap();
             };
+            a_turn_that_proves_nothing(&team, &pane);
             if proven_before {
                 calls_from("root-1");
                 assert!(telling(&team.rt, pane.key, |telling| telling.thread_fresh()));

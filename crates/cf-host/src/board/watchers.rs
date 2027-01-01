@@ -791,6 +791,8 @@ impl BoardRuntime {
         let mut named_in_record = None;
         // A turn of such a harness began: the same, for the name its log gives.
         let mut named_in_log = None;
+        // A turn began whose prompt's hook came ahead of this report.
+        let mut proven = None;
         // Fallback read-only session discovery for a pane whose harness names its own session
         // and has not been heard to (MCP, CLI, a hook): on its first idle and as each turn begins
         // and ends ([`cf_harness::Harness::session_scan`]).
@@ -859,6 +861,7 @@ impl BoardRuntime {
                 slot.rate_limited = false;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = false;
+                proven = live.proven_as_its_turn_began();
                 // Its harness has taken a line in the conversation its log names now.
                 named_in_log = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
@@ -967,6 +970,11 @@ impl BoardRuntime {
         // All ledger / board mutations run strictly outside `self.slots()` (canonical lock order).
         if let Some(new) = to_keep_record {
             self.write_down_conversation(member_id, new);
+        }
+        if let (Some((session, selection, heard)), Ok(Some(member))) = (proven, self.board.ledger().member(member_id)) {
+            let proved = Some((pane_id.to_owned(), selection, None));
+            let unchecked = lifecycle::ConvCheck::Unchecked;
+            self.keep_the_agents_session_with_proof(&member, key, heard, &session, &unchecked, proved);
         }
         if turn_ended_row && key.task.is_none() && named_in_record.is_none() {
             self.copy_standing_soon(member_id);

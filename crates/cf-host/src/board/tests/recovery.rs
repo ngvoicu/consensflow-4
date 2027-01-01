@@ -6996,7 +6996,7 @@ mod cid08_reminder_lifecycle {
             assert_eq!(rt.board.ledger().reminder_of(key.member, key.task).unwrap(), None);
             let selection = e.live(key, |live| {
                 live.telling.status(LATER + DAY, Some(ProgramState::Done));
-                assert!(live.telling.thread_proved("again", cf_engine::Proof::TurnEnd));
+                assert!(live.telling.thread_proved("again", cf_engine::Proof::Call));
                 live.telling.selection()
             });
             rt.step_at(key, || UptimeMs(LATER + 2 * DAY));

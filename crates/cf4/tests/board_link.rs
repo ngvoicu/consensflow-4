@@ -574,16 +574,23 @@ impl Pane {
         child
     }
 
-    /// Its harness's turn-end hook (`cf4 session-role --notify`), run as a turn of the root
-    /// conversation `session` ends: it proves the conversation (`CID-06`, `Proof::TurnEnd`), and
-    /// changes nothing on the board.
-    async fn names_its_session(&mut self, scene: &mut Scene, session: &str) {
-        let payload = codex::turn_ended_in(&scene.host.home, &scene.host.project_dir, session);
-        self.runs(scene, &["session-role", "--notify", &payload]).await;
+    /// A turn of the person's own in the root conversation `session`, in which nothing is asked of the
+    /// board: the hook its harness runs as it takes the prompt up (`cf4 session-role --quiet`) proves
+    /// the conversation (`CID-06`, `Proof::Prompt`).
+    async fn turn_in(&mut self, scene: &mut Scene, member: i64, session: &str) {
+        let event = codex::prompt_taken_in(&scene.host.home, &scene.host.project_dir, session);
+        self.turn_of_its_own(scene, member).await;
+        self.runs_on(scene, &["session-role", "--quiet"], &event).await;
+        self.turn_ends(scene, member).await;
     }
 
     /// Runs this build's `cf4` in this terminal, under its own grant, to its end.
     async fn runs(&mut self, scene: &mut Scene, args: &[&str]) {
+        self.runs_on(scene, args, "").await;
+    }
+
+    /// As above, with `input` to read.
+    async fn runs_on(&mut self, scene: &mut Scene, args: &[&str], input: &str) {
         // Wait for `start_pane` to install the live slot (launch-time calls before `slot.live`
         // exists only hear the session and never prove it under CID-06). `start_pane_as` does not
         // emit `BoardChanged` on success, so check `scene.board()` directly until `running`.
@@ -595,8 +602,9 @@ impl Pane {
         })
         .await;
         let (number, alias) = scene.alias();
-        let said = self.launch.io.join(format!("said.{number}"));
-        let streams = format!("</dev/null >{} 2>&1", quoted(&said.to_string_lossy()));
+        let [read, said] = ["read", "said"].map(|name| self.launch.io.join(format!("{name}.{number}")));
+        std::fs::write(&read, input).unwrap();
+        let streams = format!("<{} >{} 2>&1", quoted(&read.to_string_lossy()), quoted(&said.to_string_lossy()));
         let args: Vec<_> = args.iter().map(|arg| quoted(arg)).collect();
         scripted(&self.launch, number, &streams, &alias, &[], &args);
         self.ctl.send(format!("child {number}")).unwrap();
@@ -1680,7 +1688,7 @@ async fn on_demand_start_delivers_once() {
     scene.end([pane, between, unready, control.pane, more.pane]).await;
 }
 
-/// BC-A04 + CID-06/CID-07: its root conversation proven before it is told anything, its harness's
+/// BC-A04 + CID-06/CID-07: its root conversation proven in a turn of the person's, its harness's
 /// own command hands the line in. It is run once and nothing is typed, whether it ends well, exits
 /// nonzero or hangs (CID-I6: no typed fallback even on an unlinked worker). Connected later, it is
 /// brought nothing until a fresh verified read commits (proving the session on the bound line and
@@ -1694,17 +1702,13 @@ async fn on_demand_known_session_one_run() {
         let (name, task, brief) = (format!("w{}", at + 1), format!("T-{}", at + 1), format!("brief {at}"));
         let (member, mut pane) = scene.worker_on("linked-queue", &name, &task, &brief).await;
         let session = format!("session-{at}");
-        let before = scene.kept();
-        pane.names_its_session(&mut scene, &session).await;
-        assert_eq!(scene.kept(), before);
-        pane.idles(&mut scene).await;
+        pane.turn_in(&mut scene, member, &session).await;
         pane.handed_in(&session, code).await;
         workers.push((member, pane, task, brief, session));
     }
     // An unlinked command-door worker whose command exits nonzero likewise never falls back to typing (CID-I6).
     let (plain_id, mut plain) = scene.worker_on("plain-queue", "p1", "T-4", "").await;
-    plain.names_its_session(&mut scene, "session-plain").await;
-    plain.idles(&mut scene).await;
+    plain.turn_in(&mut scene, plain_id, "session-plain").await;
     plain.handed_in("session-plain", Some("1")).await;
     plain.quiet(&scene).await;
     assert_eq!(plain.pointers, 0);
@@ -1751,7 +1755,7 @@ const IN_ROOT: [(&str, Given<'static>); 2] =
 async fn cid_m06_a_fresh_run_is_typed_its_first_line_and_then_told_by_command() {
     let mut scene = Scene::new().await;
     let (w1, mut pane) = scene.worker_on("linked-queue", "w1", "T-1", "the brief").await;
-    codex::turn_ended_in(&scene.host.home, &scene.host.project_dir, ROOT);
+    codex::prompt_taken_in(&scene.host.home, &scene.host.project_dir, ROOT);
     pane.idles(&mut scene).await;
     pane.turn_begins(&mut scene, w1).await;
     let mut child = pane.ready_child(&mut scene, &IN_ROOT).await;
@@ -1770,11 +1774,10 @@ async fn cid_m06_a_fresh_run_is_typed_its_first_line_and_then_told_by_command() 
 }
 
 /// A Chief whose harness's own command hands its messages in: its connection up, and its root
-/// conversation proven by a call on it, as a new connection leaves nothing proven before. It is
-/// not at its prompt yet, so it is told nothing until it is.
+/// conversation proven by a call on it. It is not at its prompt yet, so it is told nothing until it is.
 async fn proven_chief() -> (Scene, i64, Pane, Child) {
     let (mut scene, chief, mut pane) = Scene::with_chief("linked-queue", "boss").await;
-    pane.names_its_session(&mut scene, ROOT).await;
+    codex::prompt_taken_in(&scene.host.home, &scene.host.project_dir, ROOT);
     let mut child = pane.ready_child(&mut scene, &IN_ROOT).await;
     child.looks().await;
     (scene, chief, pane, child)

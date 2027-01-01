@@ -71,7 +71,8 @@ pub fn rollout_thread_id(file_name: &str) -> Option<&str> {
 }
 
 /// Metadata extracted from line 1 (`type == "session_meta"`) of a Codex rollout JSONL file.
-/// Returns `(thread_id, cwd, timestamp_ms)` for a root session, ignoring sub-agent rollouts.
+/// Returns `(thread_id, cwd, timestamp_ms)` for a root session: none for a sub-agent's rollout, nor for
+/// a side conversation's (`/side`), which is a fork of the one it was asked beside.
 pub fn session_meta(first_line: &str) -> Option<(String, String, Option<i64>)> {
     let parsed: Value = serde_json::from_str(first_line.trim()).ok()?;
     if parsed.get("type").and_then(Value::as_str) != Some("session_meta") {
@@ -80,6 +81,9 @@ pub fn session_meta(first_line: &str) -> Option<(String, String, Option<i64>)> {
     let payload = parsed.get("payload")?;
     // Ignore sub-agent threads (`payload.source.subagent` or `payload.parent_thread_id`).
     if payload.get("parent_thread_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    if payload.get("thread_source").and_then(Value::as_str) == Some("tui_side_chat") {
         return None;
     }
     if let Some(source) = payload.get("source") {

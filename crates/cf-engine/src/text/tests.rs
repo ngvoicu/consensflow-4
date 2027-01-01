@@ -973,6 +973,20 @@ fn person_notes_on_a_waiting_terminal_name_it_and_how_to_open_it() {
         "Worker w1 on T-1 has a sub-agent (agent-1) waiting for permission approval in its terminal: Approve \
              Bash: rm -rf . Open its terminal (cf4 screen w1 T-1) and answer it there."
     );
+    // What the harness itself asks as it starts is no sub-agent's.
+    let startup = member_child_blocked_body(
+        MemberRole::Worker,
+        "w1",
+        "startup/hooks",
+        Some(cf_proto::BlockedKind::Permission),
+        None,
+        Some("T-1"),
+    );
+    assert_eq!(
+        startup,
+        "Worker w1 on T-1 has a startup question of its harness's (startup/hooks) waiting for permission approval \
+             in its terminal. Open its terminal (cf4 screen w1 T-1) and answer it there."
+    );
     let child_long_id = member_child_blocked_body(
         MemberRole::Chief,
         "boss",

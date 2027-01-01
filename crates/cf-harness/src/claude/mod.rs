@@ -706,6 +706,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -741,6 +742,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         // Only the file's path is on the command line, which `cmd.exe` reads as it is.
         assert!(shim.briefed);
@@ -770,6 +772,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         assert!(!spec.briefed);
         // The launch's settings alone: no role file.
@@ -803,6 +806,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             })
         };
         let spec = launched(&["do the thing".to_owned()]);
@@ -1321,6 +1325,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             })
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";

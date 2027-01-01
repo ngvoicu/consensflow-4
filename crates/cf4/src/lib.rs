@@ -850,42 +850,31 @@ fn sub_agent_refused() -> catalog::CatalogError {
     catalog::CatalogError::new(catalog::CatalogError::BOARD_REFUSED, cf_harness::session_role::SUB_AGENT_REFUSED)
 }
 
-/// What a harness's own hook is handed as a session starts (or completes a turn via Codex
-/// `--notify`), recording the root session ID on the host and, unless `quiet`, answering with what a
-/// session of the terminal's own lacks of its member's role brief, as the host says (the launch's
-/// `role` file where none answers, `ARCH-16`; `cf_harness::session_role`).
+/// What a harness's own hook is handed as a session or a turn starts, recording the root session ID on
+/// the host and, unless `quiet`, answering with what a session of the terminal's own lacks of its
+/// member's role brief, as the host says (the launch's `role` file where none answers, `ARCH-16`;
+/// `cf_harness::session_role`).
 /// Never fails or writes to stderr so a hook never blocks its harness.
 fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocation: &Invocation, cwd: &Path) {
-    let Command::SessionRole { role, mode, payload } = &invocation.command else {
+    let Command::SessionRole { role, mode } = &invocation.command else {
         return;
     };
-    let (role, mode, payload) = (role.as_deref(), *mode, payload.as_deref());
+    let (role, mode) = (role.as_deref(), *mode);
     let limit = match mode {
         SessionRoleMode::StatusLine => 256 * 1024,
         SessionRoleMode::StopFailure => 64 * 1024,
         _ => cf_harness::session_role::EVENT_MOST,
     };
-    let event = match payload {
-        Some(raw) => {
-            if raw.len() as u64 > cf_harness::session_role::EVENT_MOST {
-                return;
-            }
-            raw.as_bytes().to_vec()
-        }
-        None => {
-            let mut buf = Vec::new();
-            let mut reader = input;
-            if std::io::Read::take(&mut reader, limit + 1).read_to_end(&mut buf).is_err() {
-                return;
-            }
-            if buf.len() as u64 > limit {
-                // Read to its end all the same: a harness still writing it would find its pipe broken.
-                let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                return;
-            }
-            buf
-        }
-    };
+    let mut event = Vec::new();
+    let mut reader = input;
+    if std::io::Read::take(&mut reader, limit + 1).read_to_end(&mut event).is_err() {
+        return;
+    }
+    if event.len() as u64 > limit {
+        // Read to its end all the same: a harness still writing it would find its pipe broken.
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        return;
+    }
     let mark_turn = || {
         on_the_hooks_line(env, invocation, cwd, None, async |line| line.call(BoardCall::Started).await.ok());
     };
@@ -992,7 +981,7 @@ fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, env: &Env, invocat
         // The host is told the session, where the harness names it, and nothing is printed but to
         // one just compacted, named or not, that lacks something: the team a Chief or a Counsel was
         // told, rules that changed.
-        SessionRoleMode::Quiet | SessionRoleMode::Notify => {
+        SessionRoleMode::Quiet => {
             if compacted {
                 on_the_hooks_line(env, invocation, cwd, session, async |line| {
                     let moment = Moment { compacted, ..Moment::default() };

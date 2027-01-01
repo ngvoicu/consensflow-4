@@ -5,7 +5,7 @@
 //! server too: its tools are approved for the launch, its settings (the member's pass among them)
 //! reach it by name from the pane's environment and never on the command line, and Codex's own
 //! instructions carry the member's role text. A message goes in by `codex queue` once this run has
-//! proven its live root conversation (via a bound MCP call or its turn-end hook); the board's one
+//! proven its live root conversation (via a bound MCP call or the hook of a prompt); the board's one
 //! line is typed only as the run's first line before any key of the person's reaches the terminal.
 
 use crate::{
@@ -102,6 +102,12 @@ const FLAGS: &[Flag] = &[
               board then types the request once Codex is idle",
     },
     Flag {
+        flag: "-- <the board's line for its inbox>",
+        why: "the same, where something waits for the team member as its terminal starts: Codex runs \
+              it once any question of its own at startup is answered, after which the board may type \
+              nothing there",
+    },
+    Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
         why: "hands the board's settings (the host's socket, the member's role) to the commands \
               the agent runs; Codex does not pass the pane's own environment on when the person's \
@@ -115,21 +121,16 @@ const FLAGS: &[Flag] = &[
         why: "only when the team member's model was picked at an effort: one setting for this run",
     },
     Flag {
-        flag: "-c notify=[<cf4>,\"session-role\",\"--notify\"]",
-        why: "captures Codex's thread id on turn completion even when the person only talks in the \
-              terminal before any board tool is called (not a sub-agent's, whose turn names no \
-              `client`); added only when keeping the conversation \
-              and when the person's config.toml and own arguments define no notify command.",
-    },
-    Flag {
         flag: "-c hooks.SessionStart=<role hook>",
         why:
             "supplies the current role and rules on resumed conversations and standing seats, including before a typed \
               first prompt; after a compaction, with the whole team again for the Chief and Counsel",
     },
     Flag {
-        flag: "-c hooks.UserPromptSubmit=<team hook>",
-        why: "gives the Chief and Counsel team news as each turn starts",
+        flag: "-c hooks.UserPromptSubmit=<prompt hook>",
+        why: "names the conversation each prompt goes into, so that the board's messages go to the one \
+              shown, also where the person only talks in the terminal; gives the Chief and Counsel team \
+              news with it",
     },
     Flag { flag: "-c hooks.PostToolUse=<waiting messages hook>", why: "says after a tool call how many messages wait" },
     Flag {
@@ -375,15 +376,6 @@ fn own_config(own: crate::OwnSettings<'_>) -> Option<toml::Table> {
         crate::OwnSettings::Read(text) => text.parse().ok(),
         crate::OwnSettings::Unread => None,
     }
-}
-
-/// Whether the user already defined a top-level `notify` command in `~/.codex/config.toml`
-/// (or it could not be read safely) or passed `notify=...` in their own arguments. Read-only:
-/// never writes to Codex's config.
-pub(crate) fn has_user_notify(own: crate::OwnSettings<'_>, args: &[String]) -> bool {
-    let notify = crate::pick::Options { settings: &["notify"], ..Default::default() };
-    let (named, _) = crate::pick::take_out(&Codex.pick_flags(), &notify, args);
-    !named.is_empty() || own_config(own).is_none_or(|config| config.contains_key("notify"))
 }
 
 /// The person's own developer instructions, which a launch's take the place of (`m-3430`): the
@@ -728,15 +720,6 @@ impl Harness for Codex {
         for (name, value) in &for_commands {
             set(&mut args, format!("shell_environment_policy.set.{name}"), toml_string(value));
         }
-        // Capture Codex's thread id when a turn completes, without writing `~/.codex/config.toml`
-        // and without replacing a user-defined `notify` command.
-        if member.conversation.is_some() && !has_user_notify(member.own_settings, member.args) {
-            set(
-                &mut args,
-                "notify".to_owned(),
-                format!("[{},\"session-role\",\"--notify\"]", toml_string(&member.cf4.to_string_lossy())),
-            );
-        }
         // Session flags are separate from file-based hooks. A member's own explicit
         // inline overrides still come last and cannot inherit trust for a changed command.
         let files = hooks::install(member, &mut args).into_iter().collect();
@@ -805,10 +788,11 @@ impl Harness for Codex {
             }
         }
         args.splice(brief_at..brief_at, put);
-        // Last, after `resume <thread>` too: Codex runs it once its thread and the board's server
-        // are up, ahead of a line typed meanwhile (0.179.0). It is plain words to `cmd.exe`.
-        let boot = member.role_boot.filter(|_| !briefed && !crate::may_hold_a_prompt(&own_args, TAKES_A_VALUE));
-        if let Some(line) = boot {
+        // Last, after `resume <thread>` too: Codex runs it once its thread is up, after any question
+        // of its own at startup is answered and ahead of a line typed meanwhile (0.180.0). It is plain
+        // words to `cmd.exe`.
+        let first = member.role_boot.filter(|_| !briefed).or(member.waiting);
+        if let Some(line) = first.filter(|_| !crate::may_hold_a_prompt(&own_args, TAKES_A_VALUE)) {
             args.extend(["--".to_owned(), line.to_owned()]);
         }
 
@@ -921,6 +905,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -1090,6 +1075,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
@@ -1177,8 +1163,6 @@ mod tests {
         let huge = format!("developer_instructions=\"{}\"", "a".repeat(crate::ARGV_SAFE_BOUND));
         let (briefed, set, _) = launched(&["-c", &huge], crate::OwnSettings::None, false);
         assert_eq!((briefed, set.as_deref()), (false, Some(&huge["developer_instructions=".len()..])));
-        // Read their config's own setting where none of the member's is set, and its notify.
-        assert!(!has_user_notify(crate::OwnSettings::Read(config), &[]));
     }
 
     fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {
@@ -1200,6 +1184,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -1304,6 +1289,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         assert!(!shim.briefed);
         assert_eq!(config(&shim, "developer_instructions"), None);
@@ -1328,6 +1314,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -1349,8 +1336,8 @@ mod tests {
         assert_eq!(crate::argv_bytes("codex", &spec.args), crate::ARGV_SAFE_BOUND - room % 2);
         assert_eq!(config(&spec, "developer_instructions"), Some(format!("\"{fits}\"").as_str()));
         let at = spec.args.iter().position(|arg| arg.starts_with("developer_instructions=")).unwrap();
-        let notify = spec.args.iter().position(|arg| arg.starts_with("notify=")).unwrap();
-        assert!(at < notify && before_memory(&spec.args).last().unwrap() == "--search");
+        let hooks = spec.args.iter().position(|arg| arg.starts_with("hooks.")).unwrap();
+        assert!(at < hooks && before_memory(&spec.args).last().unwrap() == "--search");
         assert_eq!(spec.args[spec.args.len() - 2..], ["resume", "thread-1"]);
         // One byte past it: left off, and the rest of the command line as it is without one.
         let past = launch_briefed(&"a".repeat(room + 1), &own);
@@ -1426,6 +1413,7 @@ mod tests {
                     pre_turn: false,
                     native_memory_enabled: false,
                     role_boot: None,
+                    waiting: None,
                 });
                 assert!(!spec.args.iter().any(|arg| arg.contains(secret)), "{:?}", spec.args);
                 assert!(!spec.args.iter().any(|arg| arg.contains("include_only")), "{:?}", spec.args);
@@ -1476,64 +1464,48 @@ mod tests {
         assert_eq!(toml_string("bell\u{7}"), "\"bell\\u0007\"");
     }
 
+    /// The person's own `notify` command is theirs: a launch sets none over it, nor beside it.
     #[test]
-    fn notify_captures_thread_id_without_overwriting_user_notify() {
-        let with_conv = |own: crate::OwnSettings<'_>, args: &[String]| {
-            installed(&MemberLaunch {
-                conversation: Some(Conversation::New { name: "ignored" }),
-                model: None,
-                effort: None,
-                args,
-                cwd: Path::new("/work/demo"),
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/Applications/ConsensFlow 4/cf4"),
-                agent_env: &[],
-                mcp: None,
-                role_brief: "You are Counsel.",
-                board_only_ask: false,
-                own_settings: own,
-                global_settings: crate::OwnSettings::None,
-                via_batch_shim: false,
-                pre_turn: false,
-                native_memory_enabled: false,
-                role_boot: None,
-            })
-        };
-        let added = with_conv(crate::OwnSettings::None, &[]);
-        assert_eq!(config(&added, "notify"), Some(r#"["/Applications/ConsensFlow 4/cf4","session-role","--notify"]"#));
-        // Commented notify or nested table notify does NOT block adding top-level notify.
-        let benign = "# notify = [\"say\", \"hi\"]\nmodel = \"gpt-6\"\n[tools]\nnotify = true\n";
-        assert!(config(&with_conv(crate::OwnSettings::Read(benign), &[]), "notify").is_some());
-        // Top-level user notify, unreadable config.toml, or user `-c notify=...` leaves notify untouched.
-        for own in [
-            crate::OwnSettings::Read("notify = [\"say\", \"done\"]\n"),
-            crate::OwnSettings::Read("\"notify\" = [\"afplay\"]\n"),
-            crate::OwnSettings::Unread,
-        ] {
-            assert_eq!(config(&with_conv(own, &[]), "notify"), None, "{own:?}");
-        }
-        for own_args in
-            [vec!["-c".to_owned(), "notify=[\"echo\"]".to_owned()], vec!["--config=notify=[\"echo\"]".to_owned()]]
-        {
-            let spec = with_conv(crate::OwnSettings::None, &own_args);
-            assert!(
-                !spec.args.iter().any(|a| a.contains("--notify")),
-                "must not inject notify when user passed {own_args:?}: {:?}",
-                spec.args
-            );
-        }
-        // Conversation not kept -> no notify added.
+    fn a_launch_leaves_notify_to_the_person() {
+        let own = ["-c".to_owned(), "notify=[\"echo\"]".to_owned()];
         assert_eq!(config(&launch(None, &[], None), "notify"), None);
-        // own_settings resolves CODEX_HOME/config.toml else ~/.codex/config.toml.
-        assert_eq!(
-            Codex.own_settings(&crate::HostEnv::empty(Path::new("/home/me")), &[]),
-            Some(Path::new("/home/me/.codex/config.toml").to_path_buf())
-        );
+        assert_eq!(config(&launch(None, &own, None), "notify"), Some("[\"echo\"]"));
+    }
+
+    #[test]
+    fn the_persons_settings_are_read_in_codexs_own_home() {
+        let home = crate::HostEnv::empty(Path::new("/home/me"));
+        assert_eq!(Codex.own_settings(&home, &[]), Some("/home/me/.codex/config.toml".into()));
         let lookup = |k: &str| (k == "CODEX_HOME").then(|| Path::new("/custom/codex").to_path_buf());
-        assert_eq!(
-            Codex.own_settings(&crate::HostEnv::new(Path::new("/home/me"), &lookup), &[]),
-            Some(Path::new("/custom/codex/config.toml").to_path_buf())
-        );
+        let custom = crate::HostEnv::new(Path::new("/home/me"), &lookup);
+        assert_eq!(Codex.own_settings(&custom, &[]), Some("/custom/codex/config.toml".into()));
+    }
+
+    /// Something waits as the terminal starts: Codex starts on the line for it, told its role or not, in a
+    /// new conversation or one taken up. Never beside a prompt of the member's own, and the request to
+    /// read its role, which is answered with the same inbox, goes first.
+    #[test]
+    fn a_launch_starts_on_the_line_for_what_waits() {
+        const LINE: &str = "Read your board inbox with inbox_read.";
+        const BOOT: &str = "Read your role.";
+        let long = "x".repeat(crate::ARGV_SAFE_BOUND);
+        let prompt = ["Hi".to_owned()];
+        for conversation in [Conversation::New { name: "ignored" }, Conversation::TakeUp { name: "thread-1" }] {
+            let starts_on = |args: &[String], role_brief: &str, role_boot| {
+                let spec = Codex.launch(&MemberLaunch {
+                    conversation: Some(conversation),
+                    role_brief,
+                    role_boot,
+                    waiting: Some(LINE),
+                    ..crate::tests::member_launch(args, false)
+                });
+                spec.args.iter().rposition(|arg| arg == "--").map(|at| spec.args[at + 1..].to_vec())
+            };
+            assert_eq!(starts_on(&[], "You are a worker.", None), Some(vec![LINE.to_owned()]));
+            assert_eq!(starts_on(&[], "You are the Chief.", Some(BOOT)), Some(vec![LINE.to_owned()]));
+            assert_eq!(starts_on(&[], &long, Some(BOOT)), Some(vec![BOOT.to_owned()]));
+            assert_eq!(starts_on(&prompt, "You are a worker.", None), None);
+        }
     }
 
     /// A Codex thread id is a UUIDv7, and says when the thread began; the rollout of this one is

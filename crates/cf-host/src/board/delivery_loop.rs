@@ -134,7 +134,15 @@ impl LivePane {
     }
 
     fn person_keys(&mut self, now: UptimeMs, bytes: &[u8]) -> PersonKeys {
-        self.had_person_input = true;
+        if !std::mem::replace(&mut self.had_person_input, true) {
+            // That it came and whether it was the pointer, never what it was: what is held back for
+            // the person's hand in a terminal can then be told from the log.
+            tracing::info!(
+                pane_id = self.pane_id,
+                pointer = bytes.starts_with(b"\x1b[<"),
+                "first input of the person's"
+            );
+        }
         let waiting = self.telling.line_waits_for_enter();
         let enter_alone = cf_engine::unsent::is_enter_alone(bytes);
         let untouched_boot = self.telling.role_boot_in_prompt() && !self.telling.prompt_held();
@@ -605,7 +613,8 @@ impl BoardRuntime {
             let Ok(_held) = gate.try_lock() else {
                 return false;
             };
-            let Some(run) = self.take_errored(key, pane_id) else {
+            let Some(run) = self.take_while(key, pane_id, |telling| telling.state() == Some(ProgramState::Error))
+            else {
                 return false;
             };
             run
@@ -613,12 +622,14 @@ impl BoardRuntime {
         self.end_to_start_again(&run)
     }
 
-    /// Takes the run of `key`'s terminal as [`Self::take_to_start_again`] does, only while it is in its
-    /// error and may be started again.
-    fn take_errored(&self, key: PaneKey, pane_id: &str) -> Option<cf_ledger::StopRun> {
-        let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-            live.pane_id == pane_id && !live.command_running() && live.telling.state() == Some(ProgramState::Error)
-        });
+    /// Takes the run of `key`'s terminal as [`Self::take_to_start_again`] does, only while `still` is
+    /// so of it and it may be started again.
+    fn take_while(&self, key: PaneKey, pane_id: &str, still: impl Fn(&Telling) -> bool) -> Option<cf_ledger::StopRun> {
+        let still = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.pane_id == pane_id && !live.command_running() && still(&live.telling));
         (still && self.may_start_again(key)).then(|| self.take_to_start_again(key, pane_id)).flatten()
     }
 
@@ -1228,7 +1239,7 @@ impl BoardRuntime {
         /// Whether `live`'s board link permits dispatching `Step::Run` (`CID-07`, `CID-A4`).
         /// On a linked pane, an ordinary dispatch or any `Proof::Call` strictly requires the link
         /// `ready()` with `conn.id == proof_conn`; a `FirstOnly` dispatch before MCP connects is
-        /// allowed only when `link.state == Pending` and `proof_conn.is_none()` (`Proof::TurnEnd`).
+        /// allowed only when `link.state == Pending` and `proof_conn.is_none()` (`Proof::Prompt`).
         fn run_link_ok(live: &LivePane, first: bool) -> bool {
             match &live.link {
                 None => true,
@@ -1490,10 +1501,20 @@ impl BoardRuntime {
             }
         };
         if let Planned::StartAgain { upto } = planned {
-            let Some(run) = self.take_errored(key, &pane_id) else {
-                // It rests, or is held by something else: no clock tries this again (`QM-11`).
-                if let Some(live) = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()) {
-                    live.telling.not_started_again(upto);
+            let asked_for = |telling: &Telling| telling.state() == Some(ProgramState::Error) || telling.untried();
+            let rest = self.board.active_cooldown(key.member).ok().flatten();
+            let Some(run) = self.take_while(key, &pane_id, asked_for) else {
+                let mut slots = self.slots();
+                let Some(slot) = slots.get_mut(&key) else { return };
+                match &mut slot.live {
+                    // It was told nothing, and still is to be: asked again as its member's rest ends, and
+                    // by each pass that comes.
+                    Some(live) if matches!(live.door, DeliveryDoor::Command { .. }) => {
+                        slot.rest_until = rest.map(|rest| EpochMs::from_raw(rest.until_ms));
+                    }
+                    // It rests, or is held by something else: no clock tries this again (`QM-11`).
+                    Some(live) => live.telling.not_started_again(upto),
+                    None => {}
                 }
                 return;
             };
@@ -1629,8 +1650,9 @@ impl BoardRuntime {
                 {
                     None => cf_engine::Outcome::NotStarted,
                     Some(program) => {
-                        let path = crate::found::programs_path(&me.cfg.env);
-                        let command = cf_process::Program::new(program).args(filled).env("PATH", path);
+                        // As its terminal was started: what the harness is told apart by there, its own
+                        // home among it, may be set in the person's login shell alone.
+                        let command = crate::quota::program_at(&me.cfg.env, &program).args(filled);
                         match command.outcome_within(COMMAND_LIMIT) {
                             cf_process::CommandOutcome::NotStarted(_) => cf_engine::Outcome::NotStarted,
                             cf_process::CommandOutcome::Exited(Some(0)) => cf_engine::Outcome::Exit(true),

@@ -791,6 +791,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -898,6 +899,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             })
             .args;
         but_hooks(&args)
@@ -1077,6 +1079,7 @@ mod tests {
                 pre_turn: false,
                 native_memory_enabled: false,
                 role_boot: None,
+                waiting: None,
             })
         };
         // Its commands are told the thread's variable too, which the server is started without.
@@ -1131,6 +1134,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 

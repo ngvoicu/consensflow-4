@@ -58,9 +58,9 @@ pub enum Way {
 pub enum Proof {
     /// A board call on this run's bound member line while ready.
     Call,
-    /// This run's own turn-end hook (`BoardCall::Started`), refused while a turn runs or after
-    /// any selection change since that turn began.
-    TurnEnd,
+    /// A hook its harness runs as it takes a prompt up, which names the conversation the prompt went
+    /// into: taken only as [`Telling::thread_proved`] says.
+    Prompt,
 }
 
 /// What became of one dispatched command-door invocation (`CID-04`).
@@ -128,7 +128,8 @@ pub enum Step {
         selection: u64,
     },
     /// End the pane and start it again on its conversation, to be told of `upto` there: its harness
-    /// may not be told in the error it stands in ([`Telling::never_telling_in_error`]). Where that
+    /// may not be told in the error it stands in ([`Telling::never_telling_in_error`]), or nothing may
+    /// be typed into it any more and it has had no turn that could prove its conversation. Where that
     /// may not be, [`Telling::not_started_again`].
     StartAgain {
         upto: i64,
@@ -234,8 +235,16 @@ pub struct Telling {
     /// Monotonic counter raised whenever the live conversation could have changed (another
     /// session heard, `session_switched`, a sent harness command, or a new link connection).
     selection: u64,
-    /// `selection` when the turn under way (or the last turn) began (`CID-04`).
-    turn_selection: u64,
+    /// The conversation a prompt's hook named in the turn under way, or the last one (`CID-04`).
+    turn_session: Option<String>,
+    /// The conversations prompts' hooks named in a turn its harness has reported and [`Telling::status`]
+    /// is yet to be told of, as they came. Two settle that neither is proven: no more are kept.
+    early_prompts: Vec<String>,
+    /// The person sent a prompt of theirs in this pane. Its harness may take it up only later.
+    prompt_sent: bool,
+    /// Since that turn began, or the pane started, another conversation may have come to be shown:
+    /// the person sent a command of the harness's own, or two conversations named themselves.
+    shown_unsure: bool,
     /// `selection` at which `self.session` was last proven by this run (`CID-04`).
     proved: Option<u64>,
     /// A durable reminder stands for this member and task (`CID-I5`); blocks all delivery on
@@ -300,7 +309,10 @@ impl Telling {
             pending_command: None,
             person_touched: false,
             selection: 0,
-            turn_selection: 0,
+            turn_session: None,
+            early_prompts: Vec::new(),
+            prompt_sent: false,
+            shown_unsure: false,
             proved: None,
             reminder: false,
             door_failed: false,
@@ -402,10 +414,16 @@ impl Telling {
             Some(ProgramState::Blocked | ProgramState::Error) => was_in_turn,
             Some(ProgramState::Idle | ProgramState::Done) | None => false,
         };
+        // Any other report than that their turn began leaves them behind.
+        let early_prompts = std::mem::take(&mut self.early_prompts);
         if self.in_turn && !was_in_turn {
             self.turn_took_telling = told_not_taken;
             self.turn_to_read = told_not_taken;
-            self.turn_selection = self.selection;
+            self.turn_session = None;
+            self.shown_unsure = false;
+            for session in &early_prompts {
+                self.thread_proved(session, Proof::Prompt);
+            }
         }
         state.is_some_and(|now| turn_ended(was_in_turn, now))
     }
@@ -438,6 +456,13 @@ impl Telling {
         self.turn_to_read = self.turn_took_telling;
         self.sent_went_with_the_turn();
         true
+    }
+
+    /// Whether nothing went on in the pane yet: no turn, no conversation that named itself, and nothing
+    /// the person sent, be it a prompt its harness has yet to take up or a command of its harness's own,
+    /// which may have chosen another conversation.
+    pub fn untried(&self) -> bool {
+        !self.turn_seen && !self.prompt_sent && self.session.is_none() && !self.shown_unsure
     }
 
     /// Whether a turn of the agent's is under way: see the field.
@@ -555,6 +580,7 @@ impl Telling {
     /// Keys the person typed into the pane. Says whether they sent the agent something of theirs.
     pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) -> bool {
         self.person_touched = true;
+        self.early_prompts.clear();
         self.door_failed = false;
         self.keys_at_ms = Some(now_ms);
         self.call_off_error_retry();
@@ -611,6 +637,7 @@ impl Telling {
             }
             // Any sent harness command (`/new`, `/resume`, `/fork`, `/model`, ...) may have
             // switched conversations without reporting anything; Esc never restores proof.
+            self.shown_unsure = true;
             self.selection = self.selection.wrapping_add(1);
         } else if closes_a_screen(bytes) {
             self.screen_open = false;
@@ -621,7 +648,9 @@ impl Telling {
             self.phase = DeliveryPhase::Idle;
             self.forget_told();
         }
-        self.draft.take_text_sent()
+        let wrote = self.draft.take_text_sent();
+        self.prompt_sent |= wrote;
+        wrote
     }
 
     /// Whether the person typed something into the prompt and did not send it.
@@ -710,6 +739,7 @@ impl Telling {
     /// board's in the prompt still owed its Enter, and a turn under way, keep their telling; the
     /// person's last key still keeps the board's hands off it for its while.
     pub fn session_switched(&mut self, session: &str) {
+        self.early_prompts.clear();
         if self.session.is_none() || self.session.as_deref() == Some(session) {
             self.selection = self.selection.wrapping_add(1);
         }
@@ -742,24 +772,47 @@ impl Telling {
         self.selection
     }
 
-    /// Called by the host when a new board-link connection becomes ready: voids any earlier
-    /// conversation proof (`CID-04`, `CID-06`).
+    /// Called by the host when a board-link connection after the run's first becomes ready: voids any
+    /// earlier conversation proof (`CID-04`, `CID-06`).
     pub fn selection_changed(&mut self) {
+        self.early_prompts.clear();
         self.selection = self.selection.wrapping_add(1);
     }
 
-    /// Records a root conversation proven by this run itself (`Proof::Call` or `Proof::TurnEnd`).
-    /// A `TurnEnd` proof is refused — and only heard — while a turn is under way or if
-    /// `selection` has changed since that turn began (`CID-04`).
+    /// Records a root conversation proven by this run itself (`CID-04`). A prompt's hook proves it only
+    /// in a turn under way, before the person sent a command there: a conversation left at work runs on,
+    /// and its hooks come late. Of two that name themselves in one turn, neither is proven. A hook that
+    /// proves nothing is not heard either.
     pub fn thread_proved(&mut self, session: &str, how: Proof) -> bool {
-        let refused = how == Proof::TurnEnd && (self.in_turn || self.selection != self.turn_selection);
-        self.session(session);
-        if refused {
-            return false;
+        if how == Proof::Prompt {
+            if !self.in_turn || self.shown_unsure {
+                return false;
+            }
+            if self.turn_session.as_deref().is_some_and(|named| named != session) {
+                self.shown_unsure = true;
+                self.selection = self.selection.wrapping_add(1);
+                return false;
+            }
+            self.turn_session = Some(session.to_owned());
         }
+        self.session(session);
         self.proved = Some(self.selection);
         self.door_failed = false;
         true
+    }
+
+    /// A prompt's hook names `session` in a turn its harness has reported, and [`Self::status`] is yet to
+    /// be told of (`T-3546`). It proves nothing until then, and is judged then as any in its turn
+    /// ([`Self::thread_proved`]). A key of the person's, another conversation or any other report drops it.
+    pub fn prompt_named_early(&mut self, session: &str) {
+        if self.early_prompts.len() < 2 && !self.early_prompts.iter().any(|named| named == session) {
+            self.early_prompts.push(session.to_owned());
+        }
+    }
+
+    /// The conversation a prompt's hook named in the turn under way, or the last one, proven or not.
+    pub fn turn_session(&self) -> Option<&str> {
+        self.turn_session.as_deref()
     }
 
     /// Whether a session is known and its proof matches the current selection (`CID-04`).
@@ -1123,6 +1176,10 @@ impl Telling {
                     }
                 } else if !self.person_touched {
                     Step::TypeLine { upto }
+                } else if self.untried() {
+                    // A key or a click of the person's and no turn: only a turn proves the conversation,
+                    // and only the line would begin one. Started again, it is started on the line.
+                    Step::StartAgain { upto }
                 } else {
                     Step::Nothing
                 }
@@ -3945,61 +4002,110 @@ mod tests {
         assert_eq!(t.next(after_quiet, Some(1), false), Step::Run { session: "A".into(), upto: 1, selection: sel_a2 });
     }
 
+    /// A conversation left at work goes on behind the one shown, and its hooks with it (`/new` in a
+    /// turn, a message queued there): no name proves the conversation but the first in a turn under way.
     #[test]
-    fn command_door_turn_end_proof_refused_during_turn_and_after_sent_command() {
-        // Refused while a turn is under way.
-        let mut t = idle(CODEX);
-        t.keys(1_000, b"hi");
-        t.keys(1_000, b"\r");
-        t.status(1_100, Some(Working));
-        assert!(!t.thread_proved("thread-1", Proof::TurnEnd));
-        assert!(!t.thread_fresh());
-        // Accepted once that turn ends with no command sent since it began.
+    fn a_prompts_hook_proves_the_conversation_only_in_a_turn_nothing_was_switched_in() {
+        let in_turn = || {
+            let mut t = idle(CODEX);
+            t.keys(1_000, b"hi");
+            t.keys(1_000, b"\r");
+            t.status(1_100, Some(Working));
+            t
+        };
+        // In its turn, both hooks of its first prompt. What waits goes to it once it is at rest.
+        let mut t = in_turn();
+        assert!(t.thread_proved("thread-1", Proof::Prompt) && t.thread_proved("thread-1", Proof::Prompt));
         t.status(5_000, Some(Done));
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
-        assert!(t.thread_fresh());
-        assert_eq!(
-            t.next(1_000 + PERSON_QUIET_MS, Some(1), false),
-            Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
-        );
-
-        // Refused if a command was sent after the turn ended (before the stale hook arrived).
-        let mut t = idle(CODEX);
-        t.keys(1_000, b"hi");
-        t.keys(1_000, b"\r");
-        t.status(1_100, Some(Working));
-        t.status(5_000, Some(Done));
-        t.keys(5_100, b"/new");
-        t.keys(5_100, b"\r");
-        assert!(!t.thread_proved("thread-old", Proof::TurnEnd));
-        assert!(!t.thread_fresh());
-        t.keys(6_000, b"\x1b");
-        let later = 6_000 + PERSON_QUIET_MS;
-        assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed));
-        assert_eq!(t.next(later, Some(1), false), Step::Nothing);
-
-        // Refused if a command was sent during the turn.
-        let mut t = idle(CODEX);
-        t.keys(1_000, b"hi");
-        t.keys(1_000, b"\r");
-        t.status(1_100, Some(Working));
+        let run = Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() };
+        assert_eq!(t.next(1_000 + PERSON_QUIET_MS, Some(1), false), run);
+        // Between turns: not taken, nor heard.
+        assert!(!t.thread_proved("thread-left", Proof::Prompt));
+        assert!(t.thread_fresh() && t.known_session() == Some("thread-1"));
+        // After a command sent in that turn, whatever became of it.
+        let mut t = in_turn();
         t.keys(2_000, b"/resume");
         t.keys(2_000, b"\r");
+        assert!(!t.thread_proved("thread-left", Proof::Prompt) && !t.thread_fresh());
+        // The next turn says anew which it is.
         t.status(5_000, Some(Done));
-        assert!(!t.thread_proved("thread-old", Proof::TurnEnd));
-        assert!(!t.thread_fresh());
+        t.status(6_000, Some(Working));
+        assert!(t.thread_proved("thread-2", Proof::Prompt));
+        // Two in one turn: whichever came first, neither is taken.
+        assert!(!t.thread_proved("thread-left", Proof::Prompt) && !t.thread_fresh());
+        assert!(!t.thread_proved("thread-2", Proof::Prompt) && !t.thread_fresh());
+        t.status(9_000, Some(Done));
+        let later = 9_000 + PERSON_QUIET_MS;
+        assert_eq!(t.next(later, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed));
+        // A call of its own, which carries its name, settles it.
+        assert!(t.thread_proved("thread-2", Proof::Call));
+        assert!(matches!(t.next(later, Some(1), false), Step::Run { .. }));
+    }
 
-        // Accepted even if the first session name was heard mid-turn (not a switch to another name).
-        let mut t = idle(CODEX);
-        t.keys(1_000, b"hi");
-        t.keys(1_000, b"\r");
-        t.status(1_100, Some(Working));
-        t.session("thread-1");
-        assert!(!t.thread_fresh());
-        t.status(5_000, Some(Done));
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
-        assert!(t.thread_fresh());
+    /// The harness runs the hook as it begins the turn, and the board may be told of the turn only after.
+    #[test]
+    fn a_prompts_hook_ahead_of_its_turns_report_is_judged_as_the_turn_begins() {
+        let sent = || {
+            let mut t = idle(CODEX);
+            t.keys(1_000, b"/new");
+            t.keys(1_000, b"\r");
+            t.keys(1_000, b"hi");
+            t.keys(1_000, b"\r");
+            t
+        };
+        let fresh_after = |t: &mut Telling, state| {
+            t.status(1_100, Some(state));
+            t.thread_fresh()
+        };
+        // Both hooks of its first prompt. Nothing is proven, nor heard, before the turn is.
+        let mut t = sent();
+        t.prompt_named_early("thread-1");
+        t.prompt_named_early("thread-1");
+        assert!(!t.thread_fresh() && t.known_session().is_none());
+        assert!(fresh_after(&mut t, Working));
+        assert_eq!((t.known_session(), t.turn_session()), (Some("thread-1"), Some("thread-1")));
+        // One of another conversation after it, in the turn or ahead of it too: neither is proven.
+        assert!(!t.thread_proved("thread-left", Proof::Prompt) && !t.thread_fresh());
+        for names in [["thread-left", "thread-1", "thread-1"], ["thread-1", "thread-left", "thread-1"]] {
+            let mut t = sent();
+            names.iter().for_each(|name| t.prompt_named_early(name));
+            assert!(!fresh_after(&mut t, Working), "{names:?}");
+            assert!(!t.thread_proved("thread-1", Proof::Prompt), "{names:?}");
+        }
+        // It is of that turn alone: whatever comes first leaves it behind for good.
+        type Comes = fn(&mut Telling);
+        let between: [(&str, Comes); 7] = [
+            ("a key", |t| {
+                t.keys(1_050, b"x");
+            }),
+            ("a command", |t| {
+                t.keys(1_050, b"/new");
+                t.keys(1_050, b"\r");
+            }),
+            ("a switch", |t| t.session_switched("thread-2")),
+            ("another link", |t| t.selection_changed()),
+            ("idle", |t| {
+                t.status(1_050, Some(Idle));
+            }),
+            ("done", |t| {
+                t.status(1_050, Some(Done));
+            }),
+            ("a report taken back", |t| {
+                t.status(1_050, None);
+            }),
+        ];
+        for (what, comes) in between {
+            let mut t = sent();
+            t.prompt_named_early("thread-left");
+            comes(&mut t);
+            assert!(!fresh_after(&mut t, Working), "{what}");
+            assert_eq!(t.turn_session(), None, "{what}");
+        }
+    }
 
+    #[test]
+    fn a_switch_keeps_only_the_proof_it_was_made_on() {
         // session_switched_keeping_proof preserves a freshly recorded proof only at its exact selection.
         let mut t = idle(CODEX);
         assert!(t.thread_proved("thread-2", Proof::Call));
@@ -4074,10 +4180,11 @@ mod tests {
 
     #[test]
     fn command_door_never_types_or_presses_enter_after_first_person_key() {
-        // 1. Key in Idle before proof: no TypeLine, ever.
+        // 1. Key in Idle before proof: no TypeLine, ever. It is started again, once left alone.
         let mut t = idle(CODEX);
         t.keys(1_000, b"\x1b[B");
-        assert_eq!(t.next(1_000 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(999 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(1_000 + PERSON_QUIET_MS, Some(1), false), Step::StartAgain { upto: 1 });
         assert_eq!(t.held(1_000 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
 
         // 2. Key during LineInPrompt (before Enter): never presses Enter.
@@ -4086,7 +4193,7 @@ mod tests {
         t.line_typed(1_000, 1);
         t.keys(1_100, b"\x1b[B");
         assert_eq!(t.next(1_300, Some(1), false), Step::Nothing);
-        assert_eq!(t.next(1_100 + PERSON_QUIET_MS, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(1_100 + PERSON_QUIET_MS, Some(1), false), Step::StartAgain { upto: 1 });
         assert_eq!(t.held(1_100 + PERSON_QUIET_MS, Some(1)), Some(Hold::ThreadUnconfirmed));
 
         // 3. Key during Entered (even with first_turn_within_ms): never presses Enter again.
@@ -4096,10 +4203,67 @@ mod tests {
         assert_eq!(t.next(1_300, Some(1), false), Step::PressEnter);
         t.enter_pressed(1_300);
         t.keys(1_400, b"\x1b[B");
-        for now in [5_300, 10_000, 20_000, 200_000] {
+        for now in [5_300, 10_000, 1_399 + PERSON_QUIET_MS] {
             assert_eq!(t.next(now, Some(1), false), Step::Nothing, "at {now}");
         }
+        assert_eq!(t.next(20_000, Some(1), false), Step::StartAgain { upto: 1 });
         assert_eq!(t.held(20_000, Some(1)), Some(Hold::ThreadUnconfirmed));
+    }
+
+    /// The person's hand in a terminal that has had no turn leaves nothing that could prove its
+    /// conversation: it is started again, where nothing of theirs is lost by it.
+    #[test]
+    fn command_door_touched_before_any_turn_is_started_again_unless_something_would_be_lost() {
+        let after = |writes: &[&[u8]], turn: bool| {
+            let mut t = idle(CODEX);
+            if turn {
+                t.status(500, Some(Working));
+                t.status(900, Some(Done));
+            }
+            for write in writes {
+                t.keys(1_000, write);
+            }
+            t.next(1_000 + PERSON_QUIET_MS, Some(1), false)
+        };
+        let click: &[u8] = b"\x1b[<0;10;5M\x1b[<0;10;5m";
+        assert_eq!(after(&[], false), Step::TypeLine { upto: 1 });
+        for hand in [click, b"\x1b[B", b"\x1b"] {
+            assert_eq!(after(&[hand], false), Step::StartAgain { upto: 1 }, "{hand:?}");
+            // What it says of itself as the person's next turn begins is waited for.
+            assert_eq!(after(&[hand], true), Step::Nothing, "{hand:?}");
+        }
+        // What they left in the prompt, and the conversation they chose.
+        assert_eq!(after(&[b"half a thought"], false), Step::Nothing);
+        assert_eq!(after(&[b"/new", b"\r"], false), Step::Nothing);
+        assert_eq!(after(&[b"/resume", b"\r", b"\x1b[B", b"\r", b"\x1b"], false), Step::Nothing);
+        // What they sent, which Codex may take up only later: also after a click, and however long.
+        assert_eq!(after(&[b"do this", b"\r"], false), Step::Nothing);
+        assert_eq!(after(&[click, b"do this", b"\x1b[13u", click], false), Step::Nothing);
+        let mut t = idle(CODEX);
+        t.keys(1_000, b"do this");
+        t.keys(1_000, b"\r");
+        assert!(!t.untried());
+        assert_eq!(t.next(1_000 + FIRST_TURN, Some(1), false), Step::Nothing);
+        // An Enter in an empty prompt sends nothing.
+        assert_eq!(after(&[b"\r"], false), Step::StartAgain { upto: 1 });
+        // Its launch line may still begin its turn.
+        let mut t = idle(CODEX).with_first_turn_within_ms(FIRST_TURN);
+        t.role_boot_launched(0);
+        t.keys(1_000, click);
+        assert_eq!(t.next(FIRST_TURN - 1, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(FIRST_TURN, Some(1), false), Step::StartAgain { upto: 1 });
+        // Until it may be, it is held as what it is, and asked for again.
+        assert_eq!(t.held(FIRST_TURN + 1, Some(1)), Some(Hold::ThreadUnconfirmed));
+        assert_eq!(t.next(FIRST_TURN + 1, Some(1), false), Step::StartAgain { upto: 1 });
+        // A turn of the person's own there proves the conversation, and it is told of that message in it.
+        let sent = FIRST_TURN + 1_000;
+        t.keys(sent, b"hello");
+        t.keys(sent, b"\r");
+        t.status(sent + 100, Some(Working));
+        assert!(t.thread_proved("thread-1", Proof::Prompt));
+        t.status(sent + 1_000, Some(Done));
+        let run = Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() };
+        assert_eq!(t.next(sent + PERSON_QUIET_MS, Some(1), false), run);
     }
 
     #[test]
@@ -4163,6 +4327,7 @@ mod tests {
         t.status(1_500, Some(Working));
         assert!(!t.reminder());
         assert_eq!(t.held(1_600, Some(1)), Some(Hold::Working));
+        assert!(t.thread_proved("thread-1", Proof::Prompt));
         assert!(t.status(5_000, Some(Done)));
         assert_eq!(t.held(5_000, Some(1)), Some(Hold::Settling));
         let settled = 5_000 + SETTLE;
@@ -4171,7 +4336,7 @@ mod tests {
         assert_eq!(Hold::ReminderUnresolved.gave_up(), Some(GaveUp::Unconfirmed));
         assert_eq!(t.exhausted_unread(settled, Some(1)), None);
         // Proving the conversation or pressing a key does not re-deliver or hide the unresolved hold.
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
+        assert!(t.thread_proved("thread-1", Proof::Call));
         assert_eq!(t.next(settled + 1_000, Some(1), false), Step::Nothing);
         assert_eq!(t.held(settled + 1_000, Some(1)), Some(Hold::ReminderUnresolved));
         // Reading clears it; a later unread message then delivers via native Step::Run.
@@ -4199,8 +4364,8 @@ mod tests {
         t.keys(send, b"hello");
         t.keys(send + 10, b"\r");
         t.status(send + 100, Some(Working));
+        assert!(t.thread_proved("thread-1", Proof::Prompt));
         assert!(t.status(send + 1_000, Some(Done)));
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
         assert_eq!(
             t.next(send + 10 + PERSON_QUIET_MS, Some(1), false),
             Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
@@ -4214,8 +4379,8 @@ mod tests {
         t.keys(1_200, b"hello");
         t.keys(1_210, b"\r");
         t.status(1_300, Some(Working));
+        assert!(t.thread_proved("thread-1", Proof::Prompt));
         assert!(t.status(2_000, Some(Done)));
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
         assert_eq!(
             t.next(1_210 + PERSON_QUIET_MS, Some(1), false),
             Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }
@@ -4235,8 +4400,8 @@ mod tests {
         t.keys(send, b"hello");
         t.keys(send + 10, b"\r");
         t.status(send + 100, Some(Working));
+        assert!(t.thread_proved("thread-1", Proof::Prompt));
         assert!(t.status(send + 1_000, Some(Done)));
-        assert!(t.thread_proved("thread-1", Proof::TurnEnd));
         assert_eq!(
             t.next(send + 10 + PERSON_QUIET_MS, Some(1), false),
             Step::Run { session: "thread-1".into(), upto: 1, selection: t.selection() }

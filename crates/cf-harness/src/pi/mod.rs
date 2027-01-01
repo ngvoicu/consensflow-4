@@ -336,6 +336,7 @@ mod tests {
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         })
     }
 
@@ -923,6 +924,7 @@ console.log(JSON.stringify({ said, steered }))
             pre_turn: false,
             native_memory_enabled: false,
             role_boot: None,
+            waiting: None,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

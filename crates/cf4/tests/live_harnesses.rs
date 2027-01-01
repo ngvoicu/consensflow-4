@@ -14,8 +14,8 @@ fn the_host_as_a_process_of_its_own() {
 
 /// The contract on a real harness, on the owner's own login: a worker takes a task in its
 /// own copy, reports it, is sent back once to change it, reports again, and the person
-/// accepts. Two messages go in, so a harness whose door needs its session is reached by the
-/// typed line first and by its own door after. Run one at a time, by name:
+/// accepts. Two messages go in, so a harness whose door needs its session is started on the
+/// line for the first and reached by its own door after. Run one at a time, by name:
 ///
 /// ```sh
 /// cargo test -p cf4 --test contract -- --ignored --nocapture live_codex
@@ -2130,7 +2130,7 @@ impl Harness for CodexNoted {
 
 #[test]
 #[ignore = "real Codex turns on the owner's login; run by name"]
-fn live_codex_a_worker_is_reached_by_a_typed_line_and_then_by_codex_queue() {
+fn live_codex_a_worker_is_started_on_its_task_and_then_reached_by_codex_queue() {
     let tmp = tempfile::tempdir().unwrap();
     let note = tmp.path().join("queued.txt");
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
@@ -2140,8 +2140,8 @@ fn live_codex_a_worker_is_reached_by_a_typed_line_and_then_by_codex_queue() {
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
     );
-    // The task came by a typed line; the board learned the thread from the agent's first
-    // tool call, and the note to change the work came by `codex queue`.
+    // Codex was started on the line for its task; the board learned the thread from the agent's
+    // first tool call, and the note to change the work came by `codex queue`.
     assert_eq!(std::fs::read_to_string(&note).unwrap_or_default(), "queued\n");
 }
 

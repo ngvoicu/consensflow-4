@@ -534,8 +534,8 @@ impl BoardRuntime {
 
     /// Best-effort read-only discovery of the session the terminal of `key` (launched at
     /// `launched_at_ms`) is in, where its harness names its own and the board has not heard the
-    /// name: Codex paused mid-turn before `-c notify` fires, or the person kept their own
-    /// `notify`; Muse Code whose own settings name a file of hooks, which leaves the board's out.
+    /// name: Codex started through a batch file, which has none of the board's hooks, or not
+    /// prompted yet; Muse Code whose own settings name a file of hooks, which leaves the board's out.
     /// Whose a session is is the adapter's to say ([`cf_harness::scan::SessionOwner`]): by the
     /// folder it runs in, unsure while another unnamed terminal of the harness runs in the same
     /// folder (across all projects sharing that folder); or by the harness's process, exact
