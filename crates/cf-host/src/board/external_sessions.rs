@@ -277,7 +277,7 @@ impl BoardRuntime {
     pub(super) fn probe_session(&self, dir: &str, harness: &str, args: &[String], id: &str) -> Probe<ExternalSession> {
         let (locator, boundary) = match self.find_session(dir, harness, args, id)? {
             Found::Log(path) => {
-                let (offset, digest) = digest(open_either(&path)?)?;
+                let (offset, digest) = digest_at_import(&path)?;
                 (Some(path.into_os_string().into_string().map_err(|_| UNKNOWN)?), Boundary::Log { offset, digest })
             }
             Found::Agy(cursor) => (None, Boundary::Agy(cursor)),
@@ -709,6 +709,26 @@ fn digest(mut log: impl Read) -> Probe<(u64, String)> {
     let mut hash = Sha256::new();
     let len = std::io::copy(&mut log, &mut hash).map_err(file_error)?;
     Ok((len, format!("{:x}", hash.finalize())))
+}
+
+/// The [`digest`] of `log` in the form it is there. Both are there while Codex puts one in the place of
+/// the other, and hold the same. Where they do not, neither is taken: once the other alone was left, what
+/// only it holds would be told as said since the import.
+fn digest_at_import(log: &Path) -> Probe<(u64, String)> {
+    let plain = uncompressed(log);
+    let digest_of = |form: &Path| match open_log(form).and_then(digest) {
+        Err(ABSENT) => Ok(None),
+        found => found.map(Some),
+    };
+    match (digest_of(&plain)?, digest_of(&plain.with_added_extension("zst"))?) {
+        (Some(plain), Some(compressed)) if plain != compressed => {
+            Err("the plain and the compressed (.zst) record of this session differ. Resolve the duplicate before \
+                 continuing")
+        }
+        (Some(found), _) | (None, Some(found)) => Ok(found),
+        // The plain one may have taken the other's place between the two looks.
+        (None, None) => digest_of(&plain)?.ok_or(ABSENT),
+    }
 }
 
 /// Reads `log` past its first `offset` bytes, which are to be those that were there at the import.

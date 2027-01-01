@@ -3091,15 +3091,17 @@ pub(super) mod codex_thread_proof {
     }
 
     /// The conversation left at work calls the board on the link of the one shown, until that one has its
-    /// own, and its hooks come late. In the turn of the one shown, neither takes over what the other proved,
-    /// nor the conversation to come back to: nothing is queued until the one shown calls.
+    /// own, and its hooks come late. Where both name themselves in a turn, nothing is queued to either,
+    /// whichever came first and however often it calls: the next turn tells, or a command of the person's.
     #[tokio::test]
     async fn cid06_a_conversation_left_takes_over_neither_a_calls_proof_nor_a_hooks() {
-        for (call_first, hook) in [true, false]
-            .into_iter()
-            .flat_map(|first| [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS].map(|hook| (first, hook)))
+        let hooks = [BoardCall::Started, AS_A_TURN_STARTS, AS_A_SESSION_STARTS];
+        for ((first, other, call_first), hook) in
+            [("shown", "left", true), ("shown", "left", false), ("left", "shown", true)]
+                .into_iter()
+                .flat_map(|order| hooks.each_ref().map(|hook| (order, hook.clone())))
         {
-            let case = format!("a call first: {call_first}, {hook:?}");
+            let case = format!("{first} first, by a call: {call_first}, {hook:?}");
             let tmp = tempfile::tempdir().unwrap();
             let (team, pane) = touched(tmp.path(), &["left", "shown"]);
             let (scope, conn) = team.ready(&pane);
@@ -3116,36 +3118,39 @@ pub(super) mod codex_thread_proof {
             reports(&team, &pane, 200, ProgramState::Working);
             // Named again by either, it is no other.
             for by_a_call in [call_first, !call_first, call_first] {
-                names("shown", by_a_call);
-                assert_eq!(stands(), (true, "shown".to_owned()), "{case}");
+                names(first, by_a_call);
+                assert_eq!(stands(), (true, first.to_owned()), "{case}");
             }
-            names("left", !call_first);
-            assert_eq!((stands(), proof_conn()), ((false, "shown".to_owned()), None), "{case}");
-            reports(&team, &pane, 500, ProgramState::Done);
-            names("left", true);
-            names("left", false);
-            assert_eq!(stands(), (false, "shown".to_owned()), "{case}");
+            names(other, !call_first);
+            assert_eq!((stands(), proof_conn()), ((false, first.to_owned()), None), "{case}");
             let later = UptimeMs(PERSON_QUIET_MS + 1_000);
             let head = team.rt.next_unread(pane.key);
-            team.rt.step_at(pane.key, || later);
-            assert!(actions(&team.rt, pane.key).is_empty(), "{case}");
+            let none_is_told = || {
+                for (session, by_a_call) in [(first, true), (other, true), (first, false), (first, true)] {
+                    names(session, by_a_call);
+                    assert_eq!((stands(), proof_conn()), ((false, first.to_owned()), None), "{case}");
+                }
+                team.rt.step_at(pane.key, || later);
+                assert!(actions(&team.rt, pane.key).is_empty(), "{case}");
+            };
+            none_is_told();
+            reports(&team, &pane, 500, ProgramState::Done);
+            none_is_told();
             let held = with_telling(&team, &pane, |telling| telling.held(later.as_u64(), head));
             assert_eq!(held, Some(Hold::ThreadUnconfirmed), "{case}");
 
-            names("shown", true);
-            assert_eq!((stands(), proof_conn()), ((true, "shown".to_owned()), Some(conn.id)), "{case}");
-            // Its call between turns, now that the one shown is proven, takes nothing back.
-            names("left", true);
-            assert_eq!((stands(), proof_conn()), ((true, "shown".to_owned()), Some(conn.id)), "{case}");
-            team.rt.step_at(pane.key, || later);
-            let selection = with_telling(&team, &pane, |telling| telling.selection());
-            let run = Step::Run { session: "shown".into(), upto: head.unwrap(), selection };
-            assert_eq!(actions(&team.rt, pane.key), [run], "{case}");
-
-            // Gone back to (`/resume`), it is the one shown in the turn that follows.
+            // The next turn is of the one that names itself in it, also the one gone back to (`/resume`).
             reports(&team, &pane, later.as_u64(), ProgramState::Working);
-            names("left", call_first);
-            assert_eq!(stands(), (true, "left".to_owned()), "{case}");
+            names(other, true);
+            assert_eq!((stands(), proof_conn()), ((true, other.to_owned()), Some(conn.id)), "{case}");
+            reports(&team, &pane, later.as_u64() + 1, ProgramState::Done);
+            // Its call between turns, now that one is proven, takes nothing back.
+            names(first, true);
+            assert_eq!((stands(), proof_conn()), ((true, other.to_owned()), Some(conn.id)), "{case}");
+            team.rt.step_at(pane.key, || UptimeMs(later.as_u64() + PERSON_QUIET_MS));
+            let selection = with_telling(&team, &pane, |telling| telling.selection());
+            let run = Step::Run { session: other.into(), upto: head.unwrap(), selection };
+            assert_eq!(actions(&team.rt, pane.key), [run], "{case}");
         }
     }
 
@@ -3197,9 +3202,9 @@ pub(super) mod codex_thread_proof {
     /// role whole, and never with a pointer to it in its place.
     #[tokio::test]
     async fn an_imported_session_starts_only_where_its_start_hook_is_given_the_whole_role() {
-        use cf_harness::session_role::{fits_a_hook, ANSWER_MOST};
+        use cf_harness::session_role::{fits_a_hook, ANSWER_MOST, BRIEF_REPLACES_EARLIER};
         const ID: &str = "01a27925-0900-7abc-8000-0123456789ab";
-        assert_eq!(cf_harness::Codex::BRIEF_REPLACES_EARLIER, text::BRIEF_REPLACES_EARLIER);
+        assert_eq!(BRIEF_REPLACES_EARLIER, text::BRIEF_REPLACES_EARLIER);
         let tmp = tempfile::tempdir().unwrap();
         let home = cf_base::paths::canonical(tmp.path()).unwrap();
         let (rt, project, counsel) = codex_member(&home, MemberRole::Counsel);

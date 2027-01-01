@@ -17,10 +17,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::hook::{self, Asked, Syntax};
-use crate::session_role::{answer, ANSWER_MOST};
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec, MemberLaunch,
-    ProbeOutcome, StatusSource,
+    session_role, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, InstallPaths, LaunchFile, LaunchSpec,
+    MemberLaunch, ProbeOutcome, StatusSource,
 };
 
 pub mod record;
@@ -565,7 +564,7 @@ impl Harness for Muse {
         let mut files = Vec::new();
         let mut briefed = false;
         if may_name_a_hooks_file(member) {
-            briefed = answer(member.role_brief).len() <= ANSWER_MOST;
+            briefed = session_role::start_tells_the_role(member, self.hook_answer_most());
             let hooks = board_hooks(member, briefed.then_some(&*role.path), cfg!(windows));
             env.extend(hooks.paths);
             let names: Vec<&str> =
@@ -1268,7 +1267,7 @@ mod tests {
 
     #[test]
     fn a_role_past_a_hooks_answer_is_read_with_the_first_inbox_and_the_other_hooks_stay() {
-        let long = "x".repeat(ANSWER_MOST);
+        let long = "x".repeat(session_role::ANSWER_MOST);
         let spec = launch_own(crate::OwnSettings::None, &long);
         assert!(!spec.briefed);
         assert_eq!(spec.files.len(), 1);
@@ -1276,6 +1275,27 @@ mod tests {
         let start = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap();
         assert!(start.ends_with(" session-role --quiet"), "{start}");
         assert_eq!(hooks["hooks"].as_object().unwrap().len(), 3);
+    }
+
+    /// A conversation taken up is told first that the role replaces an older one, which takes its room.
+    #[test]
+    fn a_launch_is_briefed_up_to_the_last_byte_its_start_hook_can_give() {
+        use crate::Conversation::{New, TakeUp, TakeUpFile};
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        for conversation in [New { name }, TakeUp { name }, TakeUpFile { name, path: "/kept/session.jsonl" }] {
+            let most = session_role::longest_role(conversation);
+            for (length, briefed) in [(most, true), (most + 1, false)] {
+                let spec = Muse.launch(&MemberLaunch {
+                    conversation: Some(conversation),
+                    role_brief: &"x".repeat(length),
+                    ..crate::tests::member_launch(&[], false)
+                });
+                let hooks = hooks_of(&spec).unwrap();
+                let start = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap();
+                let told = (spec.briefed, spec.files.len() == 2, !start.ends_with(" session-role --quiet"));
+                assert_eq!(told, (briefed, briefed, briefed), "{conversation:?}, {length} bytes: {start}");
+            }
+        }
     }
 
     #[test]

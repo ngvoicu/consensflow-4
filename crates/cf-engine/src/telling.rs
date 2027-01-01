@@ -245,8 +245,11 @@ pub struct Telling {
     /// The person sent a prompt of theirs in this pane. Its harness may take it up only later.
     prompt_sent: bool,
     /// Since that turn began, or the pane started, another conversation may have come to be shown:
-    /// the person sent a command of the harness's own, or two conversations named themselves.
+    /// the person sent a command of the harness's own.
     shown_unsure: bool,
+    /// Another than `turn_session` named itself in its turn: which of them is shown is not known, and no
+    /// word of either tells. It ends with `turn_session`, or as the next turn begins.
+    turn_conflicted: bool,
     /// `selection` at which `self.session` was last proven by this run (`CID-04`).
     proved: Option<u64>,
     /// A durable reminder stands for this member and task (`CID-I5`); blocks all delivery on
@@ -315,6 +318,7 @@ impl Telling {
             early_prompts: Vec::new(),
             prompt_sent: false,
             shown_unsure: false,
+            turn_conflicted: false,
             proved: None,
             reminder: false,
             door_failed: false,
@@ -421,7 +425,7 @@ impl Telling {
         if self.in_turn && !was_in_turn {
             self.turn_took_telling = told_not_taken;
             self.turn_to_read = told_not_taken;
-            self.turn_session = None;
+            self.forget_turn_session();
             self.shown_unsure = false;
             for session in &early_prompts {
                 self.thread_proved(session, Proof::Prompt);
@@ -646,7 +650,7 @@ impl Telling {
             // Any sent harness command (`/new`, `/resume`, `/fork`, `/model`, ...) may have
             // switched conversations without reporting anything; Esc never restores proof.
             self.shown_unsure = true;
-            self.turn_session = None;
+            self.forget_turn_session();
             self.selection = self.selection.wrapping_add(1);
         } else if closes_a_screen(bytes) {
             self.screen_open = false;
@@ -786,24 +790,30 @@ impl Telling {
     pub fn selection_changed(&mut self) {
         self.early_prompts.clear();
         if !self.in_turn {
-            self.turn_session = None;
+            self.forget_turn_session();
         }
         self.selection = self.selection.wrapping_add(1);
+    }
+
+    fn forget_turn_session(&mut self) {
+        self.turn_session = None;
+        self.turn_conflicted = false;
     }
 
     /// Records a root conversation proven by this run itself (`CID-04`). A conversation left at work runs
     /// on: its hooks come late, and it calls on the board link of the one shown until that one has its own
     /// (Codex 0.180.0 starts a server for each as it needs it). So a prompt's hook proves one only in a turn
     /// under way, before the person sent a command there. Of two that name themselves in one turn, neither
-    /// is proven, until the one named first makes a call of its own. Between turns another than that one
-    /// proves nothing. What proves nothing is not heard either.
+    /// is proven, however often and in whichever way it does: the one left may have been the first. The next
+    /// turn tells, or a call after a command of the person's or, between turns, on another link. Between turns
+    /// another than the one named in the last proves nothing. What proves nothing is not heard either.
     pub fn thread_proved(&mut self, session: &str, how: Proof) -> bool {
-        if how == Proof::Prompt && (!self.in_turn || self.shown_unsure) {
+        if self.turn_conflicted || (how == Proof::Prompt && (!self.in_turn || self.shown_unsure)) {
             return false;
         }
         if self.turn_session.as_deref().is_some_and(|named| named != session) {
             if self.in_turn {
-                self.shown_unsure = true;
+                self.turn_conflicted = true;
                 self.selection = self.selection.wrapping_add(1);
             }
             return false;
@@ -4067,15 +4077,17 @@ mod tests {
         let later = 9_000 + PERSON_QUIET_MS;
         assert_eq!(t.next(later, Some(1), false), Step::Nothing);
         assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed));
-        // A call of its own, which carries its name, settles it.
-        assert!(t.thread_proved("thread-2", Proof::Call));
-        assert!(matches!(t.next(later, Some(1), false), Step::Run { .. }));
+        // The next turn does, by a hook or a call of the one it is of.
+        t.status(later, Some(Working));
+        assert!(t.thread_proved("thread-2", Proof::Prompt));
+        t.status(later + 1_000, Some(Done));
+        assert!(matches!(t.next(later + 1_000 + SETTLE, Some(1), false), Step::Run { .. }));
     }
 
     /// A conversation left at work calls the board and runs its hooks on, in the turns of the one shown and
     /// between them. In whichever order they come, it takes nothing over.
     #[test]
-    fn two_conversations_named_in_one_turn_prove_neither_until_the_first_calls() {
+    fn two_conversations_named_in_one_turn_prove_neither_until_the_next() {
         let begun = || {
             let mut t = idle(CODEX);
             t.keys(0, b"\x1b[B");
@@ -4083,37 +4095,63 @@ mod tests {
             t
         };
         let later = 9_000 + PERSON_QUIET_MS;
-        let run = |t: &Telling| Step::Run { session: "shown".into(), upto: 1, selection: t.selection() };
-        for (first, second) in [
-            (Proof::Call, Proof::Prompt),
-            (Proof::Prompt, Proof::Call),
-            (Proof::Call, Proof::Call),
-            (Proof::Prompt, Proof::Prompt),
+        // Which of the two named itself first tells nothing: both ways round.
+        for ((one, first), (other, second)) in [
+            (("shown", Proof::Call), ("left", Proof::Prompt)),
+            (("shown", Proof::Prompt), ("left", Proof::Call)),
+            (("shown", Proof::Call), ("left", Proof::Call)),
+            (("shown", Proof::Prompt), ("left", Proof::Prompt)),
+            (("left", Proof::Call), ("shown", Proof::Prompt)),
+            (("left", Proof::Call), ("shown", Proof::Call)),
         ] {
-            let case = format!("{first:?}, then {second:?}");
+            let case = format!("{one} by a {first:?}, then {other} by a {second:?}");
+            let proves_nothing = |t: &mut Telling, when: &str| {
+                for session in [one, other, "a third"] {
+                    for how in [Proof::Call, Proof::Prompt, Proof::Call] {
+                        assert!(!t.thread_proved(session, how) && !t.thread_fresh(), "{case}: {session}, {when}");
+                    }
+                }
+                assert_eq!((t.known_session(), t.turn_session()), (Some(one), Some(one)), "{case}, {when}");
+            };
             // Named again, by either, it is no other.
             let mut t = begun();
             for how in [first, first, second, first] {
-                assert!(t.thread_proved("shown", how) && t.thread_fresh(), "{case}");
+                assert!(t.thread_proved(one, how) && t.thread_fresh(), "{case}");
             }
-            assert!(!t.thread_proved("left", second) && !t.thread_fresh(), "{case}");
-            assert_eq!((t.known_session(), t.turn_session()), (Some("shown"), Some("shown")), "{case}");
-            // However often it does, in that turn and after it.
-            assert!(!t.thread_proved("left", second) && !t.thread_fresh(), "{case}");
+            assert!(!t.thread_proved(other, second) && !t.thread_fresh(), "{case}");
+            proves_nothing(&mut t, "in that turn");
             t.status(9_000, Some(Done));
-            for how in [Proof::Call, Proof::Prompt] {
-                assert!(!t.thread_proved("left", how) && !t.thread_fresh(), "{case}");
-            }
+            proves_nothing(&mut t, "after it");
             assert_eq!(t.next(later, Some(1), false), Step::Nothing, "{case}");
             assert_eq!(t.held(later, Some(1)), Some(Hold::ThreadUnconfirmed), "{case}");
-            // A call of the one named first settles it. A late call of the other's takes nothing back.
-            assert!(t.thread_proved("shown", Proof::Call), "{case}");
-            assert!(!t.thread_proved("left", Proof::Call) && t.thread_fresh(), "{case}");
-            assert_eq!(t.next(later, Some(1), false), run(&t), "{case}");
-            // The next turn is of whichever names itself in it.
-            t.status(later, Some(Working));
-            assert!(t.thread_proved("left", first) && t.thread_fresh(), "{case}");
-            assert_eq!(t.known_session(), Some("left"), "{case}");
+
+            // The next turn is of whichever names itself in it, by either.
+            for (shown, how) in [(one, first), (one, second), (other, first), (other, second)] {
+                let mut t = t.clone();
+                t.status(later, Some(Working));
+                assert!(t.thread_proved(shown, how) && t.thread_fresh(), "{case}");
+                t.status(later + 1_000, Some(Done));
+                // A late call of another's takes nothing back.
+                assert!(!t.thread_proved("a third", Proof::Call) && t.thread_fresh(), "{case}");
+                let run = Step::Run { session: shown.into(), upto: 1, selection: t.selection() };
+                assert_eq!(t.next(later + 1_000 + SETTLE, Some(1), false), run, "{case}");
+            }
+            // So is what follows a command of the person's, or another board link, and it stays proven.
+            let mut commanded = t.clone();
+            commanded.keys(later, b"/resume");
+            commanded.keys(later, b"\r");
+            let mut linked = t.clone();
+            linked.selection_changed();
+            for mut t in [commanded, linked] {
+                for _ in 0..2 {
+                    assert!(t.thread_proved("shown", Proof::Call) && t.thread_fresh(), "{case}");
+                }
+            }
+            // In the turn itself, another link may be of either of them.
+            let mut t = begun();
+            assert!(t.thread_proved(one, first) && !t.thread_proved(other, second), "{case}");
+            t.selection_changed();
+            proves_nothing(&mut t, "on another link in that turn");
         }
 
         // Its hook came ahead of the turn's report: that names it too.
@@ -4123,7 +4161,7 @@ mod tests {
         t.status(1_000, Some(Working));
         assert!(t.thread_fresh());
         assert!(!t.thread_proved("left", Proof::Call) && !t.thread_fresh());
-        assert!(t.thread_proved("shown", Proof::Call));
+        assert!(!t.thread_proved("shown", Proof::Call));
 
         // The conversation shown may be another from here on: a command of the person's, in a turn or
         // not, and a new board link between turns. In one, the turn is still that of the one it named.
@@ -4139,7 +4177,12 @@ mod tests {
             let mut t = named();
             t.keys(9_500, b"/new");
             t.keys(9_500, b"\r");
-            assert!(t.thread_proved("two", Proof::Call), "in a turn: {in_turn}");
+            for _ in 0..2 {
+                assert!(t.thread_proved("two", Proof::Call) && t.thread_fresh(), "in a turn: {in_turn}");
+            }
+            // Its server came up late: a call of its own on that link proves it again.
+            t.selection_changed();
+            assert!(!t.thread_fresh() && t.thread_proved("two", Proof::Call), "in a turn: {in_turn}");
             let mut t = named();
             t.selection_changed();
             assert_eq!(t.thread_proved("two", Proof::Call), !in_turn);

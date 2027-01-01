@@ -45,7 +45,7 @@
 use serde_json::{Map, Value};
 
 use crate::shell_line::runs_cf4;
-use crate::OwnSettings;
+use crate::{Conversation, MemberLaunch, OwnSettings};
 
 /// The most of a hook's event read; past it, nothing is said.
 pub const EVENT_MOST: u64 = 1 << 20;
@@ -54,6 +54,12 @@ pub const EVENT_MOST: u64 = 1 << 20;
 /// one byte more (ConsensFlow 3, measured on Muse 1.4.14); a little under, for a Muse that
 /// counts a byte more.
 pub const ANSWER_MOST: usize = 16_000;
+
+/// What the host says ahead of a role it gives a session that may hold an older one, as a conversation
+/// taken up does: `cf_engine::text::BRIEF_REPLACES_EARLIER`, which this crate does not see. The host's
+/// tests hold the two to be the same.
+pub const BRIEF_REPLACES_EARLIER: &str = "This role brief replaces the role text and rules this terminal started \
+    with. Any section no longer here, such as removed rules, no longer applies.";
 
 /// Default unattended tool-permission timeout in seconds (`m-5570`), matching Claude Code's
 /// documented 120s countdown for interactive `auto`/`bypassPermissions` prompts while closing the
@@ -416,6 +422,29 @@ pub fn fits_a_hook(text: &str, ends: bool, most: usize) -> bool {
         adding(&Value::Null, "UserPromptSubmit", text)
     };
     said.len() <= most
+}
+
+/// Whether the hook of a session's start can give `member`'s role, as the host gives it there, in an
+/// answer of at most `most` bytes. One too long is only pointed to, and the launch has not told it.
+pub(crate) fn start_tells_the_role(member: &MemberLaunch<'_>, most: usize) -> bool {
+    match member.conversation {
+        Some(Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. }) => {
+            fits_a_hook(&format!("{BRIEF_REPLACES_EARLIER}\n\n{}", member.role_brief), false, most)
+        }
+        Some(Conversation::New { .. }) | None => fits_a_hook(member.role_brief, false, most),
+    }
+}
+
+/// The longest role of plain letters a start hook can give in `conversation`: what the answer and, in one
+/// taken up, the host's words ahead of it leave of [`ANSWER_MOST`].
+#[cfg(test)]
+pub(crate) fn longest_role(conversation: Conversation<'_>) -> usize {
+    let empty = r#"{"hookSpecificOutput":{"additionalContext":"","hookEventName":"UserPromptSubmit"}}"#.len();
+    let ahead = match conversation {
+        Conversation::New { .. } => 0,
+        Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. } => BRIEF_REPLACES_EARLIER.len() + r"\n\n".len(),
+    };
+    ANSWER_MOST - empty - ahead
 }
 
 fn starts_a_session(event: &Value) -> bool {

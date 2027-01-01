@@ -2174,7 +2174,7 @@ impl BoardRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn start_for(self: &Arc<Self>, key: PaneKey) {
         self.start_for_at(key, self.uptime_ms());
     }

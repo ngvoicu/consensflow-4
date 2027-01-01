@@ -405,6 +405,48 @@ async fn a_codex_log_is_the_same_one_compressed_and_put_back() {
     }
 }
 
+/// A log there in both its forms is imported where they hold the same, and is then the same session in
+/// either. Where one holds more, that was said before the import too, and none of it may be told as said
+/// since: the import is refused, whichever of them it is.
+#[tokio::test]
+async fn a_codex_log_there_in_both_forms_is_imported_only_where_they_hold_the_same() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "both");
+    let plain = home.join(format!(".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{ID}.jsonl"));
+    let packed = plain.with_added_extension("zst");
+    let short = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID,"cwd":project.dir}}));
+    let long = format!("{short}{}\n", codex_said("private-before-import"));
+    let put = |in_plain: &str, in_packed: &str| {
+        write(&plain, in_plain);
+        fs::write(&packed, compressed(in_packed.as_bytes())).unwrap();
+    };
+    for (in_plain, in_packed) in [(&short, &long), (&long, &short)] {
+        put(in_plain, in_packed);
+        let refused = rt.probe_session(&project.dir, "codex", &[], ID).unwrap_err();
+        assert!(refused.contains("record of this session differ"), "{refused}");
+    }
+    // One that cannot be read may hold anything.
+    fs::write(&packed, b"no frame").unwrap();
+    assert!(rt.probe_session(&project.dir, "codex", &[], ID).is_err());
+
+    put(&long, &long);
+    let chief = continuing(&rt, &project, "codex", ID);
+    let session = rt.board.ledger().external_session_get(chief.id).unwrap().unwrap();
+    assert_eq!(session.locator.as_deref(), plain.to_str());
+    let folders = crate::history::Folders::of(&rt.cfg.env).unwrap();
+    for gone in [None, Some(&plain), Some(&packed)] {
+        put(&long, &long);
+        if let Some(gone) = gone {
+            fs::remove_file(gone).unwrap();
+        }
+        assert_eq!(reopened(&rt, &project, &chief).as_deref(), Ok(ID), "{gone:?}");
+        let since = imported_record(&session, rt.harnesses["codex"].as_ref(), &folders.place(&home, None));
+        assert_eq!(since.unwrap(), (String::new(), false), "{gone:?}");
+    }
+}
+
 #[tokio::test]
 async fn agy_excludes_old_trajectories_and_accepts_appends_after_index_reset() {
     let tmp = tempfile::tempdir().unwrap();

@@ -9289,11 +9289,9 @@ mod login_handover_tests {
 
             let bin = tempfile::tempdir().unwrap();
             let fake_xvnc = bin.path().join("fake-xvnc.sh");
-            std::fs::write(
-                &fake_xvnc,
-                "#!/bin/sh\nsock=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-rfbunixpath\" ]; then sock=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$sock\" ]; then\n  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(4); time.sleep(30)' \"$sock\" &\nfi\nexec sleep 30\n",
-            )
-            .unwrap();
+            let its_args = bin.path().join("args");
+            let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 30\n", its_args.display());
+            std::fs::write(&fake_xvnc, script).unwrap();
             std::fs::set_permissions(&fake_xvnc, std::fs::Permissions::from_mode(0o755)).unwrap();
             let fx = HandoverBoardFixture::new_with(
                 Arc::new(ManualClock::at(30_000)),
@@ -9303,10 +9301,22 @@ mod login_handover_tests {
             );
             let grant = fx.active_grant(fx.w1_a.id, Some(fx.t1_a.id));
 
+            // The display's socket is bound here, as the program that would do it may be slow to start.
+            let display = std::thread::spawn(move || {
+                let mut listener = None;
+                wait_until("the display's start", || {
+                    let args = std::fs::read_to_string(&its_args).unwrap_or_default();
+                    let sock = args.split_once("-rfbunixpath\n").and_then(|(_, rest)| rest.split_once('\n'));
+                    listener = sock.map(|(sock, _)| std::os::unix::net::UnixListener::bind(sock).unwrap());
+                    listener.is_some()
+                });
+                listener
+            });
             fx.request_login(&grant, "https://remote-sso.example.test/login", "Remote sign-in");
             wait_until("the page", || {
                 fx.mock_state.take_owner_log() == ["show login-1 https://remote-sso.example.test/login"]
             });
+            let _listener = display.join().unwrap();
             assert!(fx.browser.current_auth_status().interactive_viewer_available);
             let after = fx.owner(HostRequest::BrowserLoginDone { request_id: "login-1".to_owned() });
             assert!(after.pending_login_requests.is_empty());

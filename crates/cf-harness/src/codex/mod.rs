@@ -399,21 +399,6 @@ fn instructions_after(own: crate::OwnSettings<'_>, theirs: &[crate::pick::Taken]
 
 pub struct Codex;
 
-impl Codex {
-    /// What the host says ahead of the role it gives a conversation taken up, which may hold an older
-    /// one: `cf_engine::text::BRIEF_REPLACES_EARLIER`, which this crate does not see. The host's tests
-    /// hold the two to be the same.
-    pub const BRIEF_REPLACES_EARLIER: &str = "This role brief replaces the role text and rules this terminal started \
-        with. Any section no longer here, such as removed rules, no longer applies.";
-
-    /// Whether the hook of the start of a conversation taken up can be given `role_brief` as the host
-    /// gives it there. One too long is only pointed to.
-    fn hook_tells(&self, role_brief: &str) -> bool {
-        let given = format!("{}\n\n{role_brief}", Self::BRIEF_REPLACES_EARLIER);
-        !role_brief.is_empty() && session_role::fits_a_hook(&given, false, self.hook_answer_most())
-    }
-}
-
 /// Follow npm's codex.cmd to the same platform package as @openai/codex/bin/codex.js.
 /// A native launch preserves the inline TOML in one argv element. Leave unknown wrappers
 /// alone, even if an unrelated Codex installation is in the same folder.
@@ -806,7 +791,10 @@ impl Harness for Codex {
         // role, one that fits its answer.
         let taken_up =
             matches!(member.conversation, Some(Conversation::TakeUp { .. } | Conversation::TakeUpFile { .. }));
-        let mut briefed = taken_up && !files.is_empty() && self.hook_tells(member.role_brief);
+        let mut briefed = taken_up
+            && !files.is_empty()
+            && !member.role_brief.is_empty()
+            && session_role::start_tells_the_role(member, self.hook_answer_most());
         if let Some(instructions) = instructions {
             let setting = format!("developer_instructions={}", toml_string(&instructions));
             let with_it = crate::argv_bytes("codex", &args) + "-c".len() + 1 + setting.len() + 1;
@@ -1384,9 +1372,7 @@ mod tests {
     #[test]
     fn a_conversation_taken_up_is_briefed_by_the_hook_of_its_start() {
         const BOOT: &str = "Read your role.";
-        // What is left for the role by the hook's answer and, in it, what the host says ahead of it.
-        let around = r#"{"hookSpecificOutput":{"additionalContext":"\n\n","hookEventName":"UserPromptSubmit"}}"#.len();
-        let most = session_role::ANSWER_MOST - around - Codex::BRIEF_REPLACES_EARLIER.len();
+        let most = session_role::longest_role(Conversation::TakeUp { name: "thread-1" });
         let (long, too_long) = ("x".repeat(most), "x".repeat(most + 1));
         let launch = |conversation, role_brief, via_batch_shim| {
             Codex.launch(&MemberLaunch {

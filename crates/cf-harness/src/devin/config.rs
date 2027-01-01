@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::capabilities::LaunchCapabilities;
 use crate::hook::{self, Asked, Syntax};
-use crate::{session_role, HostEnv, LaunchFile, MemberLaunch, OwnSettings};
+use crate::{session_role, Devin, Harness as _, HostEnv, LaunchFile, MemberLaunch, OwnSettings};
 
 /// Devin's own tools for pages, which Browser Use stands in for where it is ConsensFlow's.
 const BROWSER_TOOLS: [&str; 3] = ["browser_preview", "close_browser_preview", "browser_tab"];
@@ -76,7 +76,7 @@ pub(super) fn tools_off(caps: &LaunchCapabilities) -> Vec<&'static str> {
 pub(super) fn of_launch(member: &MemberLaunch<'_>, windows: bool, tools_off: &[&str]) -> Option<Own> {
     let syntax = if windows { Syntax::PowerShell } else { Syntax::Posix };
     let role = LaunchFile::role(member.launch_dir, member.role_brief);
-    let role_fits = session_role::answer(member.role_brief).len() <= session_role::ANSWER_MOST;
+    let role_fits = session_role::start_tells_the_role(member, Devin.hook_answer_most());
     let start = role_fits.then(|| syntax.group("", member.cf4, Asked::Role(&role.path))).flatten();
     let briefed = start.is_some();
     let turns =
@@ -152,7 +152,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{Devin, Harness as _};
 
     fn member<'a>(own_settings: OwnSettings<'a>, role_brief: &'a str, pre_turn: bool) -> MemberLaunch<'a> {
         MemberLaunch {
@@ -285,6 +284,24 @@ mod tests {
         assert!(!own.briefed && own.files.len() == 1);
         assert_eq!(config(&own), json!({ "theme_mode": "dark", "disabled_tools": COMPUTER_TOOLS }));
         assert!(of_launch(&odd, true, &[]).is_none());
+    }
+
+    /// A conversation taken up is told first that the role replaces an older one, which takes its room.
+    #[test]
+    fn a_launch_is_briefed_up_to_the_last_byte_its_start_hook_can_give() {
+        use crate::Conversation::{New, TakeUp, TakeUpFile};
+        let name = "quiet-heron";
+        for conversation in [New { name }, TakeUp { name }, TakeUpFile { name, path: "/kept/session.json" }] {
+            let most = session_role::longest_role(conversation);
+            for (length, briefed) in [(most, true), (most + 1, false)] {
+                let role = "x".repeat(length);
+                let launch =
+                    MemberLaunch { conversation: Some(conversation), ..member(OwnSettings::None, &role, true) };
+                let own = of_launch(&launch, false, &[]).unwrap();
+                let told = (own.briefed, own.files.len() == 2, config(&own)["hooks"].get("SessionStart").is_some());
+                assert_eq!(told, (briefed, briefed, briefed), "{conversation:?}, {length} bytes");
+            }
+        }
     }
 
     /// Devin has no `cmd.exe` to run a hook through, and bash would expand a `$` in double quotes.
