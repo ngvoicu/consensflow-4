@@ -978,16 +978,6 @@ impl Drop for ProbeTempDir {
     }
 }
 
-/// Builds a [`Program`] populated with every variable from `env` so probes observe the exact host
-/// environment (including deterministic test `PATH`/`HOME`/`CODEX_HOME`/`CLAUDE_CONFIG_DIR`).
-fn program_with_env(binary: &Path, env: &Env) -> Program {
-    let mut prog = Program::new(binary);
-    for (k, v) in env.iter() {
-        prog = prog.env(k, v);
-    }
-    prog
-}
-
 // ---------------------------------------------------------------------------
 // Codex zero-cost surface probe (`codex -c <overrides...> mcp list --json`)
 // ---------------------------------------------------------------------------
@@ -1142,7 +1132,7 @@ fn trusted_services_is_non_empty(raw: Option<&str>) -> bool {
 }
 
 fn run_codex_mcp_list(codex_bin: &Path, env: &Env, overrides: &[String]) -> Result<Vec<CodexListedServer>, String> {
-    let mut prog = program_with_env(codex_bin, env);
+    let mut prog = crate::quota::program_at(env, codex_bin);
     for ov in overrides {
         prog = prog.arg("-c").arg(ov);
     }
@@ -1514,7 +1504,7 @@ fn run_claude_stream_json_probe(
     crate::launch_files::write_file(&settings_path, &settings_json.to_string())
         .map_err(|_| "Failed to write temporary Claude Code probe settings.".to_owned())?;
 
-    let mut prog = program_with_env(claude_bin, env)
+    let mut prog = crate::quota::program_at(env, claude_bin)
         .cwd(tmp.path())
         .arg("-p")
         .args(["--input-format", "stream-json"])
@@ -4674,6 +4664,107 @@ exit 1
         assert!(
             is_headless_for_runtime("windows", &boot_env, &snapshot.computer_runtime),
             "CF4_RUN_MODE=boot must remain headless"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn surface_probes_use_login_shell_env_and_strip_session_and_cf4_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let login_home = tmp.path().join("login-home");
+        let login_codex = tmp.path().join("login-codex");
+        let login_claude = tmp.path().join("login-claude");
+        let codex_seen = tmp.path().join("codex-seen");
+        let claude_seen = tmp.path().join("claude-seen");
+        let host = Env::from_process();
+        let host_var = ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "TMPDIR", "USER", "LOGNAME"]
+            .into_iter()
+            .find(|name| host.text(name).is_some())
+            .unwrap_or("CF4_UNSET_HOST_SENTINEL");
+
+        let codex_bin = write_executable(
+            &bin,
+            "codex",
+            &format!(
+                "#!/bin/sh\n\
+                 {{\n\
+                   printf 'CODEX_HOME=%s\\n' \"$CODEX_HOME\"\n\
+                   printf 'HOME=%s\\n' \"$HOME\"\n\
+                   printf 'STRIPPED=%s\\n' \"${{CF4_MEMBER:-}}${{CF4_SOCKET:-}}${{cf4_lower:-}}${{CLAUDECODE:-}}${{CODEX_THREAD_ID:-}}\"\n\
+                   printf 'HOST_LEAK=%s\\n' \"${{{host_var}:-}}\"\n\
+                 }} > '{}'\n\
+                 printf '[{{\"name\":\"cf-board\",\"enabled\":true}}]\\n'\n",
+                codex_seen.display()
+            ),
+        );
+        let claude_bin = write_executable(
+            &bin,
+            "claude",
+            &format!(
+                "#!/bin/sh\n\
+                 {{\n\
+                   printf 'CLAUDE_CONFIG_DIR=%s\\n' \"$CLAUDE_CONFIG_DIR\"\n\
+                   printf 'HOME=%s\\n' \"$HOME\"\n\
+                   printf 'NONESSENTIAL=%s\\n' \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\"\n\
+                   printf 'STRIPPED=%s\\n' \"${{CF4_MEMBER:-}}${{CF4_SOCKET:-}}${{cf4_lower:-}}${{CLAUDECODE:-}}${{CODEX_THREAD_ID:-}}\"\n\
+                   printf 'HOST_LEAK=%s\\n' \"${{{host_var}:-}}\"\n\
+                 }} > '{}'\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *'\"cf4-mcp\"'*)\n\
+                       printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"cf4-mcp\",\"response\":{{\"mcpServers\":[{{\"name\":\"cf-board\",\"status\":\"connected\"}}]}}}}}}\\n'\n\
+                       exit 0\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                claude_seen.display()
+            ),
+        );
+
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let env = Env::from_pairs([
+            ("PATH", std::ffi::OsString::from(path)),
+            ("HOME", login_home.clone().into_os_string()),
+            ("CODEX_HOME", login_codex.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", login_claude.clone().into_os_string()),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", std::ffi::OsString::from("0")),
+            ("CF4_MEMBER", std::ffi::OsString::from("w5")),
+            ("CF4_SOCKET", std::ffi::OsString::from("/tmp/cf4.sock")),
+            ("cf4_lower", std::ffi::OsString::from("secret")),
+            ("CLAUDECODE", std::ffi::OsString::from("1")),
+            ("CODEX_THREAD_ID", std::ffi::OsString::from("thread-123")),
+        ]);
+
+        let codex_servers = run_codex_mcp_list(&codex_bin, &env, &[]).unwrap();
+        assert_eq!(codex_servers.len(), 1);
+        let codex_lines: Vec<String> =
+            std::fs::read_to_string(&codex_seen).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            codex_lines,
+            vec![
+                format!("CODEX_HOME={}", login_codex.display()),
+                format!("HOME={}", login_home.display()),
+                "STRIPPED=".to_owned(),
+                "HOST_LEAK=".to_owned(),
+            ]
+        );
+
+        let claude_caps = cf_harness::capabilities::ClaudeLaunchCapabilities::default();
+        let claude_servers = run_claude_stream_json_probe(&claude_bin, &env, &claude_caps).unwrap();
+        assert_eq!(claude_servers.len(), 1);
+        let claude_lines: Vec<String> =
+            std::fs::read_to_string(&claude_seen).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            claude_lines,
+            vec![
+                format!("CLAUDE_CONFIG_DIR={}", login_claude.display()),
+                format!("HOME={}", login_home.display()),
+                "NONESSENTIAL=1".to_owned(),
+                "STRIPPED=".to_owned(),
+                "HOST_LEAK=".to_owned(),
+            ]
         );
     }
 }

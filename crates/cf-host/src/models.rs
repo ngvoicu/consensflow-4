@@ -167,12 +167,7 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
         }
     }
     let with = |args: &[String]| {
-        let mut started = cf_process::Program::new(&path).args(args).env("PATH", crate::found::programs_path(env));
-        // A harness session's own variables, where the host was started inside one, are not
-        // handed to a read, as they are not to a terminal.
-        for (name, _) in env.iter().filter(|(name, _)| cf_panes::session_variables::is_session_variable(name)) {
-            started = started.without(name);
-        }
+        let mut started = crate::quota::program_at(env, &path).args(args);
         if let Some(dir) = &cwd {
             started = started.cwd(dir);
         }
@@ -262,10 +257,7 @@ pub fn quota_reset(
     bound: Duration,
 ) -> Option<u64> {
     let path = crate::found::program(env, program).map(|p| cf_harness::resolve_executable(program, p))?.ok()?;
-    let mut started = cf_process::Program::new(&path).args(probe.args).env("PATH", crate::found::programs_path(env));
-    for (name, _) in env.iter().filter(|(name, _)| cf_panes::session_variables::is_session_variable(name)) {
-        started = started.without(name);
-    }
+    let started = crate::quota::program_at(env, &path).args(probe.args);
     let finished = match started.printed_within(bound) {
         Ok(Some(finished)) if finished.success() => finished,
         Ok(Some(_)) | Ok(None) | Err(_) => {
@@ -461,6 +453,166 @@ mod tests {
         let mut missing = sh_read("", 500);
         missing.program = "no-such-lister".to_owned();
         assert!(run(&env(), missing, 1).models.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn host_only_env_var() -> Option<&'static str> {
+        let host = Env::from_process();
+        ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "TMPDIR", "USER", "LOGNAME"]
+            .into_iter()
+            .find(|name| host.text(name).is_some())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_uses_login_shell_env_strips_session_and_cf4_vars_and_applies_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let login_home = tmp.path().join("login-home");
+        let login_codex = tmp.path().join("login-codex");
+        let login_grok = tmp.path().join("login-grok");
+        let login_pi = tmp.path().join("login-pi");
+        let login_claude = tmp.path().join("login-claude");
+        let override_claude = tmp.path().join("override-claude");
+        let pre_out = tmp.path().join("pre-step-env");
+        let host_var = host_only_env_var().unwrap_or("CF4_UNSET_HOST_SENTINEL");
+
+        let env = Env::from_pairs([
+            ("PATH", std::ffi::OsString::from("/usr/bin:/bin")),
+            ("HOME", login_home.clone().into_os_string()),
+            ("CODEX_HOME", login_codex.clone().into_os_string()),
+            ("GROK_HOME", login_grok.clone().into_os_string()),
+            ("PI_CODING_AGENT_DIR", login_pi.clone().into_os_string()),
+            ("CLAUDE_CONFIG_DIR", login_claude.clone().into_os_string()),
+            ("CF4_MEMBER", std::ffi::OsString::from("w5")),
+            ("CF4_SOCKET", std::ffi::OsString::from("/tmp/cf4.sock")),
+            ("cf4_lower", std::ffi::OsString::from("secret")),
+            ("CLAUDECODE", std::ffi::OsString::from("1")),
+            ("CODEX_THREAD_ID", std::ffi::OsString::from("thread-123")),
+        ]);
+
+        let script = format!(
+            "printf 'CODEX_HOME=%s\\n' \"$CODEX_HOME\"\n\
+             printf 'HOME=%s\\n' \"$HOME\"\n\
+             printf 'GROK_HOME=%s\\n' \"$GROK_HOME\"\n\
+             printf 'PI_CODING_AGENT_DIR=%s\\n' \"$PI_CODING_AGENT_DIR\"\n\
+             printf 'CLAUDE_CONFIG_DIR=%s\\n' \"$CLAUDE_CONFIG_DIR\"\n\
+             printf 'ADDED_ONLY=%s\\n' \"$ADDED_ONLY\"\n\
+             printf 'PWD=%s\\n' \"$(pwd -P)\"\n\
+             printf 'STRIPPED=%s\\n' \"${{CF4_MEMBER:-}}${{CF4_SOCKET:-}}${{cf4_lower:-}}${{CLAUDECODE:-}}${{CODEX_THREAD_ID:-}}\"\n\
+             printf 'HOST_LEAK=%s\\n' \"${{{host_var}:-}}\"\n"
+        );
+        let mut read = sh_read(&script, 10_000);
+        read.cwd = Some(work.clone());
+        read.env = vec![
+            ("CLAUDE_CONFIG_DIR".to_owned(), override_claude.to_string_lossy().into_owned()),
+            ("ADDED_ONLY".to_owned(), "from-read".to_owned()),
+        ];
+        read.pre_steps = vec![(
+            vec![
+                "-c".to_owned(),
+                format!(
+                    "printf '%s|%s|%s|%s' \"$CODEX_HOME\" \"$CLAUDE_CONFIG_DIR\" \
+                     \"${{CF4_MEMBER:-}}${{CF4_SOCKET:-}}${{cf4_lower:-}}${{CLAUDECODE:-}}${{CODEX_THREAD_ID:-}}\" \
+                     \"${{{host_var}:-}}\" > '{}'",
+                    pre_out.display()
+                ),
+            ],
+            5_000,
+        )];
+
+        let listing = run(&env, read, 9);
+        let got: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        let canonical_work = std::fs::canonicalize(&work).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                format!("CODEX_HOME={}", login_codex.display()),
+                format!("HOME={}", login_home.display()),
+                format!("GROK_HOME={}", login_grok.display()),
+                format!("PI_CODING_AGENT_DIR={}", login_pi.display()),
+                format!("CLAUDE_CONFIG_DIR={}", override_claude.display()),
+                "ADDED_ONLY=from-read".to_owned(),
+                format!("PWD={}", canonical_work.display()),
+                "STRIPPED=".to_owned(),
+                "HOST_LEAK=".to_owned(),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pre_out).unwrap(),
+            format!("{}|{}||", login_codex.display(), override_claude.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quota_reset_probe_uses_login_shell_env_and_strips_session_and_cf4_vars() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn parse(stdout: &str, model: Option<&str>, now_ms: u64) -> Option<u64> {
+            let at: u64 = stdout.trim().parse().ok()?;
+            (model == Some("gemini-3") && at > now_ms).then_some(at)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let login_home = tmp.path().join("login-home");
+        let login_codex = tmp.path().join("login-codex");
+        let login_grok = tmp.path().join("login-grok");
+        let login_pi = tmp.path().join("login-pi");
+        let observed = tmp.path().join("observed-env");
+        let host_var = host_only_env_var().unwrap_or("CF4_UNSET_HOST_SENTINEL");
+
+        let script_path = tmp.path().join("quota-probe");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\n\
+                 {{\n\
+                   printf 'CODEX_HOME=%s\\n' \"$CODEX_HOME\"\n\
+                   printf 'HOME=%s\\n' \"$HOME\"\n\
+                   printf 'GROK_HOME=%s\\n' \"$GROK_HOME\"\n\
+                   printf 'PI_CODING_AGENT_DIR=%s\\n' \"$PI_CODING_AGENT_DIR\"\n\
+                   printf 'STRIPPED=%s\\n' \"${{CF4_MEMBER:-}}${{CF4_SOCKET:-}}${{cf4_lower:-}}${{CLAUDECODE:-}}${{CODEX_THREAD_ID:-}}\"\n\
+                   printf 'HOST_LEAK=%s\\n' \"${{{host_var}:-}}\"\n\
+                 }} > '{}'\n\
+                 echo 5000\n",
+                observed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!("{}:/usr/bin:/bin", tmp.path().display());
+        let env = Env::from_pairs([
+            ("PATH", std::ffi::OsString::from(path)),
+            ("HOME", login_home.clone().into_os_string()),
+            ("CODEX_HOME", login_codex.clone().into_os_string()),
+            ("GROK_HOME", login_grok.clone().into_os_string()),
+            ("PI_CODING_AGENT_DIR", login_pi.clone().into_os_string()),
+            ("CF4_MEMBER", std::ffi::OsString::from("w5")),
+            ("CF4_SOCKET", std::ffi::OsString::from("/tmp/cf4.sock")),
+            ("cf4_lower", std::ffi::OsString::from("secret")),
+            ("CLAUDECODE", std::ffi::OsString::from("1")),
+            ("CODEX_THREAD_ID", std::ffi::OsString::from("thread-123")),
+        ]);
+        let probe = cf_harness::QuotaResetProbe { args: &["usage", "--json"], parse };
+        assert_eq!(
+            quota_reset(&env, "quota-probe", probe, Some("gemini-3"), 10, Duration::from_millis(1_500)),
+            Some(5000)
+        );
+        let lines: Vec<String> = std::fs::read_to_string(&observed).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            vec![
+                format!("CODEX_HOME={}", login_codex.display()),
+                format!("HOME={}", login_home.display()),
+                format!("GROK_HOME={}", login_grok.display()),
+                format!("PI_CODING_AGENT_DIR={}", login_pi.display()),
+                "STRIPPED=".to_owned(),
+                "HOST_LEAK=".to_owned(),
+            ]
+        );
     }
 
     #[test]
