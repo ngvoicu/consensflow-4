@@ -45,6 +45,11 @@ const FLAGS: &[Flag] = &[
               --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
     Flag {
+        flag: "-c tui.welcome_shown=true",
+        why: "skip the first-run colour picker, which reports idle and takes the board's first Enter. \
+              Set for this launch only, overriding the member's option without saving a theme",
+    },
+    Flag {
         flag: "--disable-request-user-input",
         why: "withholds native questions for task takers, who ask on the board",
     },
@@ -436,10 +441,11 @@ impl Harness for Muse {
             fixed: crate::pick::Options {
                 valued: &["--approval-mode", "--permission-profile"],
                 flags: &["--yolo", "--disable-approval", "--trust-workspace"],
+                settings: &["tui.welcome_shown"],
                 ..Default::default()
             },
-            // What only Muse Code reads as hooks: none goes along to another harness.
-            merged: crate::pick::Options { settings: &["hooks", HOOKS_FILE, HOOKS_ENV], ..Default::default() },
+            // Muse Code's hooks and terminal settings stay with this harness.
+            merged: crate::pick::Options { settings: &["hooks", HOOKS_FILE, HOOKS_ENV, "tui"], ..Default::default() },
             ..Default::default()
         }
     }
@@ -566,9 +572,9 @@ impl Harness for Muse {
                 files.push(role);
             }
         }
-        // Without asking first (and so with the folder trusted), always: a member's own mode
-        // is dropped before the launch (`pick_flags`).
-        args.push("--yolo".to_owned());
+        // The member's own approval mode and welcome option are dropped before launch (`pick_flags`).
+        let (welcome, own) = skip_welcome(member.args);
+        args.extend(["--yolo".to_owned(), "-c".to_owned(), welcome]);
         let disable = "--disable-request-user-input";
         if member.board_only_ask && !member.args.iter().take_while(|arg| *arg != "--").any(|arg| arg == disable) {
             args.push(disable.to_owned());
@@ -587,10 +593,10 @@ impl Harness for Muse {
             Some(crate::Conversation::TakeUp { name } | crate::Conversation::TakeUpFile { name, .. }) => {
                 args.push("resume".to_owned());
                 args.push(name.to_owned());
-                args.extend(options_only(member.args));
+                args.extend(options_only(&own));
             }
             _ => {
-                args.extend(member.args.iter().cloned());
+                args.extend(own);
                 // Muse Code 1.5.1 runs it once the board's server is up, ahead of a line typed
                 // meanwhile. Its `resume` takes no prompt: the board types the request there.
                 let boot =
@@ -614,6 +620,29 @@ impl Harness for Muse {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500, first_turn_within_ms: 0, passive_permission_block: None },
         }
+    }
+}
+
+/// Muse refuses both a repeated setting and a setting beside its parent. `drop_fixed` takes
+/// out the dotted key. Where the member supplied the whole `tui` object, keep its other keys.
+fn skip_welcome(own: &[String]) -> (String, Vec<String>) {
+    let tui = crate::pick::Options { settings: &["tui"], ..Default::default() };
+    let (settings, rest) = crate::pick::take_out(&Muse.pick_flags(), &tui, own);
+    let welcome = "tui.welcome_shown=true".to_owned();
+    let whole = match settings.as_slice() {
+        [] => return (welcome, rest),
+        [setting] if setting.name == "tui" => setting.value.as_deref(),
+        _ => return (welcome, own.to_vec()),
+    };
+    match whole.and_then(|value| serde_json::from_str(value).ok()) {
+        Some(serde_json::Value::Object(mut object)) => {
+            object.insert("welcome_shown".to_owned(), true.into());
+            (format!("tui={}", serde_json::Value::Object(object)), rest)
+        }
+        // Muse accepts both as empty settings, but refuses either alongside a dotted key.
+        Some(serde_json::Value::Null) => (welcome, rest),
+        Some(serde_json::Value::Array(items)) if items.is_empty() => (welcome, rest),
+        _ => (welcome, own.to_vec()),
     }
 }
 
@@ -883,7 +912,15 @@ mod tests {
     fn a_conversation_taken_up_keeps_the_persons_options_and_leaves_out_their_startup_prompt() {
         // Not asking, which trusts the folder too (--yolo), always.
         let with = |rest: &[&str]| -> Vec<String> {
-            let session = ["--yolo", "--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"];
+            let session = [
+                "--yolo",
+                "-c",
+                "tui.welcome_shown=true",
+                "--model",
+                "small",
+                "resume",
+                "4f1c2d3e-0000-4000-8000-000000000001",
+            ];
             session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect()
         };
         assert_eq!(taken_up(&["--echo-delay-ms", "5", "Start by reading README.md"]), with(&["--echo-delay-ms", "5"]));
@@ -912,7 +949,72 @@ mod tests {
     fn a_first_launch_keeps_the_persons_startup_prompt() {
         let spec =
             launch(None, &["--echo-delay-ms".to_owned(), "5".to_owned(), "Start by reading README.md".to_owned()]);
-        assert_eq!(but_hooks(&spec.args), ["--yolo", "--echo-delay-ms", "5", "Start by reading README.md"]);
+        assert_eq!(
+            but_hooks(&spec.args),
+            ["--yolo", "-c", "tui.welcome_shown=true", "--echo-delay-ms", "5", "Start by reading README.md"]
+        );
+    }
+
+    #[test]
+    fn the_welcome_screen_is_disabled_once_for_the_launch_only() {
+        for setting in [
+            vec!["-c", "tui.welcome_shown=false"],
+            vec!["--config=tui.welcome_shown=true"],
+            vec!["-ctui.welcome_shown=false"],
+        ] {
+            let own: Vec<_> = setting.into_iter().chain(["--verbose"]).map(str::to_owned).collect();
+            assert_eq!(Muse.own_pick(&own).rest, own);
+            assert_eq!(Muse.drop_fixed(&own), ["--verbose"]);
+            assert_eq!(Muse.args_elsewhere(&own), ["--verbose"]);
+            let spec = launch(None, &Muse.drop_fixed(&own));
+            assert_eq!(but_hooks(&spec.args), ["--yolo", "-c", "tui.welcome_shown=true", "--verbose"]);
+        }
+        let own = ["-c", r#"tui.theme="dark""#, "--", "-c", "tui.welcome_shown=false"].map(str::to_owned);
+        assert_eq!(Muse.drop_fixed(&own), own);
+        assert!(launch(None, &own).args.ends_with(&own));
+    }
+
+    #[test]
+    fn a_whole_tui_setting_keeps_its_other_keys_without_a_clashing_dotted_option() {
+        for own in [
+            vec!["-c", r#"tui={"theme":"dark","welcome_shown":false}"#],
+            vec![r#"--config=tui={"theme":"dark"}"#],
+            vec![r#"-ctui={"theme":"dark"}"#],
+        ] {
+            let own: Vec<_> = own.into_iter().map(str::to_owned).collect();
+            assert!(Muse.args_elsewhere(&own).is_empty());
+            let spec = launch(None, &Muse.drop_fixed(&own));
+            assert_eq!(but_hooks(&spec.args), ["--yolo", "-c", r#"tui={"theme":"dark","welcome_shown":true}"#]);
+        }
+    }
+
+    #[test]
+    fn empty_tui_values_leave_one_welcome_setting_on_first_launch_and_resume() {
+        for value in ["null", "[]"] {
+            let own = ["-c".to_owned(), format!("tui={value}"), "--verbose".to_owned()];
+            assert_eq!(Muse.own_pick(&own).rest, own);
+            for conversation in [None, Some(crate::Conversation::TakeUp { name: "s-1" })] {
+                let spec = Muse.launch(&MemberLaunch { conversation, ..crate::tests::member_launch(&own, false) });
+                let mut expected = vec!["--yolo", "-c", "tui.welcome_shown=true"];
+                if conversation.is_some() {
+                    expected.extend(["resume", "s-1"]);
+                }
+                expected.push("--verbose");
+                assert_eq!(but_hooks(&spec.args), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_away_drops_both_spellings_of_muses_tui_settings_only_before_the_prompt() {
+        for theme in [vec!["-c", r#"tui.theme="dark""#], vec![r#"-ctui.theme="dark""#]] {
+            let kept = ["--verbose", "--", "-ctui.theme=prompt"].map(str::to_owned);
+            let own: Vec<_> = theme.into_iter().map(str::to_owned).chain(kept.iter().cloned()).collect();
+            assert_eq!(Muse.own_pick(&own).rest, own);
+            assert_eq!(Muse.drop_fixed(&own), own);
+            assert!(launch(None, &own).args.ends_with(&own));
+            assert_eq!(Muse.args_elsewhere(&own), kept);
+        }
     }
 
     #[test]
@@ -924,7 +1026,7 @@ mod tests {
         // no settings or trust file written).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "muse");
-        assert_eq!(but_hooks(&plain.args), ["--yolo"]);
+        assert_eq!(but_hooks(&plain.args), ["--yolo", "-c", "tui.welcome_shown=true"]);
         // A member's own word on how it asks, or on the folder's trust, is kept as it was given
         // (`m-3434`), and dropped from its launch: it never asks.
         for own in [
@@ -938,7 +1040,10 @@ mod tests {
             assert_eq!(Muse.drop_fixed(&own), ["--verbose"], "{own:?}");
         }
         let with_its_own = launch(Some("muse-spark-1.3"), &["--verbose".to_owned()]);
-        assert_eq!(but_hooks(&with_its_own.args), ["--yolo", "--model", "muse-spark-1.3", "--verbose"]);
+        assert_eq!(
+            but_hooks(&with_its_own.args),
+            ["--yolo", "-c", "tui.welcome_shown=true", "--model", "muse-spark-1.3", "--verbose"]
+        );
     }
 
     #[test]
@@ -992,7 +1097,10 @@ mod tests {
         let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "s-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(but_hooks(&again.args)[2..], ["--yolo", "resume", "s-1", "--verbose"]);
+        assert_eq!(
+            but_hooks(&again.args)[2..],
+            ["--yolo", "-c", "tui.welcome_shown=true", "resume", "s-1", "--verbose"]
+        );
         // Asked for none, none is kept; a sub-agent's call is told all the same.
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);

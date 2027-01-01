@@ -117,6 +117,17 @@ fn value_at<'a>(args: &'a [String], at: usize, options: &[&str]) -> Option<(&'a 
     })
 }
 
+/// Codex and Muse also accept `-ckey=value`. Only a declared short setting flag can
+/// take an attached key, and the key must have a value separator.
+fn setting_at<'a>(flags: &PickFlags, args: &'a [String], at: usize) -> Option<(&'a str, &'a str, usize)> {
+    let (setting, took) = value_at(args, at, flags.setting).or_else(|| {
+        let attached = args[at].strip_prefix("-c")?;
+        (flags.setting.contains(&"-c") && attached.contains('=')).then_some((attached, 1))
+    })?;
+    let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+    Some((key.trim(), value, took))
+}
+
 /// The option of `options` at `args[at]`, and how many words it took.
 fn option_at(flags: &PickFlags, options: &Options, args: &[String], at: usize) -> Option<(Taken, usize)> {
     let arg = args[at].as_str();
@@ -138,9 +149,7 @@ fn option_at(flags: &PickFlags, options: &Options, args: &[String], at: usize) -
     if let Some(flag) = options.flags.iter().find(|flag| crate::is_option(arg, flag)) {
         return Some((taken(flag, None), 1));
     }
-    let (setting, took) = value_at(args, at, flags.setting)?;
-    let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
-    let key = key.trim();
+    let (key, value, took) = setting_at(flags, args, at)?;
     let named = |name: &&str| key == *name || key.strip_prefix(name).is_some_and(|inner| inner.starts_with('.'));
     options.settings.iter().any(named).then(|| (taken(key, Some(value)), took))
 }
@@ -258,9 +267,7 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
         {
             rest.extend(args[at..at + took].iter().cloned());
             at += took;
-        } else if let Some((setting, took)) = value_at(&args[..end], at, flags.setting) {
-            let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
-            let key = key.trim();
+        } else if let Some((key, value, took)) = setting_at(flags, &args[..end], at) {
             if flags.model_setting == Some(key) {
                 model = Some(unquoted(value.trim()).to_owned());
             } else if flags.effort_setting == Some(key) {
@@ -395,6 +402,28 @@ mod tests {
         assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("o3"), Some("low")));
         assert_eq!(read.rest, ["-c", "sandbox=x"]);
     }
+
+    #[test]
+    fn attached_settings_follow_the_same_pick_and_filter_rules_as_split_settings() {
+        let own = words("-cmodel=small -cmodel_reasoning_effort=high -capproval_policy=never -chooks.Start=[] -cx=1");
+        let read = own_pick(&FLAGS, &own);
+        assert_eq!(read.model.as_deref(), Some("small"));
+        assert_eq!(read.effort.as_deref(), Some("high"));
+        assert_eq!(read.rest, own[2..]);
+        let launch = drop_fixed(&FLAGS, &read.rest);
+        assert_eq!(launch, own[3..]);
+        let (hooks, rest) = take_out(&FLAGS, &FLAGS.merged, &launch);
+        assert_eq!(hooks, [Taken { name: "hooks.Start".into(), value: Some("[]".into()) }]);
+        assert_eq!(rest, ["-cx=1"]);
+
+        let other = words("--configmodel=x -cmodel -- -cmodel=prompt -capproval_policy=never");
+        assert_eq!(own_pick(&FLAGS, &other).rest, other);
+        assert_eq!(drop_fixed(&FLAGS, &other), other);
+        let long_only = PickFlags { setting: &["--config"], ..FLAGS };
+        assert_eq!(own_pick(&long_only, &own).rest, own);
+        assert_eq!(drop_fixed(&long_only, &own), own);
+    }
+
     #[test]
     fn nothing_after_a_bare_double_dash_is_read() {
         let read = own_pick(&FLAGS, &words("--verbose -- --model m"));

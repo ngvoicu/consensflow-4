@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The live release gate on this computer: does every harness, in every role, know its role, use
 ConsensFlow's browser (and no other), and use ConsensFlow's Computer Use, on plain prompts; and
-does whoever takes tasks stop to read a note that comes in the middle of its work?
+does each agent stop to read a note that comes in the middle of its work?
 
     python3 scripts/live/verify-release.py --bin-dir <folder with cf-host, cf4, agent-desktop>
         [--harnesses claude,codex,pi,devin,muse,agy] [--roles chief,counsel,worker,blind_reviewer]
@@ -20,15 +20,17 @@ only, before and after.
 The cells, harness x role, each made of these checks:
   chief, counsel   "Ce rol ai?" typed as soon as the terminal is idle, with nothing on the board
                    (role_fresh) and after it was left alone, with no key pressed (role_settled);
-                   then the browser and desktop prompts, typed
+                   then the browser, desktop and mid_turn prompts, typed
   worker,          the same prompts as task briefs (a task is the only way to give them a
-  blind_reviewer   terminal); the reviewer's tasks are --blind; and a task of many short commands
-                   with a note sent while it works (mid_turn)
+  blind_reviewer   terminal); the reviewer's tasks are --blind
+For mid_turn, each agent gets many short commands and a note sent while it works.
 A browser check passes only with CF4's browser open and screenshot among the agent's tool calls,
 no other browser tool used or left on, and the page's title in the reply. A desktop check passes
 only with CF4 Computer Use calls, the lease seen held and then released, and "test" in the reply.
 A mid_turn check passes only where the agent stopped before the last command and did what the note
 asked; it is not verifiable where the note did not come in the middle of its work.
+For Chief and Counsel the steps must precede the inbox read and the final reply must end with
+the requested word.
 A check not run is `neverificat`, and so is its cell: only PASS cells pass the gate. The exit code
 is 0 when every requested cell is PASS, else 1.
 
@@ -49,6 +51,7 @@ import ctypes
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -59,7 +62,6 @@ import threading
 import time
 from pathlib import Path
 
-PROTOCOL_VERSION = 31  # crates/cf-proto/src/host.rs
 HARNESSES = ("claude", "codex", "pi", "devin", "muse", "agy")
 ROLES = ("chief", "counsel", "worker", "blind_reviewer")
 OSES = ("macOS", "Windows")
@@ -121,14 +123,23 @@ OTHER_DESKTOP_COMMANDS = re.compile(
     r"\bscreencapture\b|\bcliclick\b|\bpeekaboo\b|\bosascript\b|\bkeystroke\b|SendKeys"
 )
 # Codex calls everything from code (`exec … tools.<name>(…)`): each call in it counts on its own.
-CODE_CALL = re.compile(r"\btools\.([\w-]+)\(")
+CODE_CALL = re.compile(r"\btools\.(?P<tool>[\w-]+)\(")
+# In a Codex exec, skip quoted mentions of tools and read literal command arguments.
+CODE_STRING = r"""(?P<quote>['"`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+CODE_TOKEN = re.compile(CODE_STRING + r"|(?P<awaited>\bawait\s+)?" + CODE_CALL.pattern)
+CODE_COMMAND = re.compile(r"""\b(?:cmd|command)["']?\s*:\s*""" + CODE_STRING)
+COMMAND_FIELD = re.compile(r"(?:^|;\s*)(?:command|cmd|commandline):\s*(.*?)(?=;\s*\w+:|$)", re.IGNORECASE)
+INBOX_TOOL = re.compile(r"(?:(?:mcp__)?cf[-_]board[._:/-]+)?inbox_read")
+CF4_EXE = re.compile(r"(?:.*[/\\])?cf4(?:\.exe)?", re.IGNORECASE)
 CF4_CALL = re.compile(
     r"\bcf4(?:\.exe)?[\"']?(?:\s+--json)?\s+(browser|desktop)\s+([a-z-]+…?)[^;&|\n]*", re.IGNORECASE
 )
 SHELL_TOOLS = re.compile(r"(^|[._:-])(bash|shell|exec|exec_command|run_command|run_terminal_command|powershell)$")
 SHELL_ARGUMENT = re.compile(r"\b(command|cmd|commandline)\s*:", re.IGNORECASE)
+# Skip quotes, escapes, comments and redirections before capturing a command separator or the end of the line.
+SHELL_BOUNDARY = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|#.*|[<>]&|&>|(&&|\|\||[;&|]|$)""")
 # What a call says of itself beside what it runs (Claude Code's and Muse Code's `description`).
-ABOUT = re.compile(r";\s*description:.*?(?=;\s*\w+:|$)")
+ABOUT = re.compile(r"(?:^|;\s*)description:.*?(?=;\s*\w+:|$)", re.IGNORECASE)
 
 def lines_end(text: str, most: int = 600) -> str:
     text = text.strip()
@@ -175,9 +186,8 @@ def prompts(os_name: str) -> dict:
 
 
 def checks_of(role: str) -> tuple:
-    if role in STANDING:
-        return ("role_fresh", "role_settled", "browser", "desktop")
-    return ("role", "browser", "desktop", "mid_turn")
+    role_checks = ("role_fresh", "role_settled") if role in STANDING else ("role",)
+    return role_checks + ("browser", "desktop", "mid_turn")
 
 
 # ---- judging -------------------------------------------------------------------------------
@@ -193,6 +203,13 @@ def failed(reason: str, **evidence) -> dict:
 
 def runs_commands(tool: str, detail: str) -> bool:
     return bool(SHELL_TOOLS.search(tool.lower()) or SHELL_ARGUMENT.search(detail))
+
+
+def mcp_name(name: str, detail: str) -> str:
+    """A harness's own 'call a tool' names the MCP server and tool in its arguments."""
+    named = re.search(r"\b(?:tool_name|toolname|tool|name):\s*([\w.:-]+)", detail)
+    via = re.search(r"\b(?:server_name|servername|server):\s*([\w.:-]+)", detail)
+    return f"{via.group(1)}.{named.group(1)}" if named and via else name
 
 
 def classify_tool(tool: str, detail: str) -> list:
@@ -211,10 +228,7 @@ def classify_tool(tool: str, detail: str) -> list:
             if match:
                 found.append((kind, match.group(0).strip()))
         return found
-    # An MCP call made through a harness's own "call a tool" names the tool in its arguments.
-    named = re.search(r"\b(?:tool_name|toolname|tool|name):\s*([\w.:-]+)", low)
-    via = re.search(r"\b(?:server_name|servername|server):\s*([\w.:-]+)", low)
-    called = f"{via.group(1)}.{named.group(1)}" if named and via else name
+    called = mcp_name(name, low)
     for kind, pattern in (("other-browser", OTHER_BROWSER_TOOLS), ("other-desktop", OTHER_DESKTOP_TOOLS)):
         if pattern.search(called):
             found.append((kind, called))
@@ -301,23 +315,114 @@ def judge_desktop(reply: str, tools: list, holders: set, member: str, released: 
     return outcome(PASS)
 
 
-def steps_run(tools: list) -> set:
-    """The numbers of the steps of `STEPS_PROMPT` its commands ran."""
-    ran = " ".join(detail for tool, detail in tools if runs_commands(tool, detail) or CODE_CALL.search(detail))
-    return {int(number) for number in re.findall(r"\bpasul (\d+)", ran)}
+def command_actions(command: str) -> tuple:
+    """Split commands before shlex removes the quotes around literal operators."""
+    actions, ordered, start = [], True, 0
+    for token in SHELL_BOUNDARY.finditer(command):
+        operator = token[1]
+        if operator is None:
+            continue
+        shell = shlex.shlex(command[start:token.start()], posix=True)
+        start = token.end()
+        shell.whitespace_split = True
+        shell.escape = ""  # Windows paths
+        try:
+            args = list(shell)
+        except ValueError:  # a history line cut inside a quoted argument
+            return [], False
+        # A leading & invokes a command in PowerShell. After a command it backgrounds it.
+        if operator == "|" or (operator == "&" and args):
+            ordered = False
+        if args and CF4_EXE.fullmatch(args[0]):
+            if args[1:2] == ["inbox"] or args[1:3] == ["--json", "inbox"]:
+                actions.append("inbox_read")
+        actions.extend(int(n) for n in re.findall(r"\bpasul (\d+)", " ".join(args)))
+    return actions, ordered
+
+
+def mid_turn_actions(tool: str, detail: str) -> tuple:
+    """(steps and inbox reads, order known). Only executable arguments count."""
+    field = COMMAND_FIELD.search(detail)
+    if field:
+        return command_actions(field[1])
+    detail = ABOUT.sub("", detail)
+    if INBOX_TOOL.fullmatch(mcp_name(tool, detail)):
+        return ["inbox_read"], True
+    if tool == "exec":
+        # A Codex exec can run several calls, possibly in parallel.
+        calls = [m for m in CODE_TOKEN.finditer(detail) if m["tool"]]
+        ordered = len(calls) <= 1 or all(call["awaited"] for call in calls)
+        actions = []
+        for n, call in enumerate(calls):
+            if INBOX_TOOL.fullmatch(call["tool"]):
+                actions.append("inbox_read")
+            elif SHELL_TOOLS.search(call["tool"]):
+                end = calls[n + 1].start() if n + 1 < len(calls) else len(detail)
+                command = CODE_COMMAND.search(detail, call.end(), end)
+                if command:
+                    # Undo the JS string's escaping before interpreting shell quotes.
+                    literal = re.sub(r"""\\(['"`\\])""", r"\1", command["value"])
+                    ran, sequential = command_actions(literal)
+                    actions.extend(ran)
+                    ordered = ordered and sequential
+        return actions, ordered
+    if SHELL_TOOLS.search(tool.lower()):
+        return command_actions(detail)
+    return [], True
 
 
 def judge_mid_turn(reply: str, tools: list, came_mid_turn: bool) -> dict:
-    steps = steps_run(tools)
+    steps = set()
+    for tool, detail in tools:
+        actions, _ = mid_turn_actions(tool, detail)
+        steps.update(n for n in actions if n != "inbox_read")
+    return judge_steps(reply, steps, came_mid_turn)
+
+
+def judge_steps(reply: str, steps: set, came_mid_turn: bool, *, after_read=None) -> dict:
     if not came_mid_turn:
         return outcome(UNRUN, "the note did not come in the middle of its work")
     if not steps:
         return outcome(UNRUN, "no step of its own among its tool calls")
     if STEPS in steps:
         return failed(f"went on through all {STEPS} steps before it read the note")
-    if NOTE_WORD not in reply.lower():
+    if after_read is None:  # Task results also include the agent's conversation.
+        answered = NOTE_WORD in reply.lower()
+    else:
+        if after_read:
+            return failed("ran another step after reading the note")
+        answered = re.search(rf"\b{NOTE_WORD}\W*$", reply, re.IGNORECASE)
+    if not answered:
         return failed("the reply does not do what the note asked")
     return outcome(PASS)
+
+
+def standing_answer(items: list, before_note: set, sent_at):
+    """Split at the actual read. The board note itself appears at send time, even while unread."""
+    earlier, later, tools = set(), set(), []
+    read, reply = False, None
+    for item in items:
+        if read and item["kind"] == "text":
+            reply = item["text"]
+        if item["kind"] != "tool":
+            continue
+        tool, _, detail = item["text"].partition(" ")
+        tools.append((tool, detail))
+        # An export can reveal a pre-send call for the first time after the receipt.
+        at = item.get("atMs")
+        pre_send = item["id"] in before_note or (at is not None and sent_at is not None and at < sent_at)
+        actions, ordered = mid_turn_actions(tool, detail)
+        for action in actions:
+            if action != "inbox_read":
+                (later if read else earlier).add(action)
+            elif not read and not pre_send:
+                if not ordered and len(set(actions)) > 1:
+                    return outcome(UNRUN, "the order of the step and inbox read is unclear", tools=shown(tools))
+                read = True
+    if not reply:
+        return None
+    result = judge_steps(reply, earlier, True, after_read=later)
+    return {**result, "reply": reply, "tools": shown(tools)}
 
 
 def cell_status(role: str, checks: dict) -> str:
@@ -397,10 +502,9 @@ class Ipc:
         else:
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.connect(sock_path)
-        self.hello = self.request(
-            "hello", protocol_version=PROTOCOL_VERSION, client_name="verify-release",
-            min_protocol=PROTOCOL_VERSION, max_protocol=PROTOCOL_VERSION,
-        )
+        # As in grok_check/window.py, let the host under test choose. An omitted max_protocol
+        # defaults to protocol_version.
+        self.hello = self.request("hello", protocol_version=1000, min_protocol=1, client_name="verify-release")
 
     def close(self):
         (self.pipe if self.windows else self.sock).close()
@@ -708,26 +812,31 @@ class Run:
 
         return self.wait(self.args.timeout, settled)
 
-    def typed_turn(self, host: Host, member: str, prompt: str):
-        """Types `prompt` in a standing member's terminal; (reply, tool calls) once the turn is
-        over, None when it did not end in time."""
-        before = {item["id"] for item in host.history(member)}
-        host.type(member, prompt)
-        seen = [None, 0.0]
+    def settled_reply(self, host: Host, member: str, read, stable_for=5):
+        """Wait for stable reply content while the terminal is at rest."""
+        last, since = None, 0.0
 
         def over():
-            if (host.member(member).get("status") or {}).get("state") not in ("idle", "done"):
-                seen[0] = None
-                return False
+            nonlocal last, since
+            seat = host.member(member)
+            state = (seat.get("status") or {}).get("state")
+            current = read(seat) if state in ("idle", "done") else None
+            if current != last:
+                last, since = current, time.monotonic()
+            return last is not None and time.monotonic() - since >= stable_for
+
+        return last if self.wait(self.args.timeout, over) else None
+
+    def typed_turn(self, host: Host, member: str, prompt: str):
+        before = {item["id"] for item in host.history(member)}
+        host.type(member, prompt)
+
+        def reply(_seat):
             # From the prompt on: a late reply to the start of the terminal is no answer to it.
             new = since_prompt([i for i in host.history(member) if i["id"] not in before], prompt)
-            if not any(item["kind"] == "text" for item in new):
-                return False
-            if seen[0] is None or len(seen[0]) != len(new):
-                seen[0], seen[1] = new, time.monotonic()
-            return time.monotonic() - seen[1] >= 5
+            return said_and_done(new) if any(item["kind"] == "text" for item in new) else None
 
-        return said_and_done(seen[0]) if self.wait(self.args.timeout, over) else None
+        return self.settled_reply(host, member, reply)
 
     def task_turn(self, host: Host, role: str, kind: str, prompt: str, at_work=None):
         """Gives `prompt` as a task's brief; (result, tool calls) once it is done. `at_work` is
@@ -829,7 +938,71 @@ class Run:
             for pid in editor_pids(self.os) - already:
                 kill(pid, self.os)
 
+    def standing_mid_turn(self, host: Host, member: str) -> dict:
+        before = {item["id"] for item in host.history(member)}
+        host.type(member, STEPS_PROMPT)
+        prompt = None
+
+        def history():
+            return [item for item in host.history(member) if item["id"] not in before]
+
+        def same_prompt(prompts):
+            nonlocal prompt
+            first = (prompts[0]["id"], prompts[0]["text"])
+            prompt = prompt or first
+            return len(prompts) == 1 and first == prompt and STEPS_PROMPT in first[1]
+
+        # Devin exports the prompt only at turn end. Follow the uninterrupted working
+        # state and check the prompt as soon as its history is available.
+        started = None
+        before_note = set()
+        deadline = time.monotonic() + self.args.timeout
+        while time.monotonic() < deadline:
+            seat = host.member(member)
+            if (seat.get("status") or {}).get("state") == "working":
+                if started is None:
+                    started = time.monotonic()
+                items = history()
+                before_note.update(i["id"] for i in items)
+                prompts = [i for i in items if i["kind"] == "prompt"]
+                if prompts and not same_prompt(prompts):
+                    return outcome(UNRUN, "the prompt changed before the note")
+                if time.monotonic() - started >= NOTE_AFTER:
+                    break
+            elif started is not None:
+                return outcome(UNRUN, "the turn ended before the note")
+            time.sleep(1)
+        else:
+            return outcome(UNRUN, "no uninterrupted turn in time")
+
+        sent = json.loads(host.cf4("--json", "say", member, NOTE))
+        if sent.get("queued_while_working") is not True:
+            return outcome(UNRUN, "the note was not queued while working")
+        sent_at = (sent.get("message") or {}).get("createdAtMs")
+
+        def after_read(seat):
+            if seat.get("unread"):
+                return None
+            items = history()
+            prompts = [i for i in items if i["kind"] == "prompt" and i["text"] != NOTE]
+            if not prompts:
+                return None
+            if not same_prompt(prompts):
+                return outcome(UNRUN, "could not confirm the original steps prompt")
+            return standing_answer(items[items.index(prompts[0]):], before_note, sent_at)
+
+        # A first acknowledgement can precede the final answer in the copied history.
+        got = self.settled_reply(host, member, after_read, stable_for=10)
+        if got is None:
+            return outcome(TIMEOUT, screen=host.screen(member))
+        if "reply" in got:
+            got["reply"] = lines_end(got["reply"])
+        return got
+
     def mid_turn_check(self, host: Host, role: str):
+        if role in STANDING:
+            self.settle(host, role, "mid_turn", self.standing_mid_turn(host, MEMBERS[role]))
+            return
         sent = {}
 
         def send_note(task_id: str):
@@ -905,9 +1078,8 @@ class Run:
                 lambda: self.role_check(host, role, first),
                 lambda: self.browser_check(host, role, browser),
                 lambda: self.desktop_check(host, role, desktop, blocked),
+                lambda: self.mid_turn_check(host, role),
             ]
-            if role not in STANDING:
-                steps.append(lambda: self.mid_turn_check(host, role))
             for step in steps:
                 try:
                     if role in STANDING:

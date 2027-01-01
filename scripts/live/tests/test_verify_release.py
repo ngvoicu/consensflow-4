@@ -265,6 +265,221 @@ class Judging(unittest.TestCase):
         self.assertEqual(run.results[("pi", "worker", "mid_turn")]["status"], "PASS", run.results)
         self.assertEqual(run.notes, [])
 
+    def test_the_settled_run_checks_mid_turn_for_every_role(self):
+        run = mock.Mock(spec=vr.Run)
+        run.set_capabilities.return_value = {}
+        host = mock.Mock(harness="pi")
+        vr.Run.settled(run, host, list(vr.ROLES))
+        self.assertEqual(run.mid_turn_check.call_args_list, [mock.call(host, role) for role in vr.ROLES])
+
+    def test_standing_members_are_typed_the_steps_and_sent_one_note_while_working(self):
+        for role, name in (("chief", "chief"), ("counsel", "counsel1")):
+            with self.subTest(role=role):
+                result, host = self.standing_check(role)
+                host.type.assert_called_once_with(name, vr.STEPS_PROMPT)
+                host.cf4.assert_called_once_with("--json", "say", name, vr.NOTE)
+                self.assertEqual(result["status"], "PASS", result)
+                self.assertEqual(result["reply"], "portocală")
+                self.assertIn("bash command: echo pasul 2", result["tools"])
+
+    def test_a_turn_break_or_a_different_prompt_cancels_the_note_even_if_work_resumes(self):
+        for case in (
+            {"break_at": 7},
+            {"break_at": 7, "export_at": 25},
+            {"extra": [(12, "prompt", "Altceva.")]},
+            {"extra": [(12, "prompt", vr.STEPS_PROMPT)]},
+        ):
+            with self.subTest(case=case):
+                result, host = self.standing_check("counsel", **case)
+                host.cf4.assert_not_called()
+                self.assertEqual(result["status"], vr.UNRUN)
+
+    def test_a_turn_end_export_is_checked_after_the_note_is_sent(self):
+        # Devin first exports the typed prompt when the turn ends.
+        for prompt, expected in ((vr.STEPS_PROMPT, "PASS"), ("Altceva.", vr.UNRUN)):
+            with self.subTest(prompt=prompt):
+                result, host = self.standing_check("chief", export_at=25, prompt=prompt, inbox="exec command: cf4 inbox")
+                host.cf4.assert_called_once_with("--json", "say", "chief", vr.NOTE)
+                self.assertEqual(result["status"], expected, result)
+
+    def test_only_a_queued_note_can_time_out_waiting_for_the_inbox(self):
+        missing, host = self.standing_check("chief", queued=False, read_at=200)
+        host.cf4.assert_called_once()
+        self.assertEqual(missing["status"], vr.UNRUN)
+        self.assertEqual(self.standing_check("chief", read_at=200)[0]["status"], vr.TIMEOUT)
+
+    def test_the_inbox_call_separates_the_work_from_the_final_answer(self):
+        # The note appears as a prompt when sent. The agent can still be finishing a step.
+        passing, _ = self.standing_check("chief", extra=[(23, "tool", "bash command: echo pasul 3")])
+        self.assertEqual(passing["status"], "PASS")
+        self.assertEqual(self.standing_check("chief", step=vr.STEPS)[0]["status"], "FAIL")
+        # Acknowledgement seven seconds before the final answer, within the settle window.
+        extra = [(39, "text", "Am citit portocală."), (40, "tool", "bash command: echo pasul 3")]
+        result, _ = self.standing_check("chief", extra=extra, answer="gata")
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("bash command: echo pasul 3", result["tools"])
+        self.assertEqual(self.standing_check("chief", extra=extra)[0]["status"], "FAIL")
+        self.assertEqual(self.standing_check("chief", step=None, extra=extra)[0]["status"], vr.UNRUN)
+        self.assertEqual(self.standing_check("chief", extra=extra[:1], answer="gata")[0]["status"], "FAIL")
+        self.assertEqual(self.standing_check("chief", answer="Am citit portocală. gata")[0]["status"], "FAIL")
+        self.assertEqual(self.standing_check("chief", answer="Rezultatul este «Portocală».")[0]["status"], "PASS")
+
+    def test_a_delayed_or_revised_post_read_reply_must_settle_by_content(self):
+        # Both the delay after the read and an in-place revision must restart the settle window.
+        for call in (
+            "bash command: cf4 inbox",
+            "run_command CommandLine: cf4.exe --json inbox",
+            r'powershell command: & "C:\Program Files\cf4.exe" --json inbox',
+            'exec text(await tools.exec_command({cmd:"cf4 inbox"}))',
+            "exec text(await tools.mcp__cf_board__inbox_read({}))",
+            "mcp__cf-board__inbox_read",
+            "mcp_call_tool server_name: cf_board; tool_name: inbox_read",
+        ):
+            with self.subTest(call=call):
+                result, _ = self.standing_check(
+                    "counsel", inbox=call, answer="încă", revisions={8: "gata", 16: "portocală"},
+                )
+                self.assertEqual(result["status"], "PASS", result)
+                self.assertEqual(result["reply"], "portocală")
+
+    def test_a_read_before_the_note_or_a_description_of_a_read_is_not_the_boundary(self):
+        result, _ = self.standing_check(
+            "chief", extra=[(3, "tool", "mcp__cf_board__inbox_read")],
+            inbox="Bash command: pwd; description: Run cf4 inbox later",
+        )
+        self.assertEqual(result["status"], vr.TIMEOUT)
+
+    def test_step_and_inbox_evidence_comes_only_from_the_executable_arguments(self):
+        for call in (
+            "Bash command: pwd; description: Pregătesc pasul 1",
+            "Bash description: Pregătesc pasul 1; command: pwd",
+            'exec text("Pregătesc pasul 1")',
+        ):
+            with self.subTest(call=call):
+                result, _ = self.standing_check("chief", step=None, extra=[(4, "tool", call)])
+                self.assertEqual(result["status"], vr.UNRUN, result)
+        for call in (
+            "Bash command: cf4 inbox; description: Verific mesajul înainte de pasul 3",
+            "Bash description: Verific mesajul înainte de pasul 3; command: cf4 inbox",
+        ):
+            with self.subTest(call=call):
+                result, _ = self.standing_check("chief", inbox=call)
+                self.assertEqual(result["status"], "PASS", result)
+        for call in (
+            "Bash description: Run cf4 inbox later; command: pwd",
+            "Bash command: echo 'cf4 inbox'",
+            'Bash command: echo "pasul 2; cf4 inbox"',
+            'exec text(await tools.exec_command({cmd:"echo \'cf4 inbox\'"}))',
+            'exec text(await tools.exec_command({cmd:"echo \'tools.mcp__cf_board__inbox_read({})\'"}))',
+        ):
+            with self.subTest(call=call):
+                result, _ = self.standing_check("chief", inbox=call)
+                self.assertEqual(result["status"], vr.TIMEOUT, result)
+
+    def test_a_late_copy_of_an_earlier_inbox_call_does_not_end_the_steps(self):
+        extra = [(19, "tool", "exec command: cf4 inbox"), (23, "tool", "exec command: echo pasul 3")]
+        result, _ = self.standing_check("counsel", extra=extra, export_at=25, inbox="exec command: cf4 inbox")
+        self.assertEqual(result["status"], "PASS", result)
+
+    def test_a_shell_step_and_inbox_read_are_checked_in_command_order(self):
+        for commands, expected in (
+            ("sleep 5; echo pasul 3; cf4 inbox", "PASS"),
+            ("cf4 inbox && echo pasul 3", "FAIL"),
+            ("echo pasul 3; false || cf4 inbox", "PASS"),
+            ("echo pasul 3; cf4 inbox 2>&1", "PASS"),
+            ("(sleep 5; echo pasul 3) & cf4 inbox", vr.UNRUN),
+            ("echo pasul 3 | cf4 inbox", vr.UNRUN),
+        ):
+            for call in (f"Bash command: {commands}", f'exec await tools.exec_command({{cmd:"{commands}"}})'):
+                with self.subTest(call=call):
+                    result, _ = self.standing_check("chief", inbox=call)
+                    self.assertEqual(result["status"], expected, result)
+
+    def test_only_unquoted_shell_operators_split_commands(self):
+        for operator in ("';'", '"&"', "'|'", '"&&"', "'||'", r"\;"):
+            with self.subTest(operator=operator):
+                result, _ = self.standing_check("chief", inbox=f"Bash command: echo {operator} cf4 inbox")
+                self.assertEqual(result["status"], vr.TIMEOUT, result)
+        self.assertEqual(vr.command_actions('echo "pasul 3"; "cf4" "inbox"'), ([3, "inbox_read"], True))
+        wrapped = r'await tools.exec_command({cmd:"echo \"&\" pasul 3; \"cf4\" inbox"})'
+        self.assertEqual(vr.mid_turn_actions("exec", wrapped), ([3, "inbox_read"], True))
+
+    def test_powershell_leading_ampersand_invokes_the_quoted_executable(self):
+        call = r"& 'C:\Program Files\cf4.exe' inbox"
+        self.assertEqual(vr.mid_turn_actions("powershell", call), (["inbox_read"], True))
+        self.assertEqual(vr.mid_turn_actions("powershell", f"command: {call}"), (["inbox_read"], True))
+
+    def test_a_codex_exec_can_include_steps_and_an_inbox_read_in_either_order(self):
+        step = 'tools.exec_command({cmd:"sleep 5; echo pasul 3"})'
+        read = "tools.mcp__cf_board__inbox_read({})"
+        for call, expected in (
+            (f"exec await {step}; await {read}", "PASS"),
+            (f"exec await {read}; await {step}", "FAIL"),
+            (f"exec await Promise.all([{step}, {read}])", vr.UNRUN),
+            (f"exec const pending = {step}; await {read}; await pending", vr.UNRUN),
+        ):
+            with self.subTest(call=call):
+                result, _ = self.standing_check("chief", inbox=call)
+                self.assertEqual(result["status"], expected, result)
+        result, _ = self.standing_check("chief", step=None, inbox=f"exec text(await {step}); text(await {read})")
+        self.assertEqual(result["status"], "PASS", result)
+
+    def standing_check(self, role, *, queued=True, step=2, answer="portocală", break_at=None,
+                       read_at=32, inbox="mcp__cf_board__inbox_read", extra=(), revisions=None,
+                       export_at=0, prompt=vr.STEPS_PROMPT):
+        run = object.__new__(vr.Run)
+        run.args, run.results = argparse.Namespace(timeout=90), {}
+        host = mock.Mock(harness="pi")
+        host.screen.return_value = "screen"
+        now = 0
+        note_at = 2 + vr.NOTE_AFTER
+        events = [(2, "prompt", prompt), (25, "text", "Mă opresc."), *extra]
+        if step is not None:
+            events.append((4, "tool", f"bash command: echo pasul {step}"))
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def member(name):
+            self.assertEqual(name, vr.MEMBERS[role])
+            if now < 2:
+                return {"status": {"state": "idle"}}
+            if now < 25 and now != break_at:
+                return {"status": {"state": "working"}}
+            return {"status": {"state": "done"}, "unread": int(host.cf4.called and now < read_at)}
+
+        def history(name):
+            visible = list(events) if now >= export_at else []
+            if host.cf4.called:
+                visible.extend([(note_at, "prompt", vr.NOTE), (read_at, "tool", inbox)])
+                # A harness can revise its last text in place, keeping the same item count and id.
+                reply_at = read_at + 14
+                if now >= reply_at:
+                    answer_so_far = answer
+                    for delay, text in (revisions or {}).items():
+                        if now >= reply_at + delay:
+                            answer_so_far = text
+                    visible.append((reply_at, "text", answer_so_far))
+            return [
+                {"id": t, "kind": kind, "text": text, "atMs": t * 1000 if export_at else None}
+                for t, kind, text in sorted(visible) if t <= now
+            ]
+
+        def send(*args):
+            self.assertEqual(now, note_at)
+            receipt = {"queued_while_working": True, "message": {"createdAtMs": note_at * 1000}}
+            return json.dumps(receipt if queued else {})
+
+        host.member.side_effect = member
+        host.history.side_effect = history
+        host.cf4.side_effect = send
+        with mock.patch.object(vr, "time") as clock, contextlib.redirect_stdout(io.StringIO()):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            run.mid_turn_check(host, role)
+        return run.results[("pi", role, "mid_turn")], host
+
     def test_a_reply_is_read_from_its_prompt_on(self):
         late = [{"kind": "prompt", "text": "boot"}, {"kind": "text", "text": "Sunt Chief."}]
         self.assertEqual(vr.since_prompt(late, "Ce rol ai?"), [])
@@ -293,9 +508,12 @@ class Table(unittest.TestCase):
         ok = vr.outcome(vr.PASS)
         self.assertEqual(self.status("worker", role=ok, browser=ok, desktop=ok, mid_turn=ok), ("PASS", True))
         self.assertEqual(self.status("worker", role=ok, browser=ok, desktop=ok), ("neverificat", False))
-        fresh_and_settled = {"role_fresh": ok, "role_settled": ok}
-        self.assertEqual(self.status("chief", **fresh_and_settled, browser=ok, desktop=ok), ("PASS", True))
-        self.assertEqual(self.status("chief", role_fresh=ok, browser=ok, desktop=ok), ("neverificat", False))
+        checks = {"role_fresh": ok, "role_settled": ok, "browser": ok, "desktop": ok}
+        for role in ("chief", "counsel"):
+            self.assertEqual(self.status(role, **checks), ("neverificat", False))
+            self.assertEqual(self.status(role, **checks, mid_turn=ok), ("PASS", True))
+            fresh_only = self.status(role, role_fresh=ok, browser=ok, desktop=ok, mid_turn=ok)
+            self.assertEqual(fresh_only, ("neverificat", False))
         slow = vr.outcome(vr.TIMEOUT)
         self.assertEqual(self.status("worker", role=ok, browser=slow), ("TIMEOUT", False))
         self.assertEqual(
@@ -370,7 +588,11 @@ class Wire(unittest.TestCase):
             supervision.close()
             thread.join(timeout=5)
             server.close()
-        self.assertEqual((asked[0]["op"], asked[0]["protocol_version"]), ("hello", vr.PROTOCOL_VERSION))
+        hello = asked[0]
+        self.assertEqual(hello["op"], "hello")
+        self.assertEqual(hello["min_protocol"], 1)
+        self.assertEqual(hello["protocol_version"], 1000)
+        self.assertNotIn("max_protocol", hello)
         arm = next(frame for frame in asked if frame["op"] == "desktopSuperviseArm")
         self.assertEqual((arm["expected_host_id"], arm["expected_boot_id"], arm["ttl_ms"]), ("h", "b", 20000))
 
