@@ -22,4 +22,8 @@ explicitLink?: boolean,
 /**
  * `T-<n>`: the linked task that supplied this entry.
  */
-viaTaskId?: string, };
+viaTaskId?: string, 
+/**
+ * The thread it was saved in, where that is another one or was removed since.
+ */
+originThread?: string, };

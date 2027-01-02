@@ -800,6 +800,7 @@ fn keep_the_conversation_left(
             ended_at_ms: now,
             cut: false,
             task_id: None,
+            origin_thread: None,
         },
     )?;
     Ok(Some((on, left)))
@@ -875,6 +876,7 @@ impl TakeUp {
                     ended_at_ms: runtime.board.now(),
                     cut: false,
                     task_id: None,
+                    origin_thread: None,
                 };
                 if ledger.has_said(key.member, harness, &self.name)? {
                     ledger.earlier_conversation_add(key.member, &earlier)?;
@@ -2105,7 +2107,7 @@ impl BoardRuntime {
 
     /// All conversations of `member_id` (coordinators and task-taking workers) whose said lines
     /// the board copies: every active conversation (`task_id = None` for coordinators, `Some(task_id)`
-    /// for workers) plus every earlier conversation, deduplicated by `(harness, name)` keeping the
+    /// for workers) plus every earlier conversation of its own, deduplicated by `(harness, name)` keeping the
     /// most recent task's launch context so continued (`--after`) tasks are copied once from their
     /// latest record (`A2-16`).
     fn said_conversations(&self, member_id: i64) -> Vec<Arc<said::Pending>> {
@@ -2122,7 +2124,8 @@ impl BoardRuntime {
                     }
                 }
                 for one in ledger.earlier_conversations(member_id)? {
-                    let Some(name) = one.name else { continue };
+                    // One a fork keeps is whole as it is: no harness has a record of it.
+                    let Some(name) = one.name.filter(|_| one.origin_thread.is_none()) else { continue };
                     // A switched import may now belong to another board. Its saved history is final.
                     if ledger.session_boundary(member_id, &one.harness, &name)?.is_some()
                         || ledger.imported_elsewhere(member_id, &one.harness, &name)?

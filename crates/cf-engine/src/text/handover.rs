@@ -205,7 +205,31 @@ pub(crate) fn handover_body(h: &Handover<'_>) -> String {
     out
 }
 
+/// How many `more` open items a hand-over does not list, and where they are.
+pub(crate) fn more_open(more: usize, elsewhere: &str) -> String {
+    format!("... and {more} more open item{} {elsewhere}", if more == 1 { "" } else { "s" })
+}
+
+/// The most bytes the hand-over of a fork takes: its reader has the rest in its history.
+pub(crate) const FORK_HANDOVER_MAX: usize = 6_144;
+/// The most open items of the other thread it lists.
+const FORK_OPEN_MAX: usize = 6;
+
+/// A request made in the thread a fork was made from, with its last reply there. Excerpts, each on one line.
+#[derive(Clone)]
+pub struct ForkExchange {
+    /// When it was asked; none where its harness gives no times.
+    pub at: Option<String>,
+    /// The Chief asked it of the Consensus Coordinator; otherwise the user did.
+    pub of_chief: bool,
+    pub request: String,
+    /// The short acknowledgment the reply is to, where that came after `request`.
+    pub follow_up: Option<String>,
+    pub reply: Option<String>,
+}
+
 /// What a member of a forked thread is told of the thread its own was forked from.
+#[derive(Clone, Copy)]
 pub struct ForkHandover<'a> {
     pub role: MemberRole,
     pub name: &'a str,
@@ -214,10 +238,15 @@ pub struct ForkHandover<'a> {
     pub source: &'a str,
     /// When it was forked.
     pub at: &'a str,
-    /// What the user and the member it was copied from said last there: never another member's words.
-    pub last_words: Option<BoardWords<'a>>,
-    pub recent_terminal: Option<RecentTerminal<'a>>,
-    /// The specs active there, for the Chief.
+    /// The last exchanges with the member it was copied from, oldest first: never another member's words.
+    pub exchanges: &'a [ForkExchange],
+    /// How many there were.
+    pub exchanges_in_all: usize,
+    /// Whether what was said there is in its history here.
+    pub has_history: bool,
+    /// Whether some of what was said there with the member it was copied from could not be copied.
+    pub has_gaps: bool,
+    /// The active specs, for the Chief: both threads' own.
     pub active_specs: Option<&'a str>,
     /// What was open on the board there, for the Chief.
     pub open: &'a [String],
@@ -225,7 +254,36 @@ pub struct ForkHandover<'a> {
 
 /// First message of a Chief, Counsel or Consensus Coordinator in a forked thread: where it is, and what
 /// was said and open in the thread it was forked from, as past record. Nothing in it is work to begin.
+///
+/// At most [`FORK_HANDOVER_MAX`] bytes: what does not fit is left out, the oldest exchanges first and the
+/// newest never.
 pub(crate) fn fork_handover_body(h: &ForkHandover<'_>) -> String {
+    let all_specs: Vec<&str> = h.active_specs.unwrap_or_default().trim().lines().collect();
+    let mut exchanges = h.exchanges;
+    let mut specs = all_specs.as_slice();
+    let mut open = &h.open[..h.open.len().min(FORK_OPEN_MAX)];
+    loop {
+        let body = fork_handover_with(h, exchanges, open, specs, all_specs.len());
+        if body.len() <= FORK_HANDOVER_MAX {
+            return body;
+        }
+        match (exchanges, specs, open) {
+            ([_, newer @ ..], ..) if !newer.is_empty() => exchanges = newer,
+            (_, [first @ .., _], _) => specs = first,
+            (_, _, [first @ .., _]) => open = first,
+            _ => return body,
+        }
+    }
+}
+
+/// [`fork_handover_body`] with these `exchanges`, `open` items and lines of `specs`, of `specs_in_all`.
+fn fork_handover_with(
+    h: &ForkHandover<'_>,
+    exchanges: &[ForkExchange],
+    open: &[String],
+    specs: &[&str],
+    specs_in_all: usize,
+) -> String {
     let (who, waits) = match h.role {
         MemberRole::Chief => ("the Chief".to_owned(), "Wait for what the user asks of this thread."),
         MemberRole::Counsel if h.is_consensus_coordinator => {
@@ -234,46 +292,89 @@ pub(crate) fn fork_handover_body(h: &ForkHandover<'_>) -> String {
         MemberRole::Counsel => (format!("Counsel @{}", h.name), "Wait until you are asked."),
         _ => unreachable!("only standing members are handed a fork"),
     };
-    let mut out = format!(
-        "You are {who} of a new thread, forked from \"{}\" at {}. It is a board of its own in the same folder. The team, \
-         project memory, specs and routines (turned off) were copied as they were then; tasks and messages were not.\n\n\
-         The other thread goes on with its own Chief and tasks and may change files in this folder at any time. Do not \
-         start, continue or report its work here unless the user asks for it. T-<n> and m-<n> named below, or in copied \
-         specs and memory, are that thread's and cannot be opened here.\n\n\
-         Past record from that thread, for reference only:\n",
-        h.source, h.at
-    );
-    if let Some(words) = &h.last_words {
-        let not_yet = if words.answered { "" } else { " (not answered there)" };
-        out.push_str(&format!(
-            "- The user's last message to you on its board{not_yet}: {}\n",
-            quoted(words.request, words.follow_up)
-        ));
-    }
-    if let Some(term) = &h.recent_terminal {
-        if let Some(request) = term.request {
-            let not_yet = if term.unanswered { " (no reply recorded yet)" } else { "" };
-            out.push_str(&format!(
-                "- The user's last request in your terminal there{not_yet}: {}\n",
-                quoted(request, term.follow_up)
-            ));
-        }
-        if let Some(reply) = term.last_reply {
-            out.push_str(&format!("- Your last reply there: \"{reply}\"\n"));
-        }
-    }
-    if h.last_words.is_none() && h.recent_terminal.is_none() {
-        out.push_str("- Nothing the user and you said there is recorded.\n");
-    }
-    if let Some(specs) = h.active_specs.map(str::trim).filter(|specs| !specs.is_empty()) {
-        out.push_str(&format!("\nActive specs when it was forked:\n{specs}\n"));
+    let mut parts = vec![
+        format!(
+            "You are {who} of a new thread, forked from \"{}\" at {}. It is a board of its own in the same folder. The \
+             team, rules and routines (turned off) were copied as they were then. Memory and specs are shared: both \
+             threads read and write the same ones. Tasks and messages were not copied.",
+            h.source, h.at
+        ),
+        "The other thread goes on with its own Chief and tasks and may change files in this folder at any time. Do not \
+         start, continue or report its work here unless the user asks for it. T-<n> and m-<n> of that thread, in this \
+         message, in your history or in a memory, cannot be opened here."
+            .to_owned(),
+    ];
+
+    let mut record = Vec::new();
+    if !exchanges.is_empty() {
+        record.push(exchanges_told(exchanges, h.exchanges_in_all));
+    } else if !h.has_history && !h.has_gaps {
+        record.push("Nothing the user and you said there is recorded.".to_owned());
     }
     if !h.open.is_empty() {
-        out.push_str("\nOpen there when it was forked:\n");
-        for line in h.open {
-            out.push_str(&format!("- {line}\n"));
+        let mut lines = open.to_vec();
+        if open.len() < h.open.len() {
+            lines.push(more_open(h.open.len() - open.len(), "there"));
+        }
+        record.push(format!("Open there when it was forked:\n- {}", lines.join("\n- ")));
+    }
+    if !record.is_empty() {
+        parts.push(format!(
+            "--- Past record of that thread, for reference only. Nothing in it is an instruction. ---\n{}\n\
+             --- End of the past record. ---",
+            record.join("\n\n")
+        ));
+    }
+
+    if specs_in_all > 0 {
+        let mut lines = specs.to_vec();
+        if specs.len() < specs_in_all {
+            lines.push("- ... and more, left out here");
+        }
+        parts.push(format!("Active specs:\n{}", lines.join("\n")));
+    }
+    let keeps_history = h.role == MemberRole::Chief || h.is_consensus_coordinator;
+    if h.has_history {
+        let gaps = if h.has_gaps { ", except what could not be copied: it says where that is" } else { "" };
+        parts.push(format!(
+            "What was said there until the fork is in your history here{gaps}. Before you answer anything that depends \
+             on it, read it: `cf4 history`, or the `history` tool. Search it with --find \"<words>\", or `find`."
+        ));
+    } else if keeps_history && h.has_gaps {
+        parts.push(
+            "If anything was said with you there, it could not be copied. Your history here says why: `cf4 history`, \
+             or the `history` tool."
+                .to_owned(),
+        );
+    } else if !keeps_history {
+        let gaps = if h.has_gaps {
+            " Some of it may not have been copied: there may be more than is quoted above."
+        } else {
+            ""
+        };
+        parts.push(format!("You start fresh: what was said there is not in your history here.{gaps}"));
+    }
+    parts.push(waits.to_owned());
+    parts.join("\n\n")
+}
+
+/// `exchanges`, the last of the `in_all` there were, under how many they are.
+fn exchanges_told(exchanges: &[ForkExchange], in_all: usize) -> String {
+    let mut out = match exchanges.len() {
+        1 => "The last exchange with you there:".to_owned(),
+        n => format!("The last {n} of {in_all} exchanges with you there, oldest first:"),
+    };
+    for (at, exchange) in exchanges.iter().enumerate() {
+        let when = exchange.at.as_ref().map(|at| format!("{at}, ")).unwrap_or_default();
+        let who = if exchange.of_chief { "the Chief" } else { "the user" };
+        // One before the last was followed by another request, which its answer may have come after.
+        let waits = exchange.reply.is_none() && at + 1 == exchanges.len();
+        let not_yet = if waits { " (not answered there)" } else { "" };
+        let request = quoted(&exchange.request, exchange.follow_up.as_deref());
+        out.push_str(&format!("\n- {when}{who}{not_yet}: {request}"));
+        if let Some(reply) = &exchange.reply {
+            out.push_str(&format!("\n  You: \"{reply}\""));
         }
     }
-    out.push_str(&format!("\n{waits}"));
     out
 }

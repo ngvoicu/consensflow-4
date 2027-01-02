@@ -43,10 +43,14 @@ archived?: boolean,
 closed?: boolean, 
 /**
  * The project this is one thread of: every thread of it is a project here, in one folder. Given
- * to the person only: a member is told nothing of the other threads.
+ * to the person only: a member learns no more of another thread than its name, on what came from it.
  */
 workspace?: WorkspaceRef, 
 /**
  * The short name of the thread this one was forked from. Given to the person only.
  */
-forkedFrom?: string, };
+forkedFrom?: string, 
+/**
+ * Threads with the same one share their memory and specs. Given to the person only.
+ */
+storeId?: number, };

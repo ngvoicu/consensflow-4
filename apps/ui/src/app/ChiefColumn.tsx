@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import type { Bridge } from "../host/bridge";
 import { FoldButton } from "./parts";
 import type { RecoveryContext } from "./RecoveryActions";
@@ -13,6 +14,7 @@ import { TerminalCard } from "./TerminalCard";
 export function ChiefColumn({
   bridge,
   project,
+  projects,
   paused = false,
   closed = false,
   archived = false,
@@ -35,6 +37,7 @@ export function ChiefColumn({
 }: {
   bridge: Bridge;
   project: string;
+  projects?: readonly ProjectView[] | undefined;
   paused?: boolean | undefined;
   closed?: boolean | undefined;
   /** Archived, and so paused: its terminals say to restore it first. */
@@ -91,6 +94,7 @@ export function ChiefColumn({
           <TerminalCard
             bridge={bridge}
             project={project}
+            projects={projects}
             paused={paused}
             closed={closed}
             archived={archived}

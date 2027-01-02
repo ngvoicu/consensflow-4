@@ -699,6 +699,7 @@ fn archived(rt: &BoardRuntime, member: &cf_ledger::Member, task: i64, harness: &
         ended_at_ms: 1,
         cut: false,
         task_id: Some(task),
+        origin_thread: None,
     };
     rt.board.ledger().earlier_conversation_add(member.id, &earlier).unwrap();
 }
@@ -1504,7 +1505,7 @@ async fn a_session_heard_with_no_terminal_running_or_starting_is_not_kept() {
 /// A Chief whose live terminal (pane `chief-pane`, grant `rg-chief`) is in a session its harness
 /// was started on by name (as Claude Code and Pi are: [`Named::AsAsked`]), `written` down for it
 /// where given.
-fn chief_in_a_kept_session(
+pub(super) fn chief_in_a_kept_session(
     rt: &Arc<BoardRuntime>,
     tmp: &Path,
     harness: &str,
@@ -2017,6 +2018,7 @@ fn check_fresh_history(missing: bool) {
             ended_at_ms: 10_000,
             cut: false,
             task_id: None,
+            origin_thread: None,
         }]
     );
 }
@@ -2374,6 +2376,7 @@ pub(super) mod standing_resume {
                 ended_at_ms: 10_000,
                 cut: false,
                 task_id: None,
+                origin_thread: None,
             }]
         );
         assert_eq!(ledger.said_of(key.member).unwrap()[0].lines.len(), 2);
@@ -2467,7 +2470,14 @@ pub(super) mod standing_resume {
             end_resume(&rt, key, false);
             assert!(ledger.conversation_of(key.member, None).unwrap().is_none());
             assert!(ledger.said_of(key.member).unwrap().is_empty());
-            rt.handle(None, Some("p"), None, None, BoardCall::ProjectRemove).unwrap();
+            rt.handle(
+                None,
+                Some("p"),
+                None,
+                None,
+                BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+            )
+            .unwrap();
             assert!(ledger.member(key.member).unwrap().is_none());
             let dir = tmp.path().join("replacement");
             std::fs::create_dir(&dir).unwrap();
@@ -2671,7 +2681,14 @@ pub(super) mod standing_resume {
                 });
                 let release = ready.recv_timeout(LIMIT).unwrap();
                 if replace {
-                    rt.handle(None, Some("p"), None, None, BoardCall::ProjectRemove).unwrap();
+                    rt.handle(
+                        None,
+                        Some("p"),
+                        None,
+                        None,
+                        BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+                    )
+                    .unwrap();
                     // Even slug, directory, timestamps, IDs and the active name coincide.
                     let next = project_of(&rt, tmp.path(), "p");
                     assert_eq!(next.id, p.id);
@@ -2800,6 +2817,7 @@ pub(super) mod standing_resume {
                     ended_at_ms: 200,
                     cut: false,
                     task_id: None,
+                    origin_thread: None,
                 },
             )
             .unwrap();

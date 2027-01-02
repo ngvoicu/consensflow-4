@@ -319,7 +319,7 @@ class FixtureLink implements Link {
       case "memorySearch":
       case "memorySave":
       case "memoryWithdraw":
-        return this.memory.answer(call, slug, project);
+        return this.memory.answer(call, project);
       case "routineList":
       case "routinePreview":
       case "routineRuns":

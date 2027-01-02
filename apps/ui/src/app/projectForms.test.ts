@@ -3,8 +3,8 @@ import type { MemberView } from "../bindings/MemberView";
 import type { ProjectView } from "../bindings/ProjectView";
 import {
   continuesOutsideSessions, COUNSEL_CAP, draftOf, groupOfParent, hasSiblingThreads, HIRED_AS_ADVISOR_TIP, hireCountFor, hiredAs, isMenuKey, menuItemAfter,
-  nameFromFolder, nextCounselName, nextProjectAfterArchive, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, projectGroup, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
-  routedAs, selectParentThreads, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, TAKING_ROLES, threadName, TIERS,
+  nameFromFolder, nextCounselName, nextProjectAfterArchive, originThreadLabel, parentPeersInFolder, parentsNamed, parentsOf, placedWithin, projectGroup, projectSaid, projectTitle, projectToShow, roleGroupName, roleName, ROUTED_AS_ADVISOR_TIP,
+  routedAs, selectParentThreads, SESSION_ID_HINT, sessionIdPlaceholder, sessionIdProblem, sessionSpecsOf, SLOT_ROLES, slotRoleOf, specOf, storesLeaving, TAKING_ROLES, threadName, TIERS,
   trimmedSessionId,
 } from "./projectForms";
 
@@ -200,8 +200,8 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
     expect(hireCountFor("chief", 3, 0)).toEqual({ count: 1, most: 1 });
   });
 
-  it("offers a new Counsel a name not taken, up to the cap of ten: counsel, counsel2 … counsel10", () => {
-    expect(COUNSEL_CAP).toBe(10);
+  it("offers a new Counsel a name not taken, up to the cap of twelve: counsel, counsel2 … counsel12", () => {
+    expect(COUNSEL_CAP).toBe(12);
     expect(nextCounselName([])).toBe("counsel");
     const taken = ["chief", "counsel"];
     for (let n = 2; n <= COUNSEL_CAP; n += 1) {
@@ -211,7 +211,7 @@ describe("a hire into a slot, shared by New project and Project settings", () =>
     }
     // The first name free, where one in the middle was fired.
     expect(nextCounselName(["counsel", "counsel3"])).toBe("counsel2");
-    expect(nextCounselName(["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel9", "counsel10"])).toBe("counsel8");
+    expect(nextCounselName(["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel9", "counsel10", "counsel11", "counsel12"])).toBe("counsel8");
   });
 });
 
@@ -417,6 +417,42 @@ describe("parent projects and threads helpers", () => {
     expect(projectSaid(withOtherParent, kitchenOtherParent)).toBe("Kitchen / Main (kitchen)");
 
     expect(parentsNamed(parentsOf(withOtherParent))).toBe("Pantry (2 threads), Ledger (ledger) and Kitchen (kitchen)");
+  });
+
+  it("calls the thread something came from as the sidebar does, and by its stored name where no one thread has it", () => {
+    const reminders = thread("pantry-reminders", "reminders", "active", "/work/pantry", wsPantry);
+    const all = [pantryMain, pantryBilling, pantryOld, reminders, ledgerSolo];
+    const from = (name: string, projects = all, slug = "pantry-reminders") => originThreadLabel(projects, slug, name);
+    expect(from("Pantry")).toBe("Main");
+    expect(from("Billing")).toBe("Billing");
+    expect(from("Old")).toBe("Old");
+    // Removed, or renamed since; and another project's Main is not this one's.
+    expect(from("Pantry", [pantryBilling, reminders, ledgerSolo])).toBe("Pantry");
+    expect(from("Ledger")).toBe("Ledger");
+    // Two have the name: neither is picked.
+    expect(from("Billing", [...all, { ...pantryBilling, slug: "pantry-billing-2" }])).toBe("Billing");
+    // What came from another thread never came from the one it is read in.
+    expect(from("Pantry", all, "pantry")).toBe("Pantry");
+    expect(from("Pantry", [])).toBe("Pantry");
+  });
+
+  it("names one thread for each store that goes with the threads removed, judged by the store alone", () => {
+    const main = { ...pantryMain, storeId: 1 };
+    const billing = { ...pantryBilling, storeId: 1 };
+    const old = { ...pantryOld, storeId: 1 };
+    const legacy = { ...thread("pantry-legacy", "Legacy", "paused", "/work/pantry", wsPantry), storeId: 2 };
+    const slugs = (projects: ProjectView[], targets: ProjectView[]) => storesLeaving(projects, targets).map((one) => one.slug);
+
+    expect(slugs([main, billing, legacy], [billing])).toEqual([]);
+    // An archived thread keeps the store as well as one in use.
+    expect(slugs([main, old, legacy], [main])).toEqual([]);
+    // Alone in its store, whatever else the project has.
+    expect(slugs([main, billing, legacy], [legacy])).toEqual(["pantry-legacy"]);
+    expect(slugs([main, billing, old, legacy], [main, billing, old, legacy])).toEqual(["pantry", "pantry-legacy"]);
+    expect(slugs([main, billing, legacy], [main, legacy])).toEqual(["pantry-legacy"]);
+    // Threads the host names no store of are never taken to share one.
+    expect(slugs([pantryMain, pantryBilling], [pantryMain])).toEqual(["pantry"]);
+    expect(slugs([pantryMain, pantryBilling], [pantryMain, pantryBilling])).toEqual(["pantry", "pantry-billing"]);
   });
 
   it("prefers a sibling thread of the same parent when archiving one thread", () => {

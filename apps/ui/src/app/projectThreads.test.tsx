@@ -57,12 +57,14 @@ const chief: MemberView = {
 const WS_PANTRY = { id: 1, name: "Pantry" };
 const WS_LEDGER = { id: 2, name: "Ledger" };
 
+/** A thread shares the store of its project's others, as one started from them does, unless `over` names its own. */
 const mkProject = (slug: string, name: string, over: Partial<ProjectView> = {}): ProjectView => ({
   slug,
   name,
   dir: `/work/${(over.workspace?.name ?? name).toLowerCase()}`,
   description: null,
   paused: false,
+  ...(over.workspace && { storeId: over.workspace.id }),
   ...over,
 });
 
@@ -165,6 +167,7 @@ function makeThreadHost(
             description: call.description ?? null,
             paused: false,
             ...(of.workspace ? { workspace: of.workspace } : {}),
+            ...(of.storeId === undefined ? {} : { storeId: of.storeId }),
             ...(call.fork ? { forkedFrom: of.slug } : {}),
           };
           projects = [...projects, created];
@@ -582,7 +585,8 @@ describe("project and thread rows in the sidebar", () => {
   });
 
   it("counts even a hidden archived sibling when deciding if removing a thread deletes the project", async () => {
-    const at = makeThreadHost([pantryMain, pantryOld]);
+    // Its own store, as a thread from before stores were shared has: only the project goes with the last one.
+    const at = makeThreadHost([pantryMain, { ...pantryOld, storeId: 9 }]);
     await mount(<App link={at.link} />);
     openMenu(document.querySelector<HTMLElement>(".project-select")!);
     await choose("Remove thread…");
@@ -590,6 +594,18 @@ describe("project and thread rows in the sidebar", () => {
     expect(document.querySelector("dialog")?.textContent).toContain("Other threads in Pantry are left untouched.");
     await act(async () => at.setProjects([pantryMain]));
     expect(document.querySelector(".remove-last-thread")?.textContent).toContain("delete the entire project “Pantry”");
+  });
+
+  it("counts a hidden archived sibling as keeping the memory and specs, and stops once it is gone", async () => {
+    const at = makeThreadHost([pantryMain, pantryOld]);
+    await mount(<App link={at.link} />);
+    openMenu(document.querySelector<HTMLElement>(".project-select")!);
+    await choose("Remove thread…");
+    expect(document.querySelector("dialog")?.textContent).toContain("Its memory and specs stay with the other threads that share them.");
+    expect(at.calls.some(({ call }) => call.call === "nativeSpecList")).toBe(false);
+    await act(async () => at.setProjects([pantryMain]));
+    expect(document.querySelector("dialog [role=alert]")?.textContent).toContain("The memory and specs would now be removed too.");
+    expect(buttonText(document.querySelector("dialog")!, "Remove thread").disabled).toBe(true);
   });
 
   it("drops Pantry's removal on a direct host change even when Report reuses its ID and Store reuses its slug", async () => {
@@ -722,7 +738,8 @@ describe("project and thread rows in the sidebar", () => {
   });
 
   it("requires a fresh confirmation if the last sibling disappears before deletion", async () => {
-    const at = makeThreadHost([pantryMain, pantryOld]);
+    // Each has a store of its own, so only the last-thread check can stop it.
+    const at = makeThreadHost([pantryMain, { ...pantryOld, storeId: 9 }]);
     await mount(<App link={at.link} />);
     openMenu(document.querySelector<HTMLElement>(".project-select")!);
     await choose("Remove thread…");
@@ -976,7 +993,10 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     expect(dialog.querySelector("h2")?.textContent).toBe("New thread");
     const sourceSelect = dialog.querySelector<HTMLSelectElement>('select[name="source"]')!;
     expect(sourceSelect.value).toBe("pantry-reminders");
-    expect(dialog.textContent).toContain("Copies team composition and thread settings from reminders, with the rules picked above.");
+    expect(dialog.querySelector(".project-thread-summary")?.textContent).toBe(
+      "Copies team composition and thread settings from reminders, with the rules picked above. Shares memory and specs with reminders." +
+        "Starts with fresh sessions, and with no tasks, messages, history or routines.",
+    );
     expect(dialog.textContent).toContain("Shared folder.");
     expect(dialog.textContent).toContain("no copies, clones, or git worktrees");
 
@@ -1021,8 +1041,11 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     expect(nameInput.value).toBe("Fork of Main");
     expect(nameInput.maxLength).toBe(100);
     expect(page.querySelector<HTMLInputElement>('input[name="description"]')?.maxLength).toBe(200);
-    expect(page.textContent).toContain("Copies team, memory, native specs, routines, and rules from Main into a new thread");
-    expect(page.textContent).toContain("Routines arrive switched off. Tasks and messages stay in Main.");
+    const summary = (source: string) =>
+      `Copies team, routines and rules from ${source}, and shares memory and specs with it.` +
+      `The Chief and the Consensus Coordinator keep what was said in ${source} as read-only history and start in fresh sessions. ` +
+      `Routines arrive switched off. Tasks and messages stay in ${source}.`;
+    expect(page.querySelector(".project-thread-summary")?.textContent).toBe(summary("Main"));
     // A fork has its source's rules: none are picked, and none are sent below.
     expect(page.querySelector('select[name="rules"]')).toBeNull();
     expect(page.textContent).toContain("Shared folder.");
@@ -1030,7 +1053,7 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
     // Switching source updates unedited Fork default name and copy summary.
     typeIn(page.querySelector<HTMLSelectElement>('select[name="source"]')!, "pantry-reminders");
     expect(nameInput.value).toBe("Fork of reminders");
-    expect(page.textContent).toContain("Routines arrive switched off. Tasks and messages stay in reminders.");
+    expect(page.querySelector(".project-thread-summary")?.textContent).toBe(summary("reminders"));
 
     await press(buttonText(page, "Fork thread"));
     expect(at.calls.filter((c) => c.call.call === "projectThreadStart")).toEqual([
@@ -1108,6 +1131,68 @@ describe("ThreadDialog (New & Fork), Parent Rename, and NewProjectDialog parent 
       { project: "pantry-reminders", call: { call: "projectRename", name: "nudges" } },
     ]);
     expect(threadSaid).toEqual(["reminders is now nudges."]);
+  });
+
+  it("calls Main by that name wherever a fork shows what came from it: Memory, Specs, and the Chief's and the Coordinator's History", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    const request = at.link.request;
+    const came = { handle: "M-1", kind: "finding", topic: "risk", author: "w1", authorRole: "worker", createdAtMs: 1, summary: "Said in Main", basis: "observed", limitation: "none_stated", originThread: "Pantry" } as const;
+    const progress = { criteriaTotal: 0, criteriaAccepted: 0, criteriaRecheck: 0, tasksTotal: 0, tasksFinished: 0, tasksActive: 0, tasksCancelled: 0 };
+    const spec = { slug: "auth", title: "Auth", status: "active", priority: "high", objective: "", progress, createdAtMs: 1, updatedAtMs: 1 } as const;
+    at.link.request = async (req) => {
+      const answer = await request(req);
+      if (req.op !== "board") return answer;
+      switch (req.call.call) {
+        case "show":
+          if (answer.kind === "board" && answer.reply.reply === "board") {
+            const { board } = answer.reply;
+            const lead: MemberView = { ...chief, name: "lead", role: "counsel", isConsensusCoordinator: true };
+            return { kind: "board", reply: { reply: "board", board: { ...board, members: [...board.members, lead] } } };
+          }
+          return answer;
+        case "memorySearch":
+          return { kind: "board", reply: { reply: "memorySearch", hits: [{ record: { ...came, origin: "finish", scope: "task" }, matchedTerms: [] }], total_matched: 1, truncated: false } };
+        case "nativeSpecList":
+          return { kind: "board", reply: { reply: "nativeSpecs", specs: [spec] } };
+        case "nativeSpecGet":
+          return { kind: "board", reply: { reply: "nativeSpec", spec: { ...spec, revision: 1, bodyMd: "", milestones: [], criteria: [], linkedTasks: [], linkedMemory: [came] } } };
+        case "history":
+          return { kind: "board", reply: { reply: "history", text: "", page: 1, pages: 1, items: [{ id: "h", kind: "notice", text: "── claude ──", meta: { originThread: "Pantry" } }] } };
+        default:
+          return answer;
+      }
+    };
+    await mount(<App link={at.link} />);
+    await press(document.querySelector<HTMLElement>('.project[data-slug="pantry-reminders"] .project-select'));
+    const bar = document.querySelector(".command-bar")!;
+
+    await press(buttonText(bar, "Memory"));
+    await flush();
+    expect(document.querySelector("dialog .memory-entry-meta")?.textContent).toContain("from Main");
+    await press(buttonText(document.querySelector("dialog")!, "Close"));
+
+    await press(buttonText(bar, "Specs"));
+    await flush();
+    expect(document.querySelector('dialog [data-provenance="thread"]')?.textContent).toBe("from Main");
+    await press(buttonText(document.querySelector("dialog")!, "Close"));
+
+    for (const column of ["chief", "counsel"]) {
+      await press(buttonText(document.querySelector(`[data-column="${column}"]`)!, "History"));
+      await flush();
+      expect(document.querySelector("dialog .history-notice-pill")?.textContent).toBe("before the fork, in Main");
+      await press(document.querySelector<HTMLElement>('dialog [aria-label="Close history"]'));
+    }
+  });
+
+  it("reads the open Specs again as the board of its thread changes", async () => {
+    const at = makeThreadHost([pantryMain, pantryReminders]);
+    await mount(<App link={at.link} />);
+    await press(buttonText(document.querySelector(".command-bar")!, "Specs"));
+    const reads = () => at.calls.filter(({ project, call }) => project === "pantry" && call.call === "nativeSpecList").length;
+    expect(reads()).toBe(1);
+    await act(async () => at.setProjects([pantryMain, pantryReminders]));
+    await flush();
+    expect(reads()).toBe(2);
   });
 
   it("references parent projects in NewProjectDialog shared-folder note and suggests starting a thread instead", async () => {

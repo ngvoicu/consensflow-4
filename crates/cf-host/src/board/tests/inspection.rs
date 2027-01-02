@@ -4,6 +4,7 @@
 
 use cf_proto::{BoardTaskFilter, HistoryItemKind, MessageKind, TaskState};
 
+use super::threads::{copied_said, forked};
 use super::*;
 
 #[derive(Default)]
@@ -404,6 +405,7 @@ async fn history_participant_dialogue_filters_counsel_isolation_and_empty_result
                 ended_at_ms: 500,
                 cut: false,
                 task_id: None,
+                origin_thread: None,
             },
         )
         .unwrap();
@@ -1500,4 +1502,33 @@ async fn history_find_handles_greek_final_sigma_past_600_and_never_matches_synth
     };
     assert!(miss_f_items.is_empty() && miss_f_earlier.is_none(), "{miss_f_items:?}");
     assert!(miss_filtered.contains("No history entries matched your filters"), "{miss_filtered}");
+}
+
+/// What a fork's members keep is read by those who may read the members: a regular Counsel the Chief's, and
+/// never the Coordinator's.
+#[tokio::test]
+async fn a_forks_counsel_reads_what_its_chief_keeps_and_not_its_coordinator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let source = project_of(&rt, tmp.path(), "site");
+    let ledger = rt.board.ledger();
+    for (name, role) in [("chief", MemberRole::Chief), ("cc", MemberRole::Counsel), ("c1", MemberRole::Counsel)] {
+        let member = member_on(&rt, &source, name, role, "mock", None);
+        ledger.member_set_consensus(member.id, name == "cc", false).unwrap();
+        ledger.conversation_set(member.id, None, "mock", name, 1).unwrap();
+        let words = format!("Told to {name} in the source.");
+        copied_said(&rt, &member, ("mock", name), &[(cf_ledger::Sayer::Person, &words)], 2, None);
+    }
+    let fork = forked(&rt, &source, "Billing");
+    let counsel = ledger.member_by_name(fork.id, "c1").unwrap().unwrap();
+    ledger.run_grant_issue("rg-c1", counsel.id, None, 1, NOW).unwrap();
+    let reads = |of| {
+        let call = HistReq { of: Some(of), ..Default::default() }.build();
+        rt.handle(Some("rg-c1"), Some(&fork.slug), None, None, call)
+    };
+
+    let BoardReply::History { text, .. } = reads("chief").unwrap() else { panic!("expected History") };
+    assert!(text.contains("Told to chief in the source."), "{text}");
+    let why = reads("cc").unwrap_err().to_string();
+    assert!(why.contains("Counsel does not read another Counsel"), "{why}");
 }

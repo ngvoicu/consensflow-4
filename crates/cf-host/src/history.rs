@@ -11,7 +11,7 @@ use std::io::{BufRead, Read, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
-use cf_engine::history::{utc, Told};
+use cf_engine::history::{by_stay, merged, utc, Stay, Told};
 use cf_harness::record::{RecordAt, RecordPlace};
 use cf_harness::scan::{SessionFacts, SessionLayout, SessionName, SessionScan};
 use cf_harness::Harness;
@@ -743,6 +743,12 @@ fn assemble_said_line(
             said.clone(),
             HistoryItemMeta { from: Some("the user".to_owned()), task_id, ..Default::default() },
         ),
+        Sayer::Chief => (
+            HistoryItemKind::Prompt,
+            "The Chief".to_owned(),
+            said.clone(),
+            HistoryItemMeta { from: Some("the Chief".to_owned()), task_id, ..Default::default() },
+        ),
         Sayer::Agent => (
             HistoryItemKind::Text,
             agent.clone(),
@@ -874,7 +880,11 @@ pub(crate) fn assemble_board_message(
 struct SectionSpec<'a> {
     conv_tag: String,
     title_line: String,
+    /// `title_line` as text alone tells it: with the thread a fork keeps the conversation of, which the
+    /// window shows beside it, by the name it has there.
+    told_title: String,
     runs_on_label: String,
+    origin_thread: Option<&'a str>,
     task_id: Option<i64>,
     harness: &'a str,
     name: Option<&'a str>,
@@ -918,12 +928,19 @@ pub fn assemble(
         };
         let cut = if one.cut { "; its last turn was cut off" } else { "" };
         let task_part = one.task_id.map(|t| format!(" ({})", task_label(t))).unwrap_or_default();
-        let title_line = format!("── {who}{task_part} on {on}, {when}{cut} ──");
+        let forked = match &one.origin_thread {
+            Some(origin) => format!(", in \"{origin}\" before this thread was forked"),
+            None => String::new(),
+        };
+        let title = |forked: &str| format!("── {who}{task_part} on {on}, {when}{forked}{cut} ──");
+        let (title_line, told_title) = (title(""), title(&forked));
         let conv_tag = format!("e-{}-{section_seq}", one.ended_at_ms);
         specs.push(SectionSpec {
             conv_tag,
             title_line,
+            told_title,
             runs_on_label: on,
+            origin_thread: one.origin_thread.as_deref(),
             task_id: one.task_id,
             harness: &one.harness,
             name: one.name.as_deref(),
@@ -950,8 +967,10 @@ pub fn assemble(
             let (board_since, board_until) = if i == last_idx { (since, u64::MAX) } else { (since, since) };
             specs.push(SectionSpec {
                 conv_tag,
+                told_title: title_line.clone(),
                 title_line,
                 runs_on_label: on,
+                origin_thread: None,
                 task_id: now.task_id,
                 harness: now.harness,
                 name: now.name,
@@ -977,46 +996,12 @@ pub fn assemble(
         let Some(copied) = said.iter().find(|one| one.harness == harness && one.conversation == name) else {
             continue;
         };
-        if indices.len() == 1 {
-            let idx = indices[0];
-            section_lines[idx] = Some((copied, copied.lines.iter().collect(), true));
-            continue;
-        }
-        let mut splits: Vec<(u64, u64)> = Vec::with_capacity(indices.len() - 1);
-        for pair in indices.windows(2) {
-            let prev_end = specs[pair[0]].ended_at_ms.unwrap_or(u64::MAX);
-            let next_began = specs[pair[1]].began_at_ms;
-            let split_ms = match next_began {
-                Some(began) if began > prev_end => began,
-                _ => prev_end.saturating_add(1),
-            };
-            // Some harnesses (e.g. Devin) store whole-second timestamps (`...T13:59:11Z` -> `at % 1000 == 0`).
-            // If `split_ms` is mid-second and its floor-second is still strictly after `prev_end`, use
-            // that floor-second for whole-second lines so a resumed task's reply is not pulled back into
-            // the earlier task.
-            let floor_sec = split_ms - (split_ms % 1000);
-            let split_sec = if floor_sec > prev_end { floor_sec } else { split_ms };
-            splits.push((split_ms, split_sec));
-        }
-        let mut buckets: Vec<Vec<&SaidLine>> = vec![Vec::new(); indices.len()];
-        let mut last_bucket = 0usize;
-        for line in &copied.lines {
-            let bucket = match line.at_ms {
-                Some(at) => {
-                    let whole_sec = at > 0 && at % 1000 == 0;
-                    let b = splits
-                        .iter()
-                        .position(|&(split_ms, split_sec)| at < if whole_sec { split_sec } else { split_ms })
-                        .unwrap_or(indices.len() - 1);
-                    last_bucket = b;
-                    b
-                }
-                None => last_bucket,
-            };
-            buckets[bucket].push(line);
-        }
+        let stays: Vec<Stay> = indices
+            .iter()
+            .map(|&idx| Stay { began_at_ms: specs[idx].began_at_ms, ended_at_ms: specs[idx].ended_at_ms })
+            .collect();
         let last_pos = indices.len() - 1;
-        for (pos, (sec_idx, lines)) in indices.into_iter().zip(buckets).enumerate() {
+        for (pos, (sec_idx, lines)) in indices.into_iter().zip(by_stay(&copied.lines, &stays)).enumerate() {
             section_lines[sec_idx] = Some((copied, lines, pos == last_pos));
         }
     }
@@ -1034,7 +1019,7 @@ pub fn assemble(
     let mut sections = Vec::with_capacity(specs.len() + 1);
     for (sec_idx, spec) in specs.iter().enumerate() {
         let task_lbl = spec.task_id.map(task_label);
-        let mut board: Vec<(u64, AssembledEntry)> = messages
+        let board: Vec<(u64, AssembledEntry)> = messages
             .iter()
             .filter(|message| {
                 if !(message.to == Party::Member(member_id) || message.from == Party::Member(member_id)) {
@@ -1049,7 +1034,11 @@ pub fn assemble(
             .map(|message| (message.created_at_ms, assemble_board_message(Some(member_id), message, name_of, false)))
             .collect();
 
-        let mut heading_text = spec.title_line.clone();
+        let mut heading_text = spec.told_title.clone();
+        if spec.origin_thread.is_some() {
+            heading_text
+                .push_str("\n(kept as it was then: T-<n> and m-<n> in it are that thread's and cannot be opened here)");
+        }
         let mut entries: Vec<(Option<u64>, AssembledEntry)> = Vec::new();
         match (spec.name, section_lines[sec_idx].as_ref()) {
             (None, _) => heading_text.push_str(
@@ -1061,6 +1050,11 @@ pub fn assemble(
                     match (&copied.missing, lines.is_empty()) {
                         (Some(why), true) => {
                             heading_text.push_str(&format!("\n(nothing of what was said in it is told: {why})"))
+                        }
+                        // What a fork keeps of the board is among its lines too: they do not say that anything
+                        // was copied of its record.
+                        (Some(why), false) if spec.origin_thread.is_some() => {
+                            heading_text.push_str(&format!("\n(what is told of it may not be all: {why})"));
                         }
                         (Some(why), false) => heading_text.push_str(&format!(
                             "\n(when it was last copied, {why}: what is told is what was copied of it before)"
@@ -1091,20 +1085,6 @@ pub fn assemble(
                     .collect();
             }
         }
-        board.sort_by_key(|(at, _)| *at);
-        let mut board = board.into_iter().peekable();
-        let mut merged = Vec::new();
-        if entries.iter().all(|(at, _)| at.is_some()) {
-            for (at, entry) in entries {
-                while let Some((_, message)) = board.next_if(|(written, _)| Some(*written) < at) {
-                    merged.push(message);
-                }
-                merged.push(entry);
-            }
-        } else {
-            merged.extend(entries.into_iter().map(|(_, entry)| entry));
-        }
-        merged.extend(board.map(|(_, message)| message));
 
         let heading = HistoryItemView {
             id: format!("h-{}", spec.conv_tag),
@@ -1114,10 +1094,11 @@ pub fn assemble(
             meta: Some(HistoryItemMeta {
                 task_id: task_lbl,
                 runs_on: Some(spec.runs_on_label.clone()),
+                origin_thread: spec.origin_thread.map(str::to_owned),
                 ..Default::default()
             }),
         };
-        sections.push(AssembledSection { heading, heading_text, entries: merged });
+        sections.push(AssembledSection { heading, heading_text, entries: merged(entries, board) });
     }
 
     if currents.is_empty() {
@@ -1160,8 +1141,9 @@ pub enum ParticipantFilter {
     /// Board-generated messages (notices, hand-overs, nudges).
     Board,
     /// A specific team member handle (active or former), storing the canonical `@<name>`
-    /// handle and whether it matches the inspected seat itself.
-    Member { handle: String, is_inspected_seat: bool },
+    /// handle, whether it matches the inspected seat itself, and whether it is the Chief, whose words
+    /// the conversations a fork keeps hold under its role.
+    Member { handle: String, is_inspected_seat: bool, is_chief: bool },
 }
 
 impl ParticipantFilter {
@@ -1202,12 +1184,13 @@ fn entry_matches_participant(entry: &AssembledEntry, who: &str, filter: &Partici
             }
         }
         ParticipantFilter::Board => from == Some("the board") || to == Some("the board"),
-        ParticipantFilter::Member { handle, is_inspected_seat } => {
+        ParticipantFilter::Member { handle, is_inspected_seat, is_chief } => {
             if is_board {
                 from.is_some_and(|f| f.eq_ignore_ascii_case(handle))
                     || to.is_some_and(|t| t.eq_ignore_ascii_case(handle))
             } else {
-                *is_inspected_seat && entry.view.kind == HistoryItemKind::Text && from == Some(who)
+                (*is_inspected_seat && entry.view.kind == HistoryItemKind::Text && from == Some(who))
+                    || (*is_chief && entry.view.kind == HistoryItemKind::Prompt && from == Some("the Chief"))
             }
         }
     }
@@ -1499,6 +1482,7 @@ mod tests {
             ended_at_ms,
             cut: false,
             task_id: None,
+            origin_thread: None,
         }
     }
 
@@ -1517,7 +1501,53 @@ mod tests {
                 })
                 .collect(),
             copied_at_ms: Some(1),
+            frozen: false,
             missing: missing.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_conversation_a_fork_keeps_names_its_thread_and_has_the_chiefs_words_as_a_prompt() {
+        let kept = EarlierConversation {
+            origin_thread: Some("Billing".to_owned()),
+            ..earlier("claude", Some("fork:2:1"), 30)
+        };
+        let said = [copied("claude", "fork:2:1", &[(Sayer::Chief, "Ask them."), (Sayer::Agent, "Asked.")], None)];
+        let now =
+            Current { harness: "pi", name: None, model: None, effort: None, began_at_ms: Some(40), task_id: None };
+        let sections = assemble("lead", 7, &[kept], &[now], &said, &[], &|_| String::new(), false);
+        let origins: Vec<Option<&str>> = sections
+            .iter()
+            .map(|section| section.heading.meta.as_ref().and_then(|meta| meta.origin_thread.as_deref()))
+            .collect();
+        assert_eq!(origins, [Some("Billing"), None]);
+        // The window shows the thread beside the heading; text alone names it.
+        assert_eq!(sections[0].heading.text, "── lead on claude, ended 1970-01-01 00:00 UTC ──");
+        let heading = "── lead on claude, ended 1970-01-01 00:00 UTC, in \"Billing\" before this thread was forked ──";
+        let kept_as_it_was = "(kept as it was then: T-<n> and m-<n> in it are that thread's and cannot be opened here)";
+        assert_eq!(sections[0].heading_text, format!("{heading}\n{kept_as_it_was}"));
+        let asked = &sections[0].entries[0];
+        assert_eq!((asked.view.kind, asked.plain.as_str()), (HistoryItemKind::Prompt, "The Chief: Ask them."));
+        assert_eq!(asked.view.meta.as_ref().and_then(|meta| meta.from.as_deref()), Some("the Chief"));
+    }
+
+    /// What a fork keeps of a conversation that was not copied whole may all be of the board: it is not told as
+    /// what was copied of its record.
+    #[test]
+    fn a_conversation_a_fork_keeps_says_what_of_it_may_be_missing() {
+        let why = "nothing was copied of its terminal, as its record was not found";
+        for (lines, says) in [
+            (&[(Sayer::Person, "On the board.")][..], format!("(what is told of it may not be all: {why})")),
+            (&[], format!("(nothing of what was said in it is told: {why})")),
+        ] {
+            let kept = EarlierConversation {
+                origin_thread: Some("Billing".to_owned()),
+                ..earlier("claude", Some("fork:2:1"), 30)
+            };
+            let said = [copied("claude", "fork:2:1", lines, Some(why))];
+            let sections = assemble("lead", 7, &[kept], &[], &said, &[], &|_| String::new(), false);
+            let notes: Vec<&str> = sections[0].heading_text.lines().skip(2).collect();
+            assert_eq!(notes, [says.as_str()]);
         }
     }
 
@@ -1644,6 +1674,7 @@ mod tests {
                 line(Sayer::Tool, "read path: b", 3_000),
             ],
             copied_at_ms: Some(1),
+            frozen: false,
             missing: None,
         }];
         let message = |id: i64, at: u64| Message {
@@ -2035,6 +2066,7 @@ mod tests {
             conversation: "p-2".to_owned(),
             lines: lines.clone(),
             copied_at_ms: Some(150),
+            frozen: false,
             missing: None,
         }];
         let sections = assemble(
@@ -2078,6 +2110,7 @@ mod tests {
             conversation: "p-2".to_owned(),
             lines,
             copied_at_ms: Some(200),
+            frozen: false,
             missing: None,
         }];
         let updated_sections = assemble(
@@ -2118,6 +2151,7 @@ mod tests {
                 SaidLine { id: 21, who: Sayer::Agent, text: "The parser is fixed.".to_owned(), at_ms: Some(110) },
             ],
             copied_at_ms: Some(120),
+            frozen: false,
             missing: None,
         }];
         let sections = assemble("w1", 7, &[], &[now_on_pi()], &said, &[], &|_| String::new(), false);

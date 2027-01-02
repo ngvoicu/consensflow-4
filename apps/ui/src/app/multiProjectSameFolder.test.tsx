@@ -318,7 +318,7 @@ describe("removing a project that shares its folder", () => {
       "Beta (beta) works in this folder too. Removing Alpha (alpha) ends only its own terminals and deletes only its own board rows. The folder and Beta (beta) are left untouched, and whatever it has running keeps running.",
     );
     await press(page, "Remove thread");
-    expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove" } }]);
+    expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove", allow_delete_store: true } }]);
     expect(said).toBe("Removed Alpha (alpha) from ConsensFlow. Its folder on disk was not touched.");
   });
 
@@ -480,7 +480,7 @@ describe("two projects in one folder, in the window", () => {
     await press(dialog, "Remove thread");
     await act(async () => undefined);
     // Alpha alone was asked of the host, and by its slug.
-    expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove" } }]);
+    expect(at.made("projectRemove")).toEqual([{ project: "alpha", call: { call: "projectRemove", allow_delete_store: true } }]);
     expect(at.calls.filter(({ project: of, call }) => of === "beta" && call.call !== "show").map(({ call }) => call.call)).toEqual([]);
     // Beta is listed, shown, and alone in its folder now: drawn as a project alone is.
     expect([...document.querySelectorAll(".project")].map((one) => one.getAttribute("data-slug"))).toEqual(["beta"]);

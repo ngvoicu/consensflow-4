@@ -2,14 +2,16 @@
 
 use std::io::Write as _;
 
+use cf_ledger::{EarlierConversation, SaidConversation, SaidCopy, SaidLine, Sayer};
 use cf_proto::WorkspaceRef;
 
 use super::external_sessions::{pi_record, runtime};
 use super::own_args::seen_runtime;
 use super::projects::{calls_from, listed_of};
+use super::sessions::{chief_in_a_kept_session, live_mut};
 use super::*;
 
-fn thread_call(name: &str, fork: bool) -> BoardCall {
+pub(super) fn thread_call(name: &str, fork: bool) -> BoardCall {
     BoardCall::ProjectThreadStart { name: name.to_owned(), description: None, fork, rules: None }
 }
 
@@ -36,6 +38,42 @@ fn source_on(rt: &BoardRuntime, tmp: &Path, harness: &str) -> cf_ledger::Project
 
 fn named(rt: &BoardRuntime, project: &cf_ledger::Project, name: &str) -> cf_ledger::Member {
     rt.board.ledger().member_by_name(project.id, name).unwrap().unwrap()
+}
+
+/// A fork of `source` on the board alone: no terminal of it runs, and nothing of its source's is copied first.
+pub(super) fn forked(rt: &BoardRuntime, source: &cf_ledger::Project, name: &str) -> cf_ledger::Project {
+    let team = rt.board.ledger().members(source.id).unwrap();
+    let passes: Vec<String> = team.iter().map(|member| format!("p-{name}-{}", member.name)).collect();
+    let asked = cf_engine::ThreadStart {
+        name,
+        description: None,
+        fork: true,
+        passes: &passes,
+        args_of: &|member| member.args.clone(),
+        active_specs: None,
+        rules: None,
+    };
+    rt.board.project_thread_start(&Caller::Person, source, &asked).unwrap().0
+}
+
+/// What the board has copied of a conversation of `member` on `harness`, which lines it says at `at_ms`.
+pub(super) fn copied_said(
+    rt: &BoardRuntime,
+    member: &Member,
+    (harness, conversation): (&str, &str),
+    lines: &[(Sayer, &str)],
+    at_ms: u64,
+    missing: Option<&str>,
+) {
+    let lines: Vec<SaidLine> =
+        lines.iter().map(|&(who, text)| SaidLine { id: 0, who, text: text.into(), at_ms: Some(at_ms) }).collect();
+    let copy = SaidCopy { member_id: member.id, harness, conversation, lines: Some(&lines), from_start: true, missing };
+    rt.board.ledger().said_copy(&copy, at_ms).unwrap();
+}
+
+/// The conversations a member of a fork keeps of the threads before its own.
+pub(super) fn frozen_of(rt: &BoardRuntime, member: &Member) -> Vec<SaidConversation> {
+    rt.board.ledger().said_of(member.id).unwrap().into_iter().filter(|copy| copy.frozen).collect()
 }
 
 /// The thread a call started, and what the reply says did not start.
@@ -249,7 +287,8 @@ async fn a_project_renamed_over_its_threads_is_announced_for_each_of_them() {
 }
 
 /// What a harness has written of the source's Chief, Counsel and Coordinator, and the board had not copied
-/// yet, is in the hand-overs of the fork. It is read before the board's turn is taken.
+/// yet, is in the hand-overs of the fork, and in what its Chief and Coordinator keep. It is read before the
+/// board's turn is taken.
 #[tokio::test]
 async fn a_fork_holds_what_was_just_said_in_the_terminals_of_its_source() {
     let tmp = tempfile::tempdir().unwrap();
@@ -287,9 +326,83 @@ async fn a_fork_holds_what_was_just_said_in_the_terminals_of_its_source() {
     for name in standing {
         let to = Party::Member(named(&rt, &thread, name).id);
         let handed: Vec<_> = messages.iter().filter(|message| message.to == to).collect();
-        assert!(
-            matches!(&handed[..], [one] if one.body.contains(&format!("just told to {name}"))),
-            "{name}: {handed:?}"
-        );
+        let words = format!("just told to {name}");
+        assert!(matches!(&handed[..], [one] if one.body.contains(&words)), "{name}: {handed:?}");
+        let kept = frozen_of(&rt, &named(&rt, &thread, name));
+        let last = kept.iter().flat_map(|copy| &copy.lines).last().map(|line| line.text.as_str());
+        assert_eq!((kept.len(), last), if name == "c1" { (0, None) } else { (1, Some(words.as_str())) }, "{name}");
+    }
+}
+
+/// A terminal nothing was said in yet has no record: a fork made then says of none that it could not be copied. Of
+/// one that was used, it does.
+#[tokio::test]
+async fn a_fork_misses_nothing_of_a_terminal_that_was_not_used() {
+    for used in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(10_000)));
+        let telling = Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0);
+        let chief = chief_in_a_kept_session(&rt, tmp.path(), "claude", Some("sess-a"), telling);
+        live_mut(&rt, PaneKey::own(chief.id), |live| live.session_used = used);
+        let reply = rt.handle(None, Some("p"), None, None, thread_call("Billing", true)).unwrap();
+        let (fork, ..) = started(&rt, reply);
+        let keeper = named(&rt, &fork, "chief");
+        assert_eq!(frozen_of(&rt, &keeper).len(), usize::from(used));
+        let handed = rt.board.ledger().messages_of(fork.id).unwrap().remove(0);
+        assert_eq!(handed.body.contains("Nothing the user and you said there is recorded."), !used, "{}", handed.body);
+        assert_eq!(handed.body.contains("it could not be copied."), used, "{}", handed.body);
+    }
+}
+
+/// What a fork keeps is whole as it is: no harness has a record of it to look for, as the host starts or as its
+/// history is read, and why one of them is not whole is never written over.
+#[tokio::test]
+async fn what_a_fork_keeps_is_never_copied_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let source = source_on(&rt, &home, "pi");
+    let chief = named(&rt, &source, "chief");
+    let earlier = EarlierConversation {
+        harness: "pi".into(),
+        name: Some("left".into()),
+        model: None,
+        effort: None,
+        began_at_ms: Some(100),
+        ended_at_ms: 200,
+        cut: false,
+        task_id: None,
+        origin_thread: None,
+    };
+    rt.board.ledger().earlier_conversation_add(chief.id, &earlier).unwrap();
+    copied_said(&rt, &chief, ("pi", "left"), &[(Sayer::Person, "Said there.")], 150, Some("its end was not read"));
+    let fork = forked(&rt, &source, "Billing");
+    let keeper = named(&rt, &fork, "chief");
+    let kept = frozen_of(&rt, &keeper);
+    assert!(matches!(&kept[..], [one] if one.missing.as_deref() == Some("its end was not read")), "{kept:?}");
+    drop(rt);
+
+    let rt = runtime(&home);
+    for _ in 0..2 {
+        // What the host copies as it starts, and before it tells a history.
+        let copies = rt.said_conversations(keeper.id);
+        assert!(copies.iter().all(|copy| !copy.of.name.starts_with("fork:")), "a copy of what the fork keeps");
+        rt.copy_said(&copies);
+        let call = BoardCall::History {
+            message_id: None,
+            of: Some("chief".into()),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: None,
+            participant: None,
+            dialogue: false,
+        };
+        let BoardReply::History { text, .. } = rt.handle(None, Some(&fork.slug), None, None, call).unwrap() else {
+            panic!("expected History");
+        };
+        assert!(text.contains("Said there.") && text.contains("its end was not read"), "{text}");
+        assert_eq!(frozen_of(&rt, &keeper), kept);
     }
 }

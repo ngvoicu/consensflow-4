@@ -15,11 +15,11 @@ export const NO_PROJECT = refused("no such project");
  */
 const PROJECTS: ProjectView[] = [
   FIXTURE_BOARD.project,
-  { slug: "pantry-reminders", name: "reminders", dir: "/Users/demo/projects/pantry", description: null, paused: false, workspace: { id: 1, name: "pantry" }, forkedFrom: "pantry" },
-  { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false, workspace: { id: 2, name: "ledger" } },
-  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true, closed: true, workspace: { id: 3, name: "cellar" } },
-  { slug: "orchard", name: "orchard", dir: "/Users/demo/projects/orchard", description: null, paused: true, workspace: { id: 4, name: "orchard" } },
-  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true, workspace: { id: 5, name: "attic" } },
+  { slug: "pantry-reminders", name: "reminders", dir: "/Users/demo/projects/pantry", description: null, paused: false, workspace: { id: 1, name: "pantry" }, storeId: 1, forkedFrom: "pantry" },
+  { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false, workspace: { id: 2, name: "ledger" }, storeId: 2 },
+  { slug: "cellar", name: "cellar", dir: "/Users/demo/projects/cellar", description: "what is kept downstairs", paused: true, closed: true, workspace: { id: 3, name: "cellar" }, storeId: 3 },
+  { slug: "orchard", name: "orchard", dir: "/Users/demo/projects/orchard", description: null, paused: true, workspace: { id: 4, name: "orchard" }, storeId: 4 },
+  { slug: "attic", name: "attic", dir: "/Users/demo/projects/attic", description: null, paused: true, closed: true, archived: true, workspace: { id: 5, name: "attic" }, storeId: 5 },
 ];
 
 export const FIXTURE_SLUGS = PROJECTS.map((one) => one.slug);
@@ -106,6 +106,7 @@ export class FixtureProjects {
       description: call.description || null,
       paused: false,
       ...(from.workspace ? { workspace: from.workspace } : {}),
+      ...(from.storeId === undefined ? {} : { storeId: from.storeId }),
       ...(call.fork ? { forkedFrom: from.slug } : {}),
     };
     return this.started(project);
@@ -117,7 +118,7 @@ export class FixtureProjects {
     const slug = this.freeSlug(name);
     this.rules.begin(slug, call.rules);
     const id = 1 + Math.max(...this.projects.map((one) => one.workspace?.id ?? 0));
-    return this.started({ slug, name, dir: call.dir, description: null, paused: false, workspace: { id, name } });
+    return this.started({ slug, name, dir: call.dir, description: null, paused: false, workspace: { id, name }, storeId: id });
   }
 
   private freeSlug(name: string): string {

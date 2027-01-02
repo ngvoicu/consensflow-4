@@ -5,6 +5,7 @@ pub use consensus::ConsensusAsk;
 mod default_counsel;
 mod default_team;
 pub use default_team::SlotPlan;
+mod fork;
 mod handover;
 pub mod inspection;
 pub use inspection::{compact_preview, reads_diagnostics, task_matches_filter, COMPACT_PREVIEW_CHARS};
@@ -388,8 +389,9 @@ pub struct ThreadStart<'a> {
     pub name: &'a str,
     /// What the person writes of it. The source's own is not copied.
     pub description: Option<&'a str>,
-    /// It goes on from what the source knows: its memory, specs and routines are copied, and its Chief
-    /// and Counsels are handed over to. Otherwise it begins with the team alone.
+    /// It goes on from the source: its routines are copied too, its Chief and Consensus Coordinator keep what
+    /// was said there as history, and its Chief and Counsels are handed over to. Otherwise it begins with the
+    /// team and the settings alone. Either way it shares the source's memory and specs.
     pub fork: bool,
     /// A fresh pass for each member on the source's team, in the team's order.
     pub passes: &'a [String],

@@ -50,6 +50,7 @@ impl BoardRuntime {
             }
             BoardCall::NativeSpecUpdate {
                 slug,
+                expected_revision,
                 title,
                 priority,
                 objective,
@@ -63,6 +64,7 @@ impl BoardRuntime {
                     project,
                     &slug,
                     &NativeSpecUpdateInput {
+                        expected_revision,
                         title: title.as_deref(),
                         priority,
                         objective: objective.as_deref(),
@@ -383,7 +385,14 @@ mod tests {
 
         // Remove project 1: its inbox receipt (with serialized spec/memory) is purged immediately.
         let old_worker_id = worker1.id;
-        rt.handle(None, Some(&p1.slug), None, None, BoardCall::ProjectRemove).unwrap();
+        rt.handle(
+            None,
+            Some(&p1.slug),
+            None,
+            None,
+            BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+        )
+        .unwrap();
         assert!(rt.board.ledger().operation_receipt_get(&scoped, op_id).unwrap().is_none());
 
         // Same-folder project 2 adds a Chief and Worker, reusing the exact freed Worker row ID:
@@ -699,7 +708,7 @@ mod tests {
             assert!(rt.next_unread(key).is_some(), "the delivery pass has it to bring");
         }
 
-        person(BoardCall::ProjectRemove);
+        person(BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None });
         assert!(rt.board.ledger().specs_list(project.id, None).unwrap().is_empty());
     }
 
@@ -803,20 +812,20 @@ mod tests {
         // Corrupt non-allowlisted columns directly on the SQLite file.
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
-            "UPDATE project_specs SET milestones_json = CAST(X'FF' AS TEXT) WHERE project_id = ?1 AND slug = 'unlinked-corrupt'",
-            [project.id],
+            "UPDATE project_specs SET milestones_json = CAST(X'FF' AS TEXT) WHERE store_id = ?1 AND slug = 'unlinked-corrupt'",
+            [project.store_id],
         )
         .unwrap();
         conn.execute(
             "UPDATE project_specs SET body_md = CAST(X'FF' AS TEXT), milestones_json = CAST(X'FF' AS TEXT) \
-             WHERE project_id = ?1 AND slug = 'linked-spec'",
-            [project.id],
+             WHERE store_id = ?1 AND slug = 'linked-spec'",
+            [project.store_id],
         )
         .unwrap();
         conn.execute(
             "UPDATE spec_criteria SET accepted_by = CAST(X'FF' AS TEXT) \
-             WHERE spec_id = (SELECT id FROM project_specs WHERE project_id = ?1 AND slug = 'linked-spec')",
-            [project.id],
+             WHERE spec_id = (SELECT id FROM project_specs WHERE store_id = ?1 AND slug = 'linked-spec')",
+            [project.store_id],
         )
         .unwrap();
         drop(conn);

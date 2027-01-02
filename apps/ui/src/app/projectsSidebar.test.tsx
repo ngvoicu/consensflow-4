@@ -870,6 +870,7 @@ describe("Native Specs guard and archived Specs wiring in App", () => {
               status: "active",
               priority: "medium",
               objective: "Read-only",
+              revision: 1,
               bodyMd: "Details.",
               milestones: [],
               criteria: [{ seq: 1, text: "Check", accepted: false, updatedAtMs: 1_700_000_000_000 }],

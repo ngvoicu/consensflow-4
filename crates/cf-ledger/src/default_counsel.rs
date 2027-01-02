@@ -67,7 +67,7 @@ mod tests {
                 model_name: None,
                 args: Vec::new(),
             }),
-            counsels: ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"].map(counsel).to_vec(),
+            counsels: ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"].map(counsel).to_vec(),
         }
     }
 
@@ -94,16 +94,16 @@ mod tests {
     }
 
     #[test]
-    fn an_eleventh_counsel_is_refused_and_what_was_saved_stays() {
+    fn a_thirteenth_counsel_is_refused_and_what_was_saved_stays() {
         let ledger = Ledger::in_memory().unwrap();
         ledger.default_counsel_set(&full()).unwrap();
-        let mut eleven = full();
-        eleven.counsels.push(counsel("c11"));
-        let why = ledger.default_counsel_set(&eleven).unwrap_err().to_string();
-        assert!(why.contains("at most 10 Counsels, not 11"), "{why}");
+        let mut thirteen = full();
+        thirteen.counsels.push(counsel("c13"));
+        let why = ledger.default_counsel_set(&thirteen).unwrap_err().to_string();
+        assert!(why.contains("at most 12 Counsels, not 13"), "{why}");
         assert_eq!(ledger.default_counsel().unwrap(), Some(full()));
 
-        let stored = [serde_json::to_string(&eleven).unwrap(), "not json".to_owned(), "7".to_owned()];
+        let stored = [serde_json::to_string(&thirteen).unwrap(), "not json".to_owned(), "7".to_owned()];
         for stored in stored {
             ledger.exec("UPDATE app_settings SET value = ?1 WHERE key = 'default_counsel'", [&stored]).unwrap();
             let why = ledger.default_counsel().unwrap_err().to_string();

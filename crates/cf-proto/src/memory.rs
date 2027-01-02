@@ -323,19 +323,20 @@ pub struct MemoryContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<MemoryVerdict>,
-    /// Optional project-local handle (`M-<seq>`) of an earlier authorized memory record that this
+    /// Optional handle (`M-<seq>`) of an earlier authorized memory record that this
     /// contribution atomically supersedes in the same transaction (`[OE-11]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub supersedes: Option<String>,
 }
 
-/// One authorized project-scoped memory record returned by `BoardCall::MemorySearch`.
+/// One authorized memory record returned by `BoardCall::MemorySearch`: of the thread that reads it, or of
+/// one that shares its memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MemoryRecordView {
-    /// Project-local handle (`M-<seq>`), starting at 1 per project.
+    /// Handle (`M-<seq>`), counted from 1 over the threads that share their memory.
     pub handle: String,
     /// Immutable historical author name snapshot recorded at write time (`"you"` for the person).
     pub author: String,
@@ -353,7 +354,7 @@ pub struct MemoryRecordView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub source_removed: bool,
-    /// True when the same-project source task is currently `Cancelled`.
+    /// True when the source task is `Cancelled`, or was when its thread was removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub source_cancelled: bool,
@@ -374,11 +375,11 @@ pub struct MemoryRecordView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verdict: Option<MemoryVerdict>,
-    /// Project-local handle (`M-<seq>`) of the earlier record this record supersedes, if any.
+    /// Handle (`M-<seq>`) of the earlier record this record supersedes, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub supersedes: Option<String>,
-    /// Project-local handle (`M-<seq>`) of the later record that superseded this record, if any.
+    /// Handle (`M-<seq>`) of the later record that superseded this record, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub superseded_by: Option<String>,
@@ -402,6 +403,10 @@ pub struct MemoryRecordView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub withdrawn_by_role: Option<String>,
+    /// The thread it was saved in, where that is another one or was removed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread: Option<String>,
 }
 
 /// One ranked search hit returned by `BoardCall::MemorySearch`, always reporting `matched_terms`.
@@ -421,7 +426,7 @@ pub struct MemorySearchHit {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MemorySavedAck {
-    /// Project-local handle (`M-<seq>`).
+    /// Handle (`M-<seq>`).
     pub handle: String,
     pub origin: MemoryOrigin,
     pub scope: MemoryScope,
@@ -445,7 +450,7 @@ pub struct MemorySavedAck {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MemoryWithdrawnAck {
-    /// Project-local handle (`M-<seq>`).
+    /// Handle (`M-<seq>`).
     pub handle: String,
     /// Timestamp (ms since Unix epoch) when this record was withdrawn.
     #[ts(type = "number")]
@@ -460,7 +465,7 @@ pub struct MemoryWithdrawnAck {
     pub detached_specs: Vec<String>,
 }
 
-/// `M-<seq>` for a project-local memory sequence number.
+/// `M-<seq>` for a memory sequence number.
 pub fn memory_label(seq: i64) -> String {
     format!("M-{seq}")
 }
@@ -643,6 +648,7 @@ mod tests {
                 withdrawn_at_ms: None,
                 withdrawn_by_name: None,
                 withdrawn_by_role: None,
+                origin_thread: None,
             },
             matched_terms: Vec::new(),
         };
@@ -653,7 +659,14 @@ mod tests {
         assert!(val["record"].get("sourceCancelled").is_none());
         assert!(val["record"].get("supersededByAuthor").is_none());
         assert!(val["record"].get("withdrawnAtMs").is_none());
+        assert!(val["record"].get("originThread").is_none());
         assert_eq!(serde_json::from_value::<MemorySearchHit>(val.clone()).unwrap(), hit);
+
+        let mut elsewhere = hit.clone();
+        elsewhere.record.origin_thread = Some("Billing".to_owned());
+        let theirs = serde_json::to_value(&elsewhere).unwrap();
+        assert_eq!(theirs["record"]["originThread"], serde_json::json!("Billing"));
+        assert_eq!(serde_json::from_value::<MemorySearchHit>(theirs).unwrap(), elsewhere);
 
         // Older Protocol 29 hosts always sent this field.
         let mut legacy = val;

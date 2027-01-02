@@ -6,6 +6,7 @@ import type { BoardCall } from "../../bindings/BoardCall";
 import type { HostResponse } from "../../bindings/HostResponse";
 import type { NativeSpecSummary } from "../../bindings/NativeSpecSummary";
 import type { NativeSpecView } from "../../bindings/NativeSpecView";
+import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecExportBundle } from "../../bindings/SpecExportBundle";
 import type { SpecsTreeView } from "../../bindings/SpecsTreeView";
 import type { Bridge } from "../../host/bridge";
@@ -59,6 +60,11 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   return page;
 }
 
+/** A project's Main, a thread named apart, and the one being looked at. */
+const THREADS: ProjectView[] = [["pantry", "Pantry"], ["pantry-billing", "Billing"], ["acme", "reminders"]].map(([slug, name]) => ({
+  slug: slug!, name: name!, dir: "/work/pantry", description: null, paused: false, workspace: { id: 1, name: "Pantry" }, storeId: 1,
+}));
+
 const TS = Date.UTC(2026, 11, 17, 12, 0, 0);
 
 function makeAuthSpec(overrides: Partial<NativeSpecView> = {}): NativeSpecView {
@@ -68,6 +74,7 @@ function makeAuthSpec(overrides: Partial<NativeSpecView> = {}): NativeSpecView {
     status: "active",
     priority: "high",
     objective: "Deliver **token-rotated** session auth with explicit owner acceptance.",
+    revision: 1,
     bodyMd: [
       "## Architecture",
       "",
@@ -151,6 +158,7 @@ function makeBillingSpec(overrides: Partial<NativeSpecView> = {}): NativeSpecVie
     status: "paused",
     priority: "medium",
     objective: "Track metered API usage cleanly.",
+    revision: 1,
     bodyMd: "Invoice generation runs nightly.",
     milestones: [],
     criteria: [
@@ -321,7 +329,9 @@ function makeNativeHost({
       }
     },
   };
-  return { bridge, calls };
+  /** Another thread wrote this spec. */
+  const put = (spec: NativeSpecView) => void bySlug.set(spec.slug, spec);
+  return { bridge, calls, put };
 }
 
 describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
@@ -602,6 +612,46 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
     ]);
   });
 
+  it("shows what other threads that share the spec have of it: their unfinished tasks, their memory, and what Pause holds", async () => {
+    const base = makeAuthSpec().linkedMemory[0]!;
+    const shared = makeAuthSpec({ tasksElsewhere: 3, linkedMemory: [
+      { ...base, handle: "M-2", originThread: "Billing" },
+      { ...base, handle: "M-4" },
+      { ...base, handle: "M-5", originThread: "Pantry" },
+      { ...base, handle: "M-6", originThread: "Removed since" },
+    ] });
+    const elsewhereOnly = makeBillingSpec({ tasksElsewhere: 1, linkedTasks: [] });
+    const host = makeNativeHost({ initialSpecs: [shared, elsewhereOnly] });
+    const page = await mount(
+      <SpecsDialog bridge={host.bridge} projectSlug="acme" projectName="Acme" projects={THREADS} onClose={() => undefined} />,
+    );
+    await flushMacrotasks(4);
+
+    const tasks = () => page.querySelector<HTMLElement>('[aria-labelledby="ns-sec-tasks"]')!;
+    expect([...tasks().querySelectorAll(".ns-section-count")].map((one) => one.textContent)).toEqual(["3", "+3 in other threads"]);
+    expect(
+      [...page.querySelectorAll<HTMLElement>(".ns-memory-row")].map((row) => [row.dataset.handle, row.querySelector('[data-provenance="thread"]')?.textContent]),
+    ).toEqual([["M-2", "from Billing"], ["M-4", undefined], ["M-5", "from Main"], ["M-6", "from Removed since"]]);
+    expect(page.querySelector(".ns-pause-btn")?.getAttribute("title")).toBe(
+      "Pause this spec to hold new and queued linked tasks, in every thread that shares it.",
+    );
+
+    await act(async () => page.querySelector<HTMLElement>('.ns-card[data-spec-slug="billing-v2"]')!.click());
+    await flushMacrotasks(4);
+    expect(tasks().textContent).toContain("+1 in other threads");
+    expect(tasks().textContent).toContain("No Board tasks of this thread linked to this spec yet.");
+  });
+
+  it("says nothing of other threads where none has unfinished tasks on the spec", async () => {
+    const host = makeNativeHost({ initialSpecs: [makeAuthSpec()] });
+    const page = await mount(
+      <SpecsDialog bridge={host.bridge} projectSlug="acme" projectName="Acme" onClose={() => undefined} />,
+    );
+    await flushMacrotasks(4);
+    expect(page.querySelector(".ns-detail")?.textContent).not.toContain("other threads");
+    expect(page.querySelector('[data-provenance="thread"]')).toBeNull();
+  });
+
   it("renders crisp empty state and preserves Legacy .specs/ tab access when legacy files exist on disk", async () => {
     const legacyTree: SpecsTreeView = {
       folder: ".specs",
@@ -753,5 +803,92 @@ describe("Owner Read-First Native Specs UI (`NS-03`)", () => {
     await flush();
     expect(page.querySelector(".ns-detail-title")?.textContent).toBe("Usage Metering & Invoices");
     expect(page.querySelector('.ns-card[data-spec-slug="auth-flow"]')?.getAttribute("data-status")).toBe("paused");
+  });
+
+  describe("as the board changes, which a thread that shares the specs does too", () => {
+    const at = (bridge: Bridge, change: number) => (
+      <SpecsDialog bridge={bridge} projectSlug="acme" projectName="Acme" change={change} onClose={() => undefined} />
+    );
+    const changeTo = async (bridge: Bridge, change: number) => {
+      await act(async () => root?.render(at(bridge, change)));
+      await flush();
+    };
+    const title = (page: ParentNode) => page.querySelector(".ns-detail-title")?.textContent;
+    const button = (page: ParentNode, selector: string) => page.querySelector<HTMLButtonElement>(selector)!;
+
+    it("reads the list and the spec shown again in place, and nothing where the board is as it was", async () => {
+      const specs = [makeAuthSpec(), makeBillingSpec()];
+      const host = makeNativeHost({ initialSpecs: specs });
+      const page = await mount(at(host.bridge, 1));
+      await act(async () => button(page, '.ns-card[data-spec-slug="billing-v2"]').click());
+      await flush();
+      const pane = page.querySelector<HTMLElement>(".ns-detail")!;
+      pane.scrollTop = 120;
+      host.calls.length = 0;
+
+      await changeTo(host.bridge, 1);
+      expect(host.calls).toEqual([]);
+
+      host.put(makeBillingSpec({ title: "Invoices, renamed elsewhere", tasksElsewhere: 2 }));
+      host.put(makeAuthSpec({ slug: "search", title: "Search" }));
+      await changeTo(host.bridge, 2);
+      expect(host.calls).toEqual([{ call: "nativeSpecList" }, { call: "nativeSpecGet", slug: "billing-v2" }]);
+      expect(title(page)).toBe("Invoices, renamed elsewhere");
+      expect([...page.querySelectorAll(".ns-card")].map((card) => card.getAttribute("data-spec-slug"))).toEqual(["auth-flow", "billing-v2", "search"]);
+      expect(page.querySelector(".ns-detail")).toBe(pane);
+      expect(pane.scrollTop).toBe(120);
+    });
+
+    it("keeps what is shown, and every button, until the answers come", async () => {
+      const host = makeNativeHost({ initialSpecs: [makeBillingSpec()] });
+      const page = await mount(at(host.bridge, 1));
+      const before = page.innerHTML;
+      const request = host.bridge.request;
+      let answer = () => {};
+      const held = new Promise<void>((resolve) => { answer = resolve; });
+      host.bridge.request = async (req) => { await held; return request(req); };
+      host.put(makeBillingSpec({ title: "Renamed elsewhere" }));
+      await changeTo(host.bridge, 2);
+      expect(page.innerHTML).toBe(before);
+      await act(async () => answer());
+      await flush();
+      expect(title(page)).toBe("Renamed elsewhere");
+    });
+
+    it("still says how an action under way came out, and keeps its refusal", async () => {
+      const host = makeNativeHost({ initialSpecs: [makeAuthSpec()] });
+      const request = host.bridge.request;
+      let refuse = () => {};
+      host.bridge.request = (req) => req.op === "board" && req.call.call === "nativeSpecSetStatus"
+        ? new Promise((resolve) => { refuse = () => resolve({ kind: "error", code: "refused", message: "Not while a round is open." }); })
+        : request(req);
+      const page = await mount(at(host.bridge, 1));
+      await act(async () => button(page, ".ns-pause-btn").click());
+      await changeTo(host.bridge, 2);
+      await act(async () => refuse());
+      expect(page.querySelector("[role=alert]")?.textContent).toContain("Not while a round is open.");
+      await changeTo(host.bridge, 3);
+      expect(page.querySelector("[role=alert]")?.textContent).toContain("Not while a round is open.");
+    });
+
+    it("reads once more when the board changed while the list was first loading", async () => {
+      const host = makeNativeHost({ initialSpecs: [makeAuthSpec()] });
+      const request = host.bridge.request;
+      let first = () => {};
+      let lists = 0;
+      host.bridge.request = async (req) => {
+        const answer = await request(req);
+        if (req.op === "board" && req.call.call === "nativeSpecList" && (lists += 1) === 1) await new Promise<void>((resolve) => { first = resolve; });
+        return answer;
+      };
+      const page = await mount(at(host.bridge, 1));
+      host.put(makeAuthSpec({ title: "Renamed elsewhere" }));
+      await changeTo(host.bridge, 2);
+      expect(lists).toBe(1);
+      await act(async () => first());
+      await flush();
+      expect(lists).toBe(2);
+      expect(page.querySelector(".ns-card")?.textContent).toContain("Renamed elsewhere");
+    });
   });
 });

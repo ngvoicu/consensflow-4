@@ -10,6 +10,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { HistoryItemView } from "../bindings/HistoryItemView";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import type { Bridge } from "../host/bridge";
 import { ChiefColumn } from "./ChiefColumn";
 import { CounselColumn } from "./CounselColumn";
@@ -62,6 +63,11 @@ const board = (members: MemberView[]): BoardView => ({
   defaultTeamDiffering: [],
   change: 1,
 });
+
+/** A project's Main, a thread named apart, and the one being looked at. */
+const THREADS: ProjectView[] = [["pantry", "Pantry"], ["pantry-billing", "Billing"], ["p", "reminders"]].map(([slug, name]) => ({
+  slug: slug!, name: name!, dir: "/work/pantry", description: null, paused: false, workspace: { id: 1, name: "Pantry" }, storeId: 1,
+}));
 
 const OLDER_ITEMS: HistoryItemView[] = [
   { id: "notice:0", kind: "notice", text: "Conversation started", meta: { taskId: "T-1", runsOn: "pi" } },
@@ -360,6 +366,26 @@ describe("CF3-style History viewer (A2-17)", () => {
     const fullText = at.querySelector(".history-stream")?.textContent ?? "";
     expect(fullText.split("alpha-only-in-first-task")).toHaveLength(2);
     expect(fullText.split("beta-only-in-second-task")).toHaveLength(2);
+  });
+
+  it("marks the heading of a conversation a fork keeps with the thread it was held in, and no other", async () => {
+    const items: HistoryItemView[] = [
+      { id: "h-e-1", kind: "notice", text: "── the Chief on claude ──", meta: { runsOn: "claude", originThread: "Billing" } },
+      { id: "s-1", kind: "prompt", text: "Ship the invoices", meta: { from: "the person" } },
+      { id: "h-e-2", kind: "notice", text: "── the Chief on claude ──", meta: { runsOn: "claude", originThread: "Pantry" } },
+      { id: "h-e-3", kind: "notice", text: "── the Chief on claude ──", meta: { runsOn: "claude", originThread: "Removed since" } },
+      { id: "h-now", kind: "notice", text: "── the Chief on claude, now ──", meta: { runsOn: "claude" } },
+    ];
+    const forked: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (): Promise<HostResponse> => ({ kind: "board", reply: { reply: "history", text: "", page: 1, pages: 1, items } }),
+    };
+    const at = await page(() => <HistoryDialog bridge={forked} project="p" projects={THREADS} member={chief} onClose={() => undefined} />);
+    const pills = (id: string) => [...at.querySelectorAll(`[data-id="${id}"] .history-notice-pill`)].map((one) => one.textContent);
+    expect(pills("h-e-1")).toEqual(["claude", "before the fork, in Billing"]);
+    expect(pills("h-e-2")).toEqual(["claude", "before the fork, in Main"]);
+    expect(pills("h-e-3")).toEqual(["claude", "before the fork, in Removed since"]);
+    expect(pills("h-now")).toEqual(["claude"]);
   });
 
   it("shows refusal alert when the board refuses", async () => {

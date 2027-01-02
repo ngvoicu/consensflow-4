@@ -146,7 +146,7 @@ impl MemberRole {
     pub const fn slot_cap(self) -> usize {
         match self {
             Self::Chief => 1,
-            Self::Counsel => 10,
+            Self::Counsel => 12,
             Self::Worker
             | Self::Frontend
             | Self::Architect
@@ -419,6 +419,10 @@ pub struct HistoryItemMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub runs_on: Option<String>,
+    /// On the heading of a conversation a fork keeps: the thread it was held in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread: Option<String>,
 }
 
 /// One structured item in a member's continuous history stream (`A2-16`).
@@ -477,7 +481,7 @@ pub struct ProjectView {
     #[ts(as = "Option<bool>", optional)]
     pub closed: bool,
     /// The project this is one thread of: every thread of it is a project here, in one folder. Given
-    /// to the person only: a member is told nothing of the other threads.
+    /// to the person only: a member learns no more of another thread than its name, on what came from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<WorkspaceRef>,
@@ -485,9 +489,14 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub forked_from: Option<String>,
+    /// Threads with the same one share their memory and specs. Given to the person only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub store_id: Option<i64>,
 }
 
-/// What the threads of one project are shown under: a name, and nothing they share.
+/// What the threads of one project are shown under. Which of them share their memory and specs,
+/// [`ProjectView::store_id`] says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1312,8 +1321,8 @@ pub enum BoardCall {
         rules: Option<GlobalRules>,
     },
     /// Makes another thread of the project the named thread is of, in its folder, with its team and
-    /// settings, and starts its Chief and Counsels. `fork`: with its rules, memory, specs and routines
-    /// too.
+    /// settings, and starts its Chief and Counsels. It shares the named thread's memory and specs.
+    /// `fork`: with its rules and routines too.
     /// Answered as a [`BoardCall::ProjectStart`] is. The person's alone.
     ProjectThreadStart {
         name: String,
@@ -1347,7 +1356,20 @@ pub enum BoardCall {
     },
     /// Remove the project from ConsensFlow: ends its running terminals and deletes its board
     /// rows and launch files. Its folder and files on disk are never touched. The person's alone.
-    ProjectRemove,
+    /// What the person was shown as they confirmed may be sent with it: one that no longer holds
+    /// refuses the removal before anything is ended.
+    ProjectRemove {
+        /// Refused where the thread is no longer of this store ([`ProjectView::store_id`]): another
+        /// may have taken its short name since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        expected_store_id: Option<i64>,
+        /// `false`: refused where no other thread, archived ones counted, shares its memory and
+        /// specs, which would go with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        allow_delete_store: Option<bool>,
+    },
     /// The harnesses this host can run a member on.
     Harnesses,
     /// The models a harness lists, read from it now: one read per harness at a time, which an
@@ -1976,9 +1998,10 @@ pub enum BoardCall {
         criteria: Vec<SpecCriterionInput>,
     },
     /// Updates metadata, Markdown body, milestones, and/or criteria of a Native Spec (`[NS-01]`).
-    /// Durable mutation.
+    /// Refused where `expected_revision` is not [`NativeSpecView::revision`] now. Durable mutation.
     NativeSpecUpdate {
         slug: String,
+        expected_revision: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         title: Option<String>,
@@ -2014,7 +2037,7 @@ pub enum BoardCall {
         seq: u32,
         accepted: bool,
     },
-    /// Links a same-project Board task (`T-<n>`) to a Native Spec. Durable mutation.
+    /// Links a Board task of this thread (`T-<n>`) to a Native Spec. Durable mutation.
     NativeSpecLinkTask {
         slug: String,
         task_id: String,
@@ -2024,7 +2047,7 @@ pub enum BoardCall {
         slug: String,
         task_id: String,
     },
-    /// Links a same-project CF4 Memory entry (`M-<seq>`) to a Native Spec. Durable mutation.
+    /// Links a CF4 Memory entry of the same store (`M-<seq>`) to a Native Spec. Durable mutation.
     NativeSpecLinkMemory {
         slug: String,
         handle: String,
@@ -2714,7 +2737,7 @@ pub(crate) mod tests {
             assert_eq!(MemberRole::from_stored_word(role.word()), Some(role));
         }
         assert_eq!(MemberRole::Chief.slot_cap(), 1);
-        assert_eq!(MemberRole::Counsel.slot_cap(), 10);
+        assert_eq!(MemberRole::Counsel.slot_cap(), 12);
         for role in MemberRole::STORED_ALL {
             let taking = MemberRole::TAKING.contains(&role.effective());
             assert_eq!(role.coordinates(), role == MemberRole::Chief);
@@ -2798,7 +2821,7 @@ pub(crate) mod tests {
             BoardCall::ProjectRename { name: s(), workspace: false },
             BoardCall::ProjectDescribe { description: s() },
             BoardCall::ProjectAutoQuotaRecovery { enabled: true },
-            BoardCall::ProjectRemove,
+            BoardCall::ProjectRemove { expected_store_id: Some(7), allow_delete_store: Some(false) },
             BoardCall::Harnesses,
             BoardCall::Models { harness: s(), refresh: false },
             BoardCall::MemberAdd {
@@ -2989,6 +3012,7 @@ pub(crate) mod tests {
             },
             BoardCall::NativeSpecUpdate {
                 slug: s(),
+                expected_revision: 1,
                 title: None,
                 priority: None,
                 objective: None,
@@ -3011,6 +3035,23 @@ pub(crate) mod tests {
         for call in one_call_of_each_kind() {
             let wire = serde_json::to_string(&call).unwrap();
             assert_eq!(serde_json::from_str::<BoardCall>(&wire).unwrap(), call);
+        }
+    }
+
+    /// What was confirmed may be left out, and is then not sent: the call is as it was before.
+    #[test]
+    fn a_removal_says_what_was_confirmed_only_where_it_is_given() {
+        for (wire, expected_store_id, allow_delete_store) in [
+            (serde_json::json!({"call": "projectRemove"}), None, None),
+            (
+                serde_json::json!({"call": "projectRemove", "expected_store_id": 7, "allow_delete_store": false}),
+                Some(7),
+                Some(false),
+            ),
+        ] {
+            let call = BoardCall::ProjectRemove { expected_store_id, allow_delete_store };
+            assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<BoardCall>(wire).unwrap(), call);
         }
     }
 
@@ -3513,6 +3554,7 @@ pub(crate) mod tests {
             closed: false,
             workspace: None,
             forked_from: None,
+            store_id: None,
         };
         let value = serde_json::to_value(&project).unwrap();
         assert_eq!(
@@ -3529,11 +3571,13 @@ pub(crate) mod tests {
         let thread = ProjectView {
             workspace: Some(WorkspaceRef { id: 3, name: "Site".to_owned() }),
             forked_from: Some("site".to_owned()),
+            store_id: Some(7),
             ..project.clone()
         };
         let value = serde_json::to_value(&thread).unwrap();
         assert_eq!(value["workspace"], serde_json::json!({"id": 3, "name": "Site"}));
         assert_eq!(value["forkedFrom"], serde_json::json!("site"));
+        assert_eq!(value["storeId"], serde_json::json!(7));
         assert_eq!(serde_json::from_value::<ProjectView>(value).unwrap(), thread);
 
         let archived = ProjectView { archived: true, ..project };
@@ -3553,6 +3597,43 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_value::<BoardReply>(value).unwrap(), reply);
         let value = serde_json::to_value(BoardReply::ProjectRestored { project: archived }).unwrap();
         assert_eq!(value["reply"], serde_json::json!("projectRestored"));
+    }
+
+    #[test]
+    fn a_spec_update_says_the_revision_it_was_made_from() {
+        use serde_json::{from_value, json, to_value};
+
+        let wire = json!({"call": "nativeSpecUpdate", "slug": "auth", "expected_revision": 7, "title": "Sign-in"});
+        let call = BoardCall::NativeSpecUpdate {
+            slug: "auth".to_owned(),
+            expected_revision: 7,
+            title: Some("Sign-in".to_owned()),
+            priority: None,
+            objective: None,
+            body_md: None,
+            milestones: None,
+            criteria: None,
+            recheck_seqs: Vec::new(),
+        };
+        assert_eq!(to_value(&call).unwrap(), wire);
+        assert_eq!(from_value::<BoardCall>(wire.clone()).unwrap(), call);
+
+        let mut without = wire;
+        without.as_object_mut().unwrap().remove("expected_revision");
+        assert!(from_value::<BoardCall>(without).is_err());
+    }
+
+    #[test]
+    fn a_kept_conversations_heading_names_the_thread_it_was_held_in() {
+        use serde_json::{from_value, json, to_value};
+
+        let own = HistoryItemMeta { runs_on: Some("codex".to_owned()), ..Default::default() };
+        assert_eq!(to_value(&own).unwrap(), json!({"runsOn": "codex"}));
+
+        let kept = HistoryItemMeta { origin_thread: Some("Billing".to_owned()), ..own };
+        let wire = to_value(&kept).unwrap();
+        assert_eq!(wire, json!({"runsOn": "codex", "originThread": "Billing"}));
+        assert_eq!(from_value::<HistoryItemMeta>(wire).unwrap(), kept);
     }
 
     /// A thread is started by a call of its own, and a plain rename says nothing of a workspace.
@@ -4395,7 +4476,7 @@ pub(crate) mod tests {
     fn continue_session_id_is_optional_on_the_wire() {
         use serde_json::{from_value, json, to_value};
 
-        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (34, 34));
+        assert_eq!((crate::MIN_PROTOCOL_VERSION, crate::PROTOCOL_VERSION), (35, 35));
         let start = json!({"call":"projectStart","dir":"/work","name":null,"members":[]});
         let hire = json!({"call":"memberAdd","name":"peer","role":"counsel","tier":null,
                           "harness":"pi","model":null,"effort":null,"read":null,"args":[]});

@@ -157,6 +157,7 @@ mod tests {
                 archived: false,
                 closed: false,
                 workspace: None,
+                store_id: None,
                 forked_from: None,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],

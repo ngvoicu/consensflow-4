@@ -992,7 +992,15 @@ async fn oe07_locked_b1_permissions_secret_and_prose_validation_atomicity_and_hy
         .unwrap(),
     );
     assert_eq!(r1_ack.handle, "M-1");
-    let _ = rt.handle(None, Some("reuse"), None, None, BoardCall::ProjectRemove).unwrap();
+    let _ = rt
+        .handle(
+            None,
+            Some("reuse"),
+            None,
+            None,
+            BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+        )
+        .unwrap();
 
     clock.advance(50);
     let p_reuse2 = rt.board.ledger().project_add("reuse", "Reuse 2", &reuse_path, clock.now_ms()).unwrap();
@@ -3468,7 +3476,15 @@ async fn oe11_host_blind_pre_receipt_denial_and_withdraw_incarnation_receipt_iso
     assert_eq!(inc1_wd1, inc1_wd2, "same-incarnation op_id retry on MemoryWithdraw must replay cleanly");
 
     // Remove and recreate project with the exact same slug.
-    let _ = rt.handle(None, Some("wd-reuse"), None, None, BoardCall::ProjectRemove).unwrap();
+    let _ = rt
+        .handle(
+            None,
+            Some("wd-reuse"),
+            None,
+            None,
+            BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+        )
+        .unwrap();
     clock.advance(500);
     let p2 = rt.board.ledger().project_add("wd-reuse", "WD Reuse 2", &reuse_path, clock.now_ms()).unwrap();
     let _ = saved_ack(
@@ -3552,7 +3568,15 @@ async fn task_new_with_specs_scopes_receipts_to_project_incarnation() {
     assert_eq!(inc1_first.id, inc1_retry.id, "same-incarnation retry must replay cleanly");
 
     // Delete and recreate the project with the exact same slug and spec slug.
-    let _ = rt.handle(None, Some("spec-reuse"), None, None, BoardCall::ProjectRemove).unwrap();
+    let _ = rt
+        .handle(
+            None,
+            Some("spec-reuse"),
+            None,
+            None,
+            BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+        )
+        .unwrap();
     clock.advance(500);
     let p2 = rt.board.ledger().project_add("spec-reuse", "Spec Reuse 2", &proj_path, clock.now_ms()).unwrap();
     create_spec(&rt);

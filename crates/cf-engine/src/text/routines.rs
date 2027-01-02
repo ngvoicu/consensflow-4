@@ -3,6 +3,7 @@
 
 use cf_proto::{ConsensusEntryKind, RoutineSchedule, RoutineSpec};
 
+use super::consensus::SEND_STRAIGHT;
 use super::ConsensusReplyText;
 
 /// What a Counsel, or the Coordinator, answers where a run found nothing worth telling. Kept with the
@@ -20,6 +21,7 @@ pub(super) fn routine_instructions() -> String {
         "How to answer:\n\
          {UNATTENDED}\n\
          - Send one reply with your whole report.\n\
+         {SEND_STRAIGHT}\n\
          - Where your last report is given above, say what changed since.\n\
          - If nothing is worth telling the user, reply exactly: {NOTHING_TO_REPORT}"
     )

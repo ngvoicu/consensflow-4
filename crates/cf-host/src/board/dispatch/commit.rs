@@ -197,6 +197,10 @@ impl BoardRuntime {
         for project in &changes.touched_after_commit {
             self.touched(project);
         }
+        // Nothing of theirs is to be delivered or started for it.
+        for thread in &changes.shown_elsewhere {
+            self.tell_watchers(thread, false);
+        }
         brief::write_role_files(&changes.role_files);
         // A process may only start after the entire claim and its receipt commit.
         for attempt in changes.quota_retries {

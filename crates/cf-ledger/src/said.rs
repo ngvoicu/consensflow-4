@@ -294,12 +294,13 @@ impl Ledger {
 
     /// Every conversation name currently or previously recorded for `harness` across all members.
     /// Used when unambiguously matching an unnamed Codex rollout file so a pane never steals
-    /// another member's active or archived thread.
+    /// another member's active or archived thread. One its harness had not named has none, and one a fork
+    /// keeps has a name no harness gave.
     pub fn known_conversation_names(&self, harness: &str) -> Result<std::collections::HashSet<String>, LedgerError> {
         let names = self.many(
             "SELECT name FROM conversations WHERE harness = ?1
              UNION
-             SELECT name FROM earlier_conversations WHERE harness = ?1",
+             SELECT name FROM earlier_conversations WHERE harness = ?1 AND name IS NOT NULL AND frozen = 0",
             [harness],
             |row| Ok(Ok(row.get::<_, String>(0)?)),
         )?;
@@ -387,8 +388,9 @@ impl Ledger {
     /// and `--after` session reuse (`A2-04`).
     pub fn earlier_conversation_add(&self, member_id: i64, earlier: &EarlierConversation) -> Result<(), LedgerError> {
         self.exec(
-            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut, task_id,
+                                                frozen, origin_thread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 IS NOT NULL, ?10)",
             params![
                 member_id,
                 earlier.harness,
@@ -398,7 +400,8 @@ impl Ledger {
                 earlier.began_at_ms.map(ms),
                 ms(earlier.ended_at_ms),
                 earlier.cut,
-                earlier.task_id
+                earlier.task_id,
+                earlier.origin_thread
             ],
         )
     }
@@ -421,7 +424,8 @@ impl Ledger {
     ) -> Result<Vec<EarlierConversation>, LedgerError> {
         self.many(
             &format!(
-                "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut, {task} FROM earlier_conversations
+                "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut, {task}, origin_thread
+                 FROM earlier_conversations
                  WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC"
             ),
             [member_id],
@@ -435,6 +439,7 @@ impl Ledger {
                     ended_at_ms: from_ms(row.get(5)?),
                     cut: row.get(6)?,
                     task_id: row.get(7)?,
+                    origin_thread: row.get(8)?,
                 }))
             },
         )
@@ -588,7 +593,10 @@ impl Ledger {
         let conn = self.conn();
         let mut conversations: Vec<SaidConversation> = conn
             .prepare_cached(
-                "SELECT harness, conversation, copied_at_ms, missing FROM said_copies WHERE member_id = ?1
+                "SELECT harness, conversation, copied_at_ms, missing,
+                     EXISTS (SELECT 1 FROM earlier_conversations AS kept WHERE kept.member_id = said_copies.member_id
+                             AND kept.harness = said_copies.harness AND kept.name = said_copies.conversation AND kept.frozen = 1)
+                 FROM said_copies WHERE member_id = ?1
                  ORDER BY COALESCE((SELECT MIN(id) FROM said WHERE said.member_id = said_copies.member_id
                      AND said.harness = said_copies.harness AND said.conversation = said_copies.conversation),
                      9223372036854775807), copied_at_ms",
@@ -600,6 +608,7 @@ impl Ledger {
                     lines: Vec::new(),
                     copied_at_ms: row.get::<_, Option<i64>>(2)?.map(from_ms),
                     missing: row.get(3)?,
+                    frozen: row.get(4)?,
                 })
             })?
             .collect::<Result<_, _>>()?;

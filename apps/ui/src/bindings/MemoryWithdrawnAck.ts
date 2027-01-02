@@ -6,7 +6,7 @@
  */
 export type MemoryWithdrawnAck = { 
 /**
- * Project-local handle (`M-<seq>`).
+ * Handle (`M-<seq>`).
  */
 handle: string, 
 /**

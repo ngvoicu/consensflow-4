@@ -2190,6 +2190,10 @@ mod tests {
         }
     }
 
+    /// How long supervision lasts in a test that arms it once and then works through the board: a busy computer
+    /// must not see it end before the test does.
+    const LONG_SUPERVISE_TTL_MS: u64 = 120_000;
+
     fn make_service(
         tmp: &tempfile::TempDir,
         adapter: Arc<dyn Desktop>,
@@ -2197,7 +2201,7 @@ mod tests {
     ) -> Arc<DesktopService> {
         let mgr = Arc::new(DesktopLeaseManager::with_config(DesktopLeaseConfig {
             min_supervise_ttl_ms: 100,
-            max_supervise_ttl_ms: 30_000,
+            max_supervise_ttl_ms: LONG_SUPERVISE_TTL_MS,
             queue_wait: Duration::from_secs(5),
             op_timeout: Duration::from_secs(5),
             teardown_timeout,
@@ -3076,10 +3080,22 @@ mod tests {
             }
         }
 
+        /// Waits until the fake has begun the operation. One that is refused never begins, and the fake keeps its
+        /// sender: without a limit the test would wait forever.
+        async fn begun(started: oneshot::Receiver<()>) {
+            tokio::time::timeout(Duration::from_secs(60), started)
+                .await
+                .expect("the desktop operation did not begin within 60 seconds: was it refused?")
+                .unwrap();
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn project_close_and_remove_revoke_only_target_project_and_report_all_ended() {
             let fix = BoardFixture::new(FakeBehavior::ImmediateOk, Duration::from_millis(120));
-            fix.desktop.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
+            fix.desktop
+                .controller()
+                .supervise_arm(1, Some("host-a"), Some("boot-1"), Some(LONG_SUPERVISE_TTL_MS))
+                .unwrap();
 
             let grant_a = fix.active_grant(fix.chief_a.id, None);
             let grant_b = fix.active_grant(fix.chief_b.id, None);
@@ -3143,12 +3159,18 @@ mod tests {
                     .await
                     .map(|o| o.reply)
             });
-            rx_a.await.unwrap();
+            begun(rx_a).await;
 
             let rt_rm_a = Arc::clone(&fix.rt);
             let slug_a3 = fix.proj_a.slug.clone();
             let removed_a = tokio::task::spawn_blocking(move || {
-                rt_rm_a.handle(None, Some(&slug_a3), None, None, BoardCall::ProjectRemove)
+                rt_rm_a.handle(
+                    None,
+                    Some(&slug_a3),
+                    None,
+                    None,
+                    BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+                )
             })
             .await
             .unwrap()
@@ -3179,7 +3201,7 @@ mod tests {
                     )
                     .await
             });
-            rx_b.await.unwrap();
+            begun(rx_b).await;
 
             let rt_close_b = Arc::clone(&fix.rt);
             let slug_b = fix.proj_b.slug.clone();
@@ -3199,7 +3221,10 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn member_stop_task_cancel_capability_switch_and_shutdown_revoke_desktop() {
             let fix = BoardFixture::new(FakeBehavior::ImmediateOk, Duration::from_millis(120));
-            fix.desktop.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
+            fix.desktop
+                .controller()
+                .supervise_arm(1, Some("host-a"), Some("boot-1"), Some(LONG_SUPERVISE_TTL_MS))
+                .unwrap();
 
             // 1. MemberStop cancels running op cleanly (`all_ended == true`) and refuses subsequent calls.
             let (tx1, rx1) = oneshot::channel();
@@ -3223,7 +3248,7 @@ mod tests {
                     .await
                     .map(|o| o.reply)
             });
-            rx1.await.unwrap();
+            begun(rx1).await;
 
             let rt_stop = Arc::clone(&fix.rt);
             let slug_a = fix.proj_a.slug.clone();
@@ -3302,7 +3327,7 @@ mod tests {
                     .await
                     .map(|o| o.reply)
             });
-            rx2.await.unwrap();
+            begun(rx2).await;
 
             let rt_cancel = Arc::clone(&fix.rt);
             let slug_a3 = fix.proj_a.slug.clone();
@@ -3347,7 +3372,7 @@ mod tests {
                     .await
                     .map(|o| o.reply)
             });
-            rx3.await.unwrap();
+            begun(rx3).await;
 
             let rt_cap = Arc::clone(&fix.rt);
             tokio::task::spawn_blocking(move || rt_cap.host_capabilities_set(None, Some(CapabilityMode::Native), None))
@@ -3368,7 +3393,10 @@ mod tests {
 
             // 4. Switch back to ConsensFlow, test same-turn Stop vs next turn, then host shutdown drain.
             fix.rt.host_capabilities_set(None, Some(CapabilityMode::ConsensFlow), None).unwrap();
-            fix.desktop.controller().supervise_arm(2, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
+            fix.desktop
+                .controller()
+                .supervise_arm(2, Some("host-a"), Some("boot-1"), Some(LONG_SUPERVISE_TTL_MS))
+                .unwrap();
             fix.fake.set_behavior(FakeBehavior::ImmediateOk);
             let r_ok = fix
                 .desktop_call(Some(pid_b), &grant_b, BoardCall::DesktopRun { op: DesktopOp::ListApps })
@@ -3380,7 +3408,10 @@ mod tests {
             let (rec, comp, _) =
                 fix.desktop.controller().force_stop_async(Some("host-a"), Some("boot-1")).await.unwrap();
             assert!(rec && comp);
-            fix.desktop.controller().supervise_arm(3, Some("host-a"), Some("boot-1"), Some(10_000)).unwrap();
+            fix.desktop
+                .controller()
+                .supervise_arm(3, Some("host-a"), Some("boot-1"), Some(LONG_SUPERVISE_TTL_MS))
+                .unwrap();
             let r_same = fix
                 .desktop_call(Some(pid_b), &grant_b, BoardCall::DesktopRun { op: DesktopOp::ListApps })
                 .await
@@ -3411,7 +3442,7 @@ mod tests {
                     .await
                     .map(|o| o.reply)
             });
-            rx4.await.unwrap();
+            begun(rx4).await;
             let rt_close = Arc::clone(&fix.rt);
             tokio::task::spawn_blocking(move || rt_close.closing()).await.unwrap();
             let shut_res = shut_op.await.unwrap().unwrap();
@@ -3427,7 +3458,10 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn peer_ancestry_copied_pass_post_turn_idle_and_turn_boundary_refused() {
             let fix = BoardFixture::new(FakeBehavior::ImmediateOk, Duration::from_millis(120));
-            fix.desktop.controller().supervise_arm(1, Some("host-a"), Some("boot-1"), Some(15_000)).unwrap();
+            fix.desktop
+                .controller()
+                .supervise_arm(1, Some("host-a"), Some("boot-1"), Some(LONG_SUPERVISE_TTL_MS))
+                .unwrap();
 
             let grant_a = fix.active_grant(fix.chief_a.id, None);
             let grant_b = fix.active_grant(fix.chief_b.id, None);
@@ -3503,7 +3537,7 @@ mod tests {
                 )
                 .await
             });
-            let q_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let q_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             while fix.desktop.snapshot().queue.is_empty() {
                 assert!(tokio::time::Instant::now() < q_deadline, "chief_a never entered admission queue");
                 tokio::time::sleep(Duration::from_millis(10)).await;

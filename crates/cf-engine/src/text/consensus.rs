@@ -110,6 +110,10 @@ fn message(round: RoundOf, note: ConsensusNote, parts: &[&str]) -> String {
 
 const KEEP_PRIVATE: &str = "- Leave out private and personal details the user told you apart from this question.";
 
+/// A Counsel's words to the Chief wait for the user: its reply to a round does not.
+pub(super) const SEND_STRAIGHT: &str =
+    "- Send your reply straight to this round: it goes to the round, not to the Chief, and needs no user approval.";
+
 /// What a participant is told of how to answer, by what it is asked for.
 fn instructions(kind: ConsensusCallKind) -> String {
     let own = match kind {
@@ -134,7 +138,7 @@ fn instructions(kind: ConsensusCallKind) -> String {
              - Use at most 5 numbered points."
         }
     };
-    format!("{own}\n{KEEP_PRIVATE}")
+    format!("{own}\n{SEND_STRAIGHT}\n{KEEP_PRIVATE}")
 }
 
 /// What a participant is asked: a first position, a follow-up or a check.
@@ -236,6 +240,11 @@ pub(crate) fn consensus_context_with(context: &str, label: &str, text: &str) -> 
 pub fn consensus_guidance(channel: Channel, body: &str) -> Option<String> {
     let ConsensusHead { round: RoundOf { routine, number: round, .. }, note } = ConsensusHead::of(body)?;
     let reply = format!("cf4 consensus reply --round {round} - <<'EOF'");
+    // A harness may cut what a tool gives back: the replies of a whole group can be longer than it lets through.
+    let read_all = format!(
+        "Check that you can read all replies. If your tool cut the text, save `cf4 consensus show {round}` to a \
+         temporary file and read it in parts."
+    );
     if routine {
         return Some(match (note, channel) {
             (ConsensusNote::Replies, _) => {
@@ -244,8 +253,8 @@ pub fn consensus_guidance(channel: Channel, body: &str) -> Option<String> {
                     Channel::Mcp => format!("by calling `consensus_close` with `round: {round}`"),
                 };
                 format!(
-                    "The user is not here: ask them nothing. Save your synthesis now {how}. That brings it to their \
-                     Inbox. If nothing is worth telling them, save exactly: {NOTHING_TO_REPORT}"
+                    "{read_all} The user is not here: ask them nothing. Save your synthesis now {how}. That brings \
+                     it to their Inbox. If nothing is worth telling them, save exactly: {NOTHING_TO_REPORT}"
                 )
             }
             (_, Channel::Cli) => format!("Reply with: {reply} … EOF."),
@@ -272,11 +281,15 @@ pub fn consensus_guidance(channel: Channel, body: &str) -> Option<String> {
         }
         (ConsensusNote::Replies, Channel::Cli) => {
             format!(
-                "Once the user has your synthesis, save it with: cf4 consensus close --round {round} - <<'EOF' … EOF."
+                "{read_all} Once the user has your synthesis, save it with: cf4 consensus close --round {round} - \
+                 <<'EOF' … EOF."
             )
         }
         (ConsensusNote::Replies, Channel::Mcp) => {
-            format!("Once the user has your synthesis, save it by calling `consensus_close` with `round: {round}`.")
+            format!(
+                "{read_all} Once the user has your synthesis, save it by calling `consensus_close` with `round: \
+                 {round}`."
+            )
         }
     })
 }
@@ -337,6 +350,7 @@ mod tests {
             let body = ask(kind);
             assert!(says.iter().all(|words| body.contains(words)), "{body}");
             assert!(body.contains("at most 5 numbered points") && body.contains("private and personal"), "{body}");
+            assert_eq!(body.matches(SEND_STRAIGHT).count(), 1, "{body}");
             assert!(body.contains("SQLite or files?") && !body.contains("Context:"), "{body}");
         }
         assert!(!ask(ConsensusCallKind::Verify).contains("strongest argument"));
@@ -372,6 +386,25 @@ mod tests {
         assert!(consensus_guidance(Channel::Mcp, &replies).unwrap().contains("`consensus_close`"));
     }
 
+    /// The replies of twelve Counsels can be longer than a harness lets through: whoever puts them together is
+    /// told how to read the rest before closing, and whoever is asked is not.
+    #[test]
+    fn the_coordinator_is_told_how_to_read_replies_its_tool_cut() {
+        let read_all =
+            "Check that you can read all replies. If your tool cut the text, save `cf4 consensus show 4` to \
+                        a temporary file and read it in parts. ";
+        for routine in [false, true] {
+            let round = RoundOf { routine, number: 4, version: 1 };
+            let replies = consensus_replies_body(round, "Store", &[], &[]);
+            let ask = consensus_ask_body(round, ConsensusCallKind::First, "Store", "SQLite or files?", "");
+            for channel in [Channel::Cli, Channel::Mcp] {
+                let told = consensus_guidance(channel, &replies).unwrap();
+                assert!(told.starts_with(read_all), "{told}");
+                assert!(!consensus_guidance(channel, &ask).unwrap().contains("consensus show"));
+            }
+        }
+    }
+
     /// Nobody is there as a routine runs: a Counsel is told to ask nothing and is offered no question
     /// to the user, and the Coordinator is told to close at once.
     #[test]
@@ -384,6 +417,7 @@ mod tests {
         assert!(again.contains("Check the claim yourself"), "{again}");
         for ask in [first, again] {
             assert!(ask.contains("no question tool and no plan mode"), "{ask}");
+            assert_eq!(ask.matches(SEND_STRAIGHT).count(), 1, "{ask}");
             for (channel, how) in
                 [(Channel::Cli, "cf4 consensus reply --round 4"), (Channel::Mcp, "`consensus_reply` with `round: 4`")]
             {

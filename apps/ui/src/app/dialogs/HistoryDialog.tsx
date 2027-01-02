@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { HistoryItemView } from "../../bindings/HistoryItemView";
 import type { MemberView } from "../../bindings/MemberView";
+import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { formatUtcTime } from "../boardMessages";
 import { SafeMarkdown } from "../markdown";
 import { Dialog } from "../parts";
-import { HIRED_AS_ADVISOR_TIP, hiredAs, roleName } from "../projectForms";
+import { HIRED_AS_ADVISOR_TIP, hiredAs, originThreadLabel, roleName } from "../projectForms";
 import { CopyToCounselDialog } from "./CopyToCounselDialog";
 
 const CURSOR_LIMIT = 120;
@@ -62,6 +63,7 @@ function formatHistoryExcerpt(selected: readonly HistoryItemView[], memberName: 
 
 function HistoryBlock({
   item,
+  origin,
   canCopy,
   selecting,
   selected,
@@ -69,6 +71,8 @@ function HistoryBlock({
   onCopySingle,
 }: {
   item: HistoryItemView;
+  /** The thread a conversation kept by a fork was held in, on its heading. */
+  origin: string | undefined;
   canCopy: boolean;
   selecting: boolean;
   selected: boolean;
@@ -85,6 +89,7 @@ function HistoryBlock({
           <span>{item.text}</span>
           {meta?.taskId ? <span className="history-notice-pill">{meta.taskId}</span> : null}
           {meta?.runsOn ? <span className="history-notice-pill">{meta.runsOn}</span> : null}
+          {origin ? <span className="history-notice-pill">before the fork, in {origin}</span> : null}
         </span>
       </div>
     );
@@ -203,12 +208,15 @@ function HistoryBlock({
 export function HistoryDialog({
   bridge,
   project,
+  projects = [],
   member,
   counsels,
   onClose,
 }: {
   bridge: Bridge;
   project: string;
+  /** Every project listed, archived ones too: a thread something came from is called as the sidebar calls it. */
+  projects?: readonly ProjectView[] | undefined;
   member: MemberView;
   /** Active Counsel seats on the board; enables explicit user-initiated copy to another Counsel (`ITCS-03`). */
   counsels?: MemberView[] | undefined;
@@ -552,6 +560,7 @@ export function HistoryDialog({
                 <HistoryBlock
                   key={item.id}
                   item={item}
+                  origin={item.meta?.originThread && originThreadLabel(projects, project, item.meta.originThread)}
                   canCopy={canCopy}
                   selecting={activeSelecting}
                   selected={selectedIds.has(item.id)}

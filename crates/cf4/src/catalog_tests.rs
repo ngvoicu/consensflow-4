@@ -351,6 +351,8 @@ fn cli_and_mcp_catalog_have_full_parity_for_every_operation() {
                 "spec",
                 "update",
                 "native-specs",
+                "--revision",
+                "4",
                 "--priority",
                 "low",
                 "--criterion",
@@ -362,6 +364,7 @@ fn cli_and_mcp_catalog_have_full_parity_for_every_operation() {
             ],
             json!({
                 "slug": "native-specs",
+                "revision": 4,
                 "priority": "low",
                 "criteria": [
                     { "seq": 1, "text": "Isolated per project and per folder" },
@@ -373,9 +376,20 @@ fn cli_and_mcp_catalog_have_full_parity_for_every_operation() {
         (
             "spec_update",
             MemberRole::Chief,
-            vec!["spec", "update", "native-specs", "--title", "Specs", "--milestone", "m1:Schema:done"],
+            vec![
+                "spec",
+                "update",
+                "native-specs",
+                "--revision",
+                "4",
+                "--title",
+                "Specs",
+                "--milestone",
+                "m1:Schema:done",
+            ],
             json!({
                 "slug": "native-specs",
+                "revision": 4,
                 "title": "Specs",
                 "milestones": [{ "id": "m1", "title": "Schema", "status": "done" }]
             }),
@@ -1030,6 +1044,8 @@ fn spec_tool_arguments_are_strict_and_never_echoed() {
         ("spec_update", json!({ "slug": "ok", "criteria": [{ "seq": 1, "text": "a" }, { "seq": 1, "text": CANARY }] })),
         ("spec_update", json!({ "slug": "ok", "criteria": [CANARY] })),
         ("spec_update", json!({ "slug": "ok", "recheck_seqs": [0] })),
+        ("spec_update", json!({ "slug": "ok", "title": "T", "revision": 0 })),
+        ("spec_update", json!({ "slug": "ok", "title": "T", "revision": CANARY })),
         ("spec_update", json!({ "slug": "ok", "recheck_seqs": [CANARY] })),
         ("spec_status", json!({ "slug": "ok", "status": CANARY })),
         ("spec_accept", json!({ "slug": "ok", "seq": -1 })),
@@ -1049,6 +1065,7 @@ fn spec_tool_arguments_are_strict_and_never_echoed() {
         ("spec_link", json!({ "slug": "ok" })),
         ("spec_link", json!({ "id": "T-1" })),
         ("spec_update", json!({ "slug": "ok" })),
+        ("spec_update", json!({ "slug": "ok", "title": "T" })),
     ] {
         assert_eq!(refused(name, args.clone()).code, CatalogError::MISSING_ARGUMENT, "{name} {args}");
     }
@@ -1058,7 +1075,7 @@ fn spec_tool_arguments_are_strict_and_never_echoed() {
         BoardCall::NativeSpecCriterionAccept { slug: "ok".to_owned(), seq: 3, accepted: true }
     );
     assert!(matches!(
-        call_for(MemberRole::Chief, "spec_update", &json!({ "slug": "ok", "milestones": [] })).unwrap(),
+        call_for(MemberRole::Chief, "spec_update", &json!({ "slug": "ok", "revision": 1, "milestones": [] })).unwrap(),
         BoardCall::NativeSpecUpdate { milestones: Some(list), criteria: None, .. } if list.is_empty()
     ));
 }

@@ -1,5 +1,5 @@
 //! Tests for single Architect / Advisor (A1 runtime pooling & grandfathering, `[OE-09]` immediate
-//! unblocked dispatch, retired `advisor` rejection) and 10-Counsel cap + isolation.
+//! unblocked dispatch, retired `advisor` rejection) and 12-Counsel cap + isolation.
 
 use super::*;
 use cf_ledger::GlobalRulesState;
@@ -256,15 +256,15 @@ fn oe09_legacy_advisor_work_dispatches_immediately_and_architect_rules_are_edite
 }
 
 #[test]
-fn ten_counsels_cap_and_full_sibling_isolation() {
+fn twelve_counsels_cap_and_full_sibling_isolation() {
     let demo = demo();
     let you = Caller::Person;
     let add = |n: usize| {
         let (name, pass) = (format!("c{n}"), format!("p-c{n}"));
         demo.board.member_add(&you, &demo.project, &name, MemberRole::Counsel, "pi", None, &[], &pass)
     };
-    let counsels: Vec<Member> = (1..=10).map(|n| add(n).unwrap()).collect();
-    assert_eq!(add(11).unwrap_err().code(), "slot-taken");
+    let counsels: Vec<Member> = (1..=12).map(|n| add(n).unwrap()).collect();
+    assert_eq!(add(13).unwrap_err().code(), "slot-taken");
 
     let notes: Vec<_> =
         counsels.iter().map(|counsel| demo.board.say(&you, &demo.project, &counsel.name, "Secret").unwrap()).collect();

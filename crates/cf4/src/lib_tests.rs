@@ -233,7 +233,7 @@ fn a_call_that_changes_the_board_carries_an_op_id_and_one_that_only_looks_does_n
         BoardCall::ProjectThreadStart { name: name(), description: None, fork: false, rules: None },
         BoardCall::ProjectRename { name: name(), workspace: false },
         BoardCall::ProjectDescribe { description: "Mine".to_owned() },
-        BoardCall::ProjectRemove,
+        BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
         BoardCall::RuleSetSave {
             id: None,
             expected_revision: None,
@@ -736,6 +736,7 @@ fn native_spec_calls() -> (Vec<BoardCall>, Vec<BoardCall>) {
         },
         BoardCall::NativeSpecUpdate {
             slug: s(),
+            expected_revision: 1,
             title: None,
             priority: None,
             objective: Some(s()),
@@ -799,12 +800,15 @@ fn a_specs_body_from_stdin_or_a_file_is_what_is_sent() {
         matches!(&created, BoardCall::NativeSpecCreate { body_md, .. } if body_md == "## Design\n\n```mermaid\ngraph TD; A-->B\n```"),
         "{created:?}"
     );
-    let updated = read(&["spec", "update", "native-specs", "--body", "-"], "Line one.\nLine two.\n").unwrap();
+    let updated =
+        read(&["spec", "update", "native-specs", "--revision", "1", "--body", "-"], "Line one.\nLine two.\n").unwrap();
     assert!(
         matches!(&updated, BoardCall::NativeSpecUpdate { body_md: Some(body), .. } if body == "Line one.\nLine two."),
         "{updated:?}"
     );
-    assert!(read(&["spec", "update", "native-specs", "--body", "-"], " \n").unwrap_err().contains("empty"));
+    assert!(read(&["spec", "update", "native-specs", "--revision", "1", "--body", "-"], " \n")
+        .unwrap_err()
+        .contains("empty"));
 }
 
 /// One call on `line`, failing the test rather than hanging it; a failure as its words.
@@ -1452,6 +1456,7 @@ fn the_boards_json_leaves_out_briefs_and_results_and_still_reads_as_a_reply() {
                 archived: false,
                 closed: false,
                 workspace: None,
+                store_id: None,
                 forked_from: None,
             },
             members: Vec::new(),
@@ -2276,6 +2281,7 @@ fn project_add_matrix_routes_lookup_refusals_and_atomic_start_without_writes() {
         archived: false,
         closed: false,
         workspace: None,
+        store_id: None,
         forked_from: None,
     };
     let req = || ProjectAddArgs {

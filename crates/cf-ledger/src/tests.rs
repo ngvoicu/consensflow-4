@@ -397,7 +397,7 @@ fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
 fn fresh_database_uses_the_current_schema_and_reopens_without_rewriting_rows() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("board.sqlite3");
-    assert_eq!(SCHEMA_VERSION, 54);
+    assert_eq!(SCHEMA_VERSION, 55);
     assert!(inspect_readonly(&path).is_err());
     assert!(!path.exists());
     let store = Ledger::open(&path).unwrap();
@@ -568,7 +568,7 @@ fn every_layout_from_46_gives_each_thread_a_copy_of_the_hosts_rules() {
         r#"{"v":1,"all":"Be brief.","roles":{"advisor":"Old adv.","architect":"Old arch.","worker":"Test it."}}"#;
     let raw =
         |store: &Ledger, sql: &str| -> Vec<Option<String>> { store.many(sql, [], |row| Ok(Ok(row.get(0)?))).unwrap() };
-    for from in 46..SCHEMA_VERSION {
+    for from in 46..54 {
         for rules in [None, Some(kept), Some(legacy), Some("not json")] {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("board.sqlite3");
@@ -1530,6 +1530,7 @@ fn layout_sql(layout: i64) -> &'static str {
         51 => include_str!("../tests/fixtures/layout-51.sql"),
         52 => include_str!("../tests/fixtures/layout-52.sql"),
         53 => include_str!("../tests/fixtures/layout-53.sql"),
+        54 => include_str!("../tests/fixtures/layout-54.sql"),
         _ => unreachable!("no fixture of layout {layout}"),
     }
 }
@@ -1584,8 +1585,35 @@ fn assert_upgraded_whole(conn: &Connection, before: &Rows, from: i64) {
         assert_eq!(project["workspace_id"], project["id"], "from {from}");
         assert_eq!(project["forked_from_id"], rusqlite::types::Value::Null, "from {from}");
     }
+    // Each project has a store of its own, with its memory and its specs; no id of one is a project's gone.
+    let stores = after.remove("project_stores").unwrap();
+    assert_eq!(stores.len(), after["projects"].len(), "from {from}");
+    for (store, project) in stores.iter().zip(&after["projects"]) {
+        assert_eq!((&store["id"], &project["store_id"]), (&project["id"], &project["id"]), "from {from}");
+    }
+    for entry in &after["project_memory"] {
+        assert_eq!(
+            (&entry["store_id"], &entry["origin_thread"]),
+            (&entry["project_id"], &rusqlite::types::Value::Null)
+        );
+    }
+    for spec in after.get_mut("project_specs").unwrap() {
+        let store = spec.remove("store_id").unwrap();
+        assert_eq!(spec.insert("project_id".to_owned(), store), None, "from {from}");
+        assert_eq!(spec["revision"], rusqlite::types::Value::Integer(1), "from {from}");
+    }
+    for one in &after["earlier_conversations"] {
+        assert_eq!(
+            (&one["frozen"], &one["origin_thread"]),
+            (&rusqlite::types::Value::Integer(0), &rusqlite::types::Value::Null)
+        );
+    }
     // Copying nothing into a new table gives it a counter at 0: no id was given out.
     let counters = after.get_mut("sqlite_sequence").unwrap();
+    counters.retain(|counter| counter["name"] != saved("project_stores"));
+    let by_name = |rows: &mut Vec<BTreeMap<String, _>>| rows.sort_by_key(|row| format!("{:?}", row["name"]));
+    by_name(counters);
+    by_name(before.get_mut("sqlite_sequence").unwrap());
     counters.retain(|counter| counter["seq"] != rusqlite::types::Value::Integer(0));
     for (table, rows) in &mut after {
         let were = before.get(table).map(Vec::as_slice).unwrap_or_default();
@@ -1720,6 +1748,7 @@ fn a_deleted_task_is_named_by_its_history_alone() {
         ended_at_ms: 6,
         cut: false,
         task_id: Some(task.id),
+        origin_thread: None,
     };
     ledger.earlier_conversation_add(worker.id, &conversation).unwrap();
     let history = ledger.history_of(project.id).unwrap();
@@ -2325,11 +2354,19 @@ fn removing_a_project_and_deleting_a_task_scan_no_table_and_build_no_autoindex()
     assert_eq!(foreign_keys, 1, "foreign keys must be on for this check");
     // Every statement `Ledger::project_remove` runs, verbatim, plus a single task delete.
     let statements = [
-        "DELETE FROM project_specs WHERE project_id = ?1",
+        "UPDATE project_memory SET source_cancelled = 1
+                 WHERE source_task_id IN (SELECT id FROM tasks WHERE project_id = ?1 AND state = 'cancelled')",
+        "INSERT OR IGNORE INTO spec_memory_links (spec_id, memory_id)
+                 SELECT l.spec_id, m.id
+                 FROM tasks AS t
+                 JOIN spec_task_links AS l ON l.task_id = t.id
+                 JOIN project_memory AS m ON m.source_task_id = t.id
+                 WHERE t.project_id = ?1 AND m.source_cancelled = 0",
+        "UPDATE project_memory SET origin_thread = (SELECT name FROM projects WHERE id = ?1)
+                 WHERE project_id = ?1",
+        "DELETE FROM project_stores WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE store_id = ?1)",
         "DELETE FROM project_routines WHERE project_id = ?1",
         "DELETE FROM consensus_rounds WHERE project_id = ?1",
-        "UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1",
-        "DELETE FROM project_memory WHERE project_id = ?1",
         "UPDATE messages SET reply_to = NULL WHERE project_id = ?1",
         "DELETE FROM messages WHERE project_id = ?1",
         "DELETE FROM earlier_conversations WHERE member_id IN (SELECT id FROM members WHERE project_id = ?1)",
@@ -2719,8 +2756,7 @@ fn a_save_of_a_threads_rules_keeps_what_this_build_does_not_know_of_them() {
 fn a_threads_rules_are_its_own_and_outlive_the_thread_they_were_copied_from() {
     let ledger = Ledger::in_memory().unwrap();
     let source = ledger.project_add("shop", "Shop", "/work/shop", 1).unwrap();
-    let fork =
-        ledger.project_add_in_workspace(source.workspace_id, Some(source.id), "shop-fork", "Fork", &source.dir, 2);
+    let fork = ledger.project_thread_add(source.id, true, "shop-fork", "Fork", 2);
     let fork = fork.unwrap();
     let none = ledger.project_rules_state(source.id).unwrap();
     assert!(none.rules.is_empty() && none.revision().is_none());
@@ -4638,9 +4674,9 @@ fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_n
         .conn()
         .execute(
             "INSERT INTO project_memory (
-                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis
-             ) VALUES (?1, 2, ?2, 'chief', 'chief', 30, 'save', 'task', ?3, 'finding', 'risk', 'bad src', 'unknown', 'reported')",
+             ) VALUES (?1, ?1, 2, ?2, 'chief', 'chief', 30, 'save', 'task', ?3, 'finding', 'risk', 'bad src', 'unknown', 'reported')",
             params![a.id, m_a.id, t_b.id],
         )
         .unwrap();
@@ -4648,9 +4684,9 @@ fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_n
         .conn()
         .execute(
             "INSERT INTO project_memory (
-                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis
-             ) VALUES (?1, 3, ?2, 'chief', 'chief', 31, 'save', 'project', NULL, 'finding', 'risk', 'bad author', 'unknown', 'reported')",
+             ) VALUES (?1, ?1, 3, ?2, 'chief', 'chief', 31, 'save', 'project', NULL, 'finding', 'risk', 'bad author', 'unknown', 'reported')",
             params![a.id, m_b.id],
         )
         .unwrap();
@@ -4658,9 +4694,9 @@ fn memory_read_side_guards_suppress_cross_project_edges_while_keeping_detached_n
         .conn()
         .execute(
             "INSERT INTO project_memory (
-                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis, supersedes_id
-             ) VALUES (?1, 4, ?2, 'chief', 'chief', 32, 'save', 'project', NULL, 'finding', 'risk', 'bad sup', 'unknown', 'reported', ?3)",
+             ) VALUES (?1, ?1, 4, ?2, 'chief', 'chief', 32, 'save', 'project', NULL, 'finding', 'risk', 'bad sup', 'unknown', 'reported', ?3)",
             params![a.id, m_a.id, mem_b.id],
         )
         .unwrap();
@@ -4689,21 +4725,27 @@ fn project_memory_check_rejects_null_attempt_and_verdict() {
 
     let bad_attempt = store.conn().execute(
             "INSERT INTO project_memory (
-                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
-             ) VALUES (?1, 1, NULL, 'you', 'person', 11, 'save', 'project', NULL, 'attempt', 'change', 'x', 'unknown', 'reported', NULL, NULL)",
+             ) VALUES (?1, ?1, 1, NULL, 'you', 'person', 11, 'save', 'project', NULL, 'attempt', 'change', 'x', 'unknown', 'reported', NULL, NULL)",
             [p.id],
         );
-    assert!(bad_attempt.is_err(), "kind='attempt' with attempt=NULL must fail SQLite CHECK");
+    assert!(
+        bad_attempt.unwrap_err().to_string().contains("CHECK constraint failed: (kind"),
+        "kind='attempt' with attempt=NULL must fail SQLite CHECK"
+    );
 
     let bad_verdict = store.conn().execute(
             "INSERT INTO project_memory (
-                project_id, seq, author_id, author_name, author_role, created_at_ms,
+                store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                 origin, scope, source_task_id, kind, topic, summary, limitation, basis, attempt, verdict
-             ) VALUES (?1, 2, NULL, 'you', 'person', 12, 'save', 'project', NULL, 'verification', 'test', 'x', 'unknown', 'reported', NULL, NULL)",
+             ) VALUES (?1, ?1, 2, NULL, 'you', 'person', 12, 'save', 'project', NULL, 'verification', 'test', 'x', 'unknown', 'reported', NULL, NULL)",
             [p.id],
         );
-    assert!(bad_verdict.is_err(), "kind='verification' with verdict=NULL must fail SQLite CHECK");
+    assert!(
+        bad_verdict.unwrap_err().to_string().contains("CHECK constraint failed: (kind"),
+        "kind='verification' with verdict=NULL must fail SQLite CHECK"
+    );
 }
 
 #[test]
@@ -5355,7 +5397,8 @@ fn t1549_neutral_spec_queries_never_read_unlinked_or_non_allowlisted_columns() {
 fn memory_keeps_cancellation_and_supersession_and_requires_complete_withdrawal_metadata() {
     let store = Ledger::in_memory().unwrap();
     store.conn().execute_batch(
-            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'alpha', 'Alpha', '/tmp/a', 100);
+            "INSERT INTO project_stores (id) VALUES (1);
+             INSERT INTO projects (id, slug, name, dir, created_at_ms, store_id) VALUES (1, 'alpha', 'Alpha', '/tmp/a', 100, 1);
              INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms)
              VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-w1', 101);
              INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, blind)
@@ -5363,13 +5406,13 @@ fn memory_keeps_cancellation_and_supersession_and_requires_complete_withdrawal_m
                (10, 1, 'Cancelled task', 'Aborted', 'working', 1, 110, 111, 0),
                (11, 1, 'Finished task', 'Done', 'finished', 1, 112, 113, 0);
              INSERT INTO project_memory (
-               id, project_id, seq, author_id, author_name, author_role, created_at_ms,
+               id, store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                origin, scope, source_task_id, kind, topic, summary, limitation, basis,
                task_outcome, attempt, verdict, supersedes_id
              ) VALUES
-               (1, 1, 1, 1, 'w1', 'worker', 120, 'save', 'task', 10, 'finding', 'risk', 'From cancelled task.', 'unknown', 'observed', NULL, NULL, NULL, NULL),
-               (2, 1, 2, 1, 'w1', 'worker', 121, 'finish', 'task', 11, 'decision', 'choice', 'From finished task.', 'none_stated', 'observed', 'success', NULL, NULL, NULL),
-               (3, 1, 3, NULL, 'you', 'person', 122, 'save', 'project', NULL, 'decision', 'requirement', 'Project rule.', 'none_stated', 'observed', NULL, NULL, NULL, 2);",
+               (1, 1, 1, 1, 1, 'w1', 'worker', 120, 'save', 'task', 10, 'finding', 'risk', 'From cancelled task.', 'unknown', 'observed', NULL, NULL, NULL, NULL),
+               (2, 1, 1, 2, 1, 'w1', 'worker', 121, 'finish', 'task', 11, 'decision', 'choice', 'From finished task.', 'none_stated', 'observed', 'success', NULL, NULL, NULL),
+               (3, 1, 1, 3, NULL, 'you', 'person', 122, 'save', 'project', NULL, 'decision', 'requirement', 'Project rule.', 'none_stated', 'observed', NULL, NULL, NULL, 2);",
         )
         .unwrap();
     store.task_set_state(10, TaskState::Cancelled, 123).unwrap();
@@ -5574,10 +5617,7 @@ fn counsel_memory_is_searchable_and_linkable_but_never_automatic_even_after_a_fo
     // Neither a new role for the same member nor a detached author changes the published role.
     store.member_set_roles(counsel.author_id.unwrap(), &[MemberRole::Worker]).unwrap();
     check(project);
-    let fork = store.project_add("two", "Two", "/one", 5).unwrap().id;
-    store.memory_clone_project(project, fork).unwrap();
-    check(fork);
-    assert_eq!(store.memory_get_by_seq(fork, coordinator.seq).unwrap().unwrap().author_id, None);
+    check(store.project_thread_add(project, false, "two", "Two", 5).unwrap().id);
 
     let spec = store
         .spec_create(&NewProjectSpec {
@@ -5818,11 +5858,11 @@ fn project_memory_ids_are_never_reused_after_project_deletion_and_reopen() {
         store.project_add("p2", "P2", "/tmp/p2", 101).unwrap();
         store.conn().execute_batch(
             "INSERT INTO project_memory (
-               project_id, seq, author_id, author_name, author_role, created_at_ms,
+               store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                origin, scope, source_task_id, kind, topic, summary, limitation, basis
              ) VALUES
-               (1, 1, NULL, 'you', 'person', 110, 'save', 'project', NULL, 'finding', 'risk', 'P1 note', 'unknown', 'observed'),
-               (2, 1, NULL, 'you', 'person', 111, 'save', 'project', NULL, 'finding', 'risk', 'P2 note', 'unknown', 'observed');",
+               (1, 1, 1, NULL, 'you', 'person', 110, 'save', 'project', NULL, 'finding', 'risk', 'P1 note', 'unknown', 'observed'),
+               (2, 2, 1, NULL, 'you', 'person', 111, 'save', 'project', NULL, 'finding', 'risk', 'P2 note', 'unknown', 'observed');",
         )
         .unwrap();
         store
@@ -7605,8 +7645,9 @@ fn a_project_has_a_workspace_of_its_name_which_threads_join_and_the_last_one_tak
     assert_eq!((main_after_ws.workspace_name.as_str(), main_after_ws.name.as_str()), ("Site", "Custom"));
     assert_eq!((workspaces()[1].1.as_str(), said(main.id).as_str()), ("Site", "Site / Custom"));
 
-    let thread =
-        |slug, name, source| store.project_add_in_workspace(main.workspace_id, source, slug, name, "/work", 3).unwrap();
+    let thread = |slug, name, source: Option<i64>| {
+        store.project_thread_add(source.unwrap_or(main.id), source.is_some(), slug, name, 3).unwrap()
+    };
     let untouched = thread("site-main", "Site", None);
     let billing = thread("site-billing", "Billing", None);
     let fork = thread("site-fork", "Fork", Some(billing.id));
@@ -7641,7 +7682,7 @@ fn a_project_has_a_workspace_of_its_name_which_threads_join_and_the_last_one_tak
     assert_eq!(said(fork.id), "Shop / Alone");
     store.project_remove(fork.id).unwrap();
     assert_eq!(workspaces(), [(other.workspace_id, "Other".to_owned())]);
-    assert!(store.project_add_in_workspace(main.workspace_id, None, "late", "Late", "/work", 4).is_err());
+    assert!(store.project_thread_add(main.id, false, "late", "Late", 4).is_err());
 
     // A sole untouched thread whose name still matches its workspace name updates with workspace_rename.
     assert_eq!(store.workspace_rename(other.workspace_id, "Renamed").unwrap(), [other.id]);
@@ -7751,12 +7792,9 @@ fn a_forked_thread(store: &Ledger) -> (Project, Project) {
     store.routine_run_add(&a_run(by_hand.id, None, None), 7).unwrap();
     store.member_leave(c2, 8).unwrap();
 
-    let fork =
-        store.project_add_in_workspace(source.workspace_id, Some(source.id), "app-fork", "Fork", "/work", 40).unwrap();
+    let fork = store.project_thread_add(source.id, true, "app-fork", "Fork", 40).unwrap();
     let members =
         HashMap::from([(w1, hire(fork.id, "w1", MemberRole::Worker)), (c1, hire(fork.id, "c1", MemberRole::Counsel))]);
-    store.memory_clone_project(source.id, fork.id).unwrap();
-    store.specs_clone_project(source.id, fork.id).unwrap();
     store.routines_clone_project(source.id, fork.id, &members, 41).unwrap();
     (source, fork)
 }
@@ -7764,11 +7802,10 @@ fn a_forked_thread(store: &Ledger) -> (Project, Project) {
 /// The memory of a project as it reads, without the ids, authors and tasks that are the thread's own.
 fn memory_read(store: &Ledger, project_id: i64) -> Vec<MemoryRecord> {
     let own = |record: MemoryRecord| MemoryRecord {
-        id: 0,
-        project_id: 0,
+        project_id: None,
+        thread: String::new(),
         author_id: None,
         source_task_id: None,
-        supersedes_id: None,
         ..record
     };
     store.memory_list_project(project_id).unwrap().into_iter().map(own).collect()
@@ -7782,7 +7819,7 @@ fn specs_read(store: &Ledger, project_id: i64) -> Vec<(ProjectSpec, Vec<SpecCrit
             let criteria = store.spec_criteria_list(project_id, spec.id).unwrap().into_iter();
             let shown = store.spec_current_memory(project_id, spec.id).unwrap();
             (
-                ProjectSpec { id: 0, project_id: 0, ..spec },
+                spec.clone(),
                 criteria.map(|criterion| SpecCriterion { id: 0, spec_id: 0, ..criterion }).collect(),
                 shown.iter().map(|entry| entry.record.seq).collect(),
             )
@@ -7791,39 +7828,88 @@ fn specs_read(store: &Ledger, project_id: i64) -> Vec<(ProjectSpec, Vec<SpecCrit
 }
 
 #[test]
-fn a_fork_reads_the_memory_and_specs_its_source_does_under_the_same_numbers() {
+fn the_threads_of_a_store_read_and_write_the_same_memory_and_specs() {
     let store = Ledger::in_memory().unwrap();
     let (source, fork) = a_forked_thread(&store);
-    let memory = memory_read(&store, fork.id);
-    assert_eq!(memory, memory_read(&store, source.id));
-    let mut numbers: Vec<_> = memory.iter().map(|record| record.seq).collect();
-    numbers.sort_unstable();
-    assert_eq!(numbers, [2, 3, 4, 5, 6, 7, 8, 9]);
-    let entry = |seq| store.memory_get_by_seq(fork.id, seq).unwrap().unwrap();
-    assert_eq!((entry(2).superseded_by_seq, entry(3).supersedes_seq), (Some(3), Some(2)));
-    assert_eq!(entry(3).supersedes_id, Some(entry(2).id), "the fork's own M-2");
-    assert_eq!([5, 6, 8].map(|seq| entry(seq).source_task_cancelled), [true, true, false]);
-    assert_eq!(entry(7).withdrawn_by_name.as_deref(), Some("chief"));
-    let current = |id| store.memory_current_for_project(id, 20).unwrap().iter().map(|m| m.seq).collect::<Vec<_>>();
-    assert_eq!(current(fork.id), current(source.id));
-
-    let specs = specs_read(&store, fork.id);
-    assert_eq!(specs, specs_read(&store, source.id));
-    let (store_spec, criteria, shown) = specs.iter().find(|(spec, ..)| spec.slug == "store").unwrap();
-    assert_eq!((store_spec.body_md.as_str(), criteria[0].accepted, criteria[1].accepted), ("# Body", true, false));
-    // What its tasks' memory was is linked by hand, once; that of a cancelled task never shows.
-    assert_eq!(*shown, [3, 4, 8]);
-    let id = store.spec_get_by_slug(fork.id, "store").unwrap().unwrap().id;
-    let links = store.spec_current_memory(fork.id, id).unwrap();
-    assert!(links.iter().all(|entry| entry.explicit_link && entry.via_task_id.is_none()), "{links:?}");
-    assert!(store.spec_task_ids(fork.id, id).unwrap().is_empty());
-    assert!(!store.spec_memory_seqs(fork.id, id).unwrap().contains(&5));
-
-    // A second copy into it is refused whole.
-    let rows = rows_of(&store.conn());
-    assert!(store.memory_clone_project(source.id, fork.id).is_err());
-    assert!(store.specs_clone_project(source.id, fork.id).is_err());
-    assert_eq!(rows_of(&store.conn()), rows);
+    let stranger = store.project_add("stranger", "Stranger", "/work", 50).unwrap();
+    assert_eq!(store.memory_list_project(fork.id).unwrap(), store.memory_list_project(source.id).unwrap());
+    assert_eq!(specs_read(&store, fork.id), specs_read(&store, source.id));
+    assert!(
+        store.memory_list_project(stranger.id).unwrap().is_empty()
+            && store.specs_list(stranger.id, None).unwrap().is_empty()
+    );
+    // Each comes first in what its own thread is given without asking.
+    let record = |project_id, supersedes_id| {
+        store
+            .memory_add(&NewMemoryRecord {
+                project_id,
+                author_id: None,
+                author_name: "you",
+                author_role: "person",
+                created_at_ms: 60,
+                origin: cf_proto::MemoryOrigin::Save,
+                scope: cf_proto::MemoryScope::Project,
+                source_task_id: None,
+                kind: cf_proto::MemoryKind::Decision,
+                topic: cf_proto::MemoryTopic::Choice,
+                summary: Some("Said since"),
+                limitation: cf_proto::MemoryLimitation::Partial,
+                basis: cf_proto::MemoryBasis::Observed,
+                task_outcome: None,
+                attempt: None,
+                verdict: None,
+                supersedes_id,
+            })
+            .unwrap()
+    };
+    let (ours, theirs) = (record(source.id, None), record(fork.id, None));
+    assert_eq!((ours.seq, theirs.seq, ours.thread.as_str(), theirs.thread.as_str()), (10, 11, "App", "Fork"));
+    let task = |project| store.task_add(project, "Work", "", 61).unwrap().id;
+    for (project, all, beside_a_spec) in [(source.id, [10, 4], [10, 11]), (fork.id, [11, 10], [11, 10])] {
+        let seqs = |rows: Vec<MemoryRecord>| rows.iter().map(|row| row.seq).take(2).collect::<Vec<_>>();
+        assert_eq!(seqs(store.memory_current_for_project(project, 20).unwrap()), all);
+        assert_eq!(seqs(store.task_context_memory(project, task(project), true).unwrap()), beside_a_spec);
+    }
+    // A sibling's entry is replaced and withdrawn from here; a task is linked from its own thread alone.
+    let replaced = record(source.id, Some(theirs.id));
+    assert_eq!(store.memory_get_by_seq(fork.id, 11).unwrap().unwrap().superseded_by_seq, Some(replaced.seq));
+    store.memory_withdraw(fork.id, replaced.id, 62, "chief", "chief").unwrap();
+    let spec = store.spec_get_by_slug(fork.id, "resting").unwrap().unwrap();
+    let of_fork = task(fork.id);
+    assert!(store.spec_link_task(source.id, spec.id, of_fork).is_err());
+    assert!(store.spec_link_task(fork.id, spec.id, of_fork).unwrap());
+    assert!(!store.spec_unlink_task(source.id, spec.id, of_fork).unwrap());
+    assert_eq!(
+        (store.spec_task_ids(source.id, spec.id).unwrap(), store.spec_task_ids(fork.id, spec.id).unwrap()),
+        (vec![], vec![of_fork])
+    );
+    assert_eq!(store.project_paused_spec_tasks(source.id).unwrap().len(), 0);
+    assert_eq!(store.project_task_blocked_by_paused_spec(fork.id, of_fork).unwrap(), ["resting"]);
+    assert!(store.spec_link_task(stranger.id, spec.id, task(stranger.id)).is_err());
+    // An update counts, a status and an acceptance do not.
+    let updated = store
+        .spec_update(fork.id, spec.id, &UpdateProjectSpec { title: Some("Rest"), now_ms: 63, ..Default::default() })
+        .unwrap()
+        .unwrap();
+    assert_eq!((spec.revision, updated.revision), (1, 2));
+    store.spec_set_status(source.id, spec.id, cf_proto::NativeSpecStatus::Active, 64).unwrap();
+    store.spec_criterion_set_accepted(source.id, spec.id, 1, true, Some("chief"), 65).unwrap();
+    assert_eq!(store.spec_get(fork.id, spec.id).unwrap().unwrap().revision, 2);
+    // Who shares them, each itself first, and what is still open of a spec in the others. An archived thread
+    // is in neither.
+    let threads = |of: i64| store.threads_of_store(of).unwrap().iter().map(|one| one.id).collect::<Vec<_>>();
+    assert_eq!((threads(source.id), threads(fork.id)), (vec![source.id, fork.id], vec![fork.id, source.id]));
+    assert_eq!(threads(stranger.id), [stranger.id]);
+    let elsewhere =
+        || [source.id, fork.id, stranger.id].map(|of| store.spec_open_tasks_elsewhere(of, spec.id).unwrap());
+    assert_eq!(elsewhere(), [1, 0, 0]);
+    store.project_set_archived(fork.id, Some(66)).unwrap();
+    assert_eq!((threads(source.id), elsewhere()), (vec![source.id], [0, 0, 0]));
+    // Archived, it keeps the store all the same: what they share goes with the last of both.
+    let keeps = |of: i64| store.store_has_other_threads(of).unwrap();
+    assert_eq!([source.id, fork.id, stranger.id].map(keeps), [true, true, false]);
+    store.project_remove(source.id).unwrap();
+    assert!(!keeps(fork.id));
 }
 
 #[test]
@@ -7846,41 +7932,41 @@ fn a_forks_routines_are_off_and_ask_the_members_it_has() {
     assert_eq!(scheduled.iter().map(|routine| routine.project_id).collect::<Vec<_>>(), [source.id]);
 }
 
-/// No row of a thread names one of another, but for what it was forked from: so its source can be
-/// removed, and nothing of the fork goes with it.
+/// A thread goes with its tasks and team, and the others of its store read its memory and specs on as they
+/// did: who wrote each entry, and in which thread; nothing of a cancelled task; and under a spec all that was
+/// shown there. The last one takes them with it.
 #[test]
-fn removing_the_source_leaves_its_fork_whole() {
+fn a_thread_removed_leaves_its_memory_and_specs_to_the_others_of_its_store() {
     let store = Ledger::in_memory().unwrap();
     let (source, fork) = a_forked_thread(&store);
     let read = || (memory_read(&store, fork.id), specs_read(&store, fork.id), store.routines(fork.id).unwrap());
     let before = read();
     assert_eq!((before.0.len(), before.1.len(), before.2.len()), (8, 2, 3));
-    for crossing in [
-        "SELECT 1 FROM project_memory AS m JOIN members AS other ON other.id = m.author_id
-         WHERE other.project_id != m.project_id",
-        "SELECT 1 FROM project_memory AS m JOIN tasks AS other ON other.id = m.source_task_id
-         WHERE other.project_id != m.project_id",
-        "SELECT 1 FROM project_memory AS m JOIN project_memory AS other ON other.id = m.supersedes_id
-         WHERE other.project_id != m.project_id",
-        "SELECT 1 FROM spec_memory_links AS l JOIN project_specs AS s ON s.id = l.spec_id
-         JOIN project_memory AS other ON other.id = l.memory_id WHERE other.project_id != s.project_id",
-        "SELECT 1 FROM spec_task_links AS l JOIN project_specs AS s ON s.id = l.spec_id
-         JOIN tasks AS other ON other.id = l.task_id WHERE other.project_id != s.project_id",
-        "SELECT 1 FROM project_routine_members AS asked JOIN project_routines AS r ON r.id = asked.routine_id
-         JOIN members AS other ON other.id = asked.member_id WHERE other.project_id != r.project_id",
-    ] {
-        assert!(!store.conn().prepare(crossing).unwrap().exists([]).unwrap(), "{crossing}");
-    }
+    assert_eq!(before.1.iter().find(|(spec, ..)| spec.slug == "store").unwrap().2, [3, 4, 8]);
+    assert!(store.exec("DELETE FROM projects WHERE id = ?1", [source.id]).is_err(), "named by what is in it");
 
     store.project_remove(source.id).unwrap();
     assert_eq!(read(), before);
+    let left = store.memory_list_project(fork.id).unwrap();
+    assert!(left
+        .iter()
+        .all(|m| m.thread == "App" && (m.project_id, m.author_id, m.source_task_id) == (None, None, None)));
     assert_eq!(store.project(fork.id).unwrap(), Some(Project { forked_from: None, ..fork.clone() }));
     assert!(!store.conn().prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
-
+    // The next thread is given the id of the one removed, and nothing of it.
+    store.exec("DELETE FROM project_routines WHERE project_id = ?1", [fork.id]).unwrap();
     store.project_remove(fork.id).unwrap();
     let left = rows_of(&store.conn());
-    assert_eq!(["projects", "workspaces", "project_memory", "project_specs"].map(|table| left[table].len()), [1; 4]);
+    assert_eq!(
+        ["projects", "workspaces", "project_stores", "project_memory", "project_specs"].map(|table| left[table].len()),
+        [1; 5]
+    );
     assert!(left["project_routines"].is_empty() && left["members"].is_empty());
+    let next = store.project_add("next", "Next", "/work", 70).unwrap();
+    assert_eq!(next.id, source.id);
+    assert!(
+        store.memory_list_project(next.id).unwrap().is_empty() && store.specs_list(next.id, None).unwrap().is_empty()
+    );
 }
 
 #[test]
@@ -7905,4 +7991,78 @@ fn a_switch_replaces_the_unread_hand_over_of_a_switch_and_leaves_that_of_a_fork(
     store.handovers_supersede(chief).unwrap();
     assert_eq!(store.unread_for_member(chief).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [of_a_fork]);
     assert!(store.message(of_a_switch).unwrap().unwrap().withheld.is_some());
+}
+
+/// A conversation its harness had not named yet names none, and hides none of the others.
+#[test]
+fn a_nameless_conversation_hides_no_known_name() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("p", "P", "/work/p", 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "p-chief"), 2).unwrap();
+    ledger.conversation_set(chief.id, None, "codex", "live", 3).unwrap();
+    ledger
+        .conn()
+        .execute(
+            "INSERT INTO earlier_conversations (member_id, harness, name, ended_at_ms) VALUES (?1, 'codex', NULL, 4)",
+            [chief.id],
+        )
+        .unwrap();
+    assert_eq!(ledger.known_conversation_names("codex").unwrap(), ["live".to_owned()].into());
+}
+
+/// What a fork keeps of its source's conversations: told as any other, by a name no harness is asked for, and
+/// whole once the source is gone.
+#[test]
+fn a_frozen_conversation_is_told_and_never_looked_for() {
+    let ledger = Ledger::in_memory().unwrap();
+    ledger.project_add("decoy", "Decoy", "/work/d", 1).unwrap();
+    let source = ledger.project_add("p", "P", "/work/p", 1).unwrap();
+    let fork = ledger.project_thread_add(source.id, true, "p-fork", "Fork", 9).unwrap();
+    assert_eq!((fork.store_id, fork.store_id == fork.id), (source.store_id, false));
+    let of = |project: i64| {
+        ledger.member_add(&member(project, "chief", MemberRole::Chief, &format!("p-{project}")), 2).unwrap()
+    };
+    let (was, now) = (of(source.id), of(fork.id));
+    let line = |who, text: &str, at_ms| SaidLine { id: 0, who, text: text.to_owned(), at_ms: Some(at_ms) };
+    let lines =
+        [line(Sayer::Person, "Ship it?", 3), line(Sayer::Agent, "Shipped.", 4), line(Sayer::Chief, "And now?", 5)];
+    let copy = |member_id, conversation| {
+        let copy =
+            SaidCopy { member_id, harness: "pi", conversation, lines: Some(&lines), from_start: true, missing: None };
+        ledger.said_copy(&copy, 9).unwrap()
+    };
+    ledger.conversation_set(was.id, None, "pi", "live-of-source", 3).unwrap();
+    ledger.conversation_set(now.id, None, "pi", "live-of-fork", 9).unwrap();
+    let kept = EarlierConversation {
+        harness: "pi".to_owned(),
+        name: Some("fork:3:1".to_owned()),
+        model: Some("Model One".to_owned()),
+        effort: None,
+        began_at_ms: Some(3),
+        ended_at_ms: 9,
+        cut: false,
+        task_id: None,
+        origin_thread: Some("P".to_owned()),
+    };
+    ledger.earlier_conversation_add(now.id, &kept).unwrap();
+    assert_eq!((copy(now.id, "fork:3:1"), copy(now.id, "live-of-fork"), copy(was.id, "live-of-source")), (3, 3, 3));
+    type Told = Vec<(String, bool, Vec<(Sayer, String)>)>;
+    let told = |member_id| -> Told {
+        let said = ledger.said_of(member_id).unwrap();
+        said.into_iter()
+            .map(|one| {
+                (one.conversation, one.frozen, one.lines.into_iter().map(|line| (line.who, line.text)).collect())
+            })
+            .collect()
+    };
+    let words: Vec<(Sayer, String)> = lines.iter().map(|line| (line.who, line.text.clone())).collect();
+    let of_fork = [("fork:3:1".to_owned(), true, words.clone()), ("live-of-fork".to_owned(), false, words.clone())];
+    assert_eq!(told(now.id), of_fork);
+    assert_eq!(told(was.id), [("live-of-source".to_owned(), false, words)]);
+    let names = ledger.known_conversation_names("pi").unwrap();
+    assert_eq!(names, ["live-of-source".to_owned(), "live-of-fork".to_owned()].into());
+    ledger.project_remove(source.id).unwrap();
+    assert_eq!(told(now.id), of_fork);
+    assert_eq!(ledger.history_earlier_conversations(now.id).unwrap(), [kept]);
+    assert_eq!(ledger.project(fork.id).unwrap().unwrap().forked_from, None);
 }

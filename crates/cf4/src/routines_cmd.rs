@@ -25,13 +25,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             &[][..],
         ),
         "routine_draft" => (
-            "Draft a routine: a prompt that one to ten Counsels are sent on chosen weekdays at fixed times. It is \
+            "Draft a routine: a prompt that one to twelve Counsels are sent on chosen weekdays at fixed times. It is \
              always saved off and comes to the user's Inbox: only the user turns it on. Leave out days, times and \
              timezone, all three, for one on demand: it runs only when the user presses Run now.",
             json!({
                 "name": text("A short name, in one line"),
                 "prompt": text("What the Counsels are asked each time, complete in itself"),
-                "members": list(json!({ "type": "string" }), "Names of the one to ten Counsels it asks, never the Consensus Coordinator"),
+                "members": list(json!({ "type": "string" }), "Names of the one to twelve Counsels it asks, never the Consensus Coordinator"),
                 "days": {
                     "type": "array",
                     "minItems": 1,

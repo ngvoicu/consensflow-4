@@ -87,6 +87,7 @@ fn a_project_list_says_how_projects_that_share_a_folder_are_told_apart() {
         archived: false,
         closed: false,
         workspace: None,
+        store_id: None,
         forked_from: None,
     };
     let apart = reply(&BoardReply::Projects {
@@ -356,6 +357,7 @@ fn a_counsels_draft_says_how_it_is_revised_and_the_board_how_it_is_approved() {
             archived: false,
             closed: false,
             workspace: None,
+            store_id: None,
             forked_from: None,
         },
         members: Vec::new(),
@@ -684,6 +686,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             archived: false,
             closed: false,
             workspace: None,
+            store_id: None,
             forked_from: None,
         },
         members: vec![
@@ -749,6 +752,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             archived: false,
             closed: false,
             workspace: None,
+            store_id: None,
             forked_from: None,
         },
         members: vec![free_w, paused_w, cool_w],
@@ -816,6 +820,7 @@ fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
             archived: false,
             closed: false,
             workspace: None,
+            store_id: None,
             forked_from: None,
         },
         members: vec![w1],
@@ -1102,6 +1107,7 @@ fn a_board() -> BoardView {
             archived: false,
             closed: false,
             workspace: None,
+            store_id: None,
             forked_from: None,
         },
         members: vec![a_member("chief", MemberRole::Chief), a_member("w1", MemberRole::Worker)],
@@ -1819,6 +1825,8 @@ fn a_spec_change_is_two_lines_and_only_a_get_shows_the_spec_whole() {
         priority: NativeSpecPriority::Low,
         objective: "OBJECTIVE".to_owned(),
         body_md: "BODY_MD of many kilobytes".to_owned(),
+        revision: 1,
+        tasks_elsewhere: 0,
         milestones: Vec::new(),
         criteria: Vec::new(),
         linked_tasks: Vec::new(),
@@ -1833,6 +1841,7 @@ fn a_spec_change_is_two_lines_and_only_a_get_shows_the_spec_whole() {
     let changes = [
         BoardCall::NativeSpecUpdate {
             slug: slug(),
+            expected_revision: 1,
             title: None,
             priority: None,
             objective: Some("OBJECTIVE".to_owned()),
@@ -1855,8 +1864,13 @@ fn a_spec_change_is_two_lines_and_only_a_get_shows_the_spec_whole() {
                 assert!(said.ends_with("\nProgress: 1/2 criteria accepted · 0/0 tasks finished\n"), "{said}");
                 assert!(!said.contains("BODY_MD") && !said.contains("OBJECTIVE"), "{said}");
             }
+            let updated = reply_at(channel, role, &changes[0], &reply, 0);
+            assert!(updated.starts_with("s [active · low] — updated to revision 1\n"), "{updated}");
             let got = reply_at(channel, role, &BoardCall::NativeSpecGet { slug: slug() }, &reply, 0);
-            assert!(got.starts_with("s — Spec [active · low]\n") && got.contains("Body:\nBODY_MD"), "{got}");
+            assert!(
+                got.starts_with("s — Spec [active · low · revision 1]\n") && got.contains("Body:\nBODY_MD"),
+                "{got}"
+            );
         }
     }
 }
@@ -4690,6 +4704,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
                     superseded_by_role: None,
                     withdrawn_at_ms: None,
                     withdrawn_by_name: None,
+                    origin_thread: None,
                     withdrawn_by_role: None,
                 },
                 matched_terms: vec!["auth".to_owned(), "suite".to_owned()],
@@ -4719,6 +4734,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
                     superseded_by_role: Some("chief".to_owned()),
                     withdrawn_at_ms: None,
                     withdrawn_by_name: None,
+                    origin_thread: None,
                     withdrawn_by_role: None,
                 },
                 matched_terms: Vec::new(),
@@ -4748,6 +4764,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
                     superseded_by_role: None,
                     withdrawn_at_ms: Some(1_764_672_120_000),
                     withdrawn_by_name: Some("you".to_owned()),
+                    origin_thread: None,
                     withdrawn_by_role: Some("person".to_owned()),
                 },
                 matched_terms: Vec::new(),
@@ -4777,6 +4794,7 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
                     superseded_by_role: None,
                     withdrawn_at_ms: None,
                     withdrawn_by_name: None,
+                    origin_thread: Some("Billing".to_owned()),
                     withdrawn_by_role: None,
                 },
                 matched_terms: Vec::new(),
@@ -4809,7 +4827,11 @@ fn memory_search_saved_ack_and_task_checks_blind_render_honestly() {
     assert!(rendered.contains("superseded by: M-4 (chief, chief)"), "{rendered}");
     assert!(rendered.contains("scope: detached (cancelled task removed)"), "{rendered}");
     assert!(rendered.contains("withdrawn: 2025-12-02 10:42:00 UTC by you (person)"), "{rendered}");
-    assert!(rendered.contains("M-6  decision · choice  by w2 (worker)  scope: detached\n"), "{rendered}");
+    // Another thread's entry names it, and one of the reader's own thread none.
+    for shown in [&rendered, &mcp] {
+        let from_billing = "M-6  decision · choice  by w2 (worker)  scope: detached · thread: Billing\n";
+        assert!(shown.contains(from_billing) && shown.matches("thread:").count() == 1, "{shown}");
+    }
     assert!(rendered.contains("saved: 1970-01-01 00:00:00 UTC"), "{rendered}");
     assert!(rendered.contains("Showing 4 of 7 matching entries"), "{rendered}");
 

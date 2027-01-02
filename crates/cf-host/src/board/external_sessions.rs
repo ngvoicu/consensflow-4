@@ -246,7 +246,7 @@ impl BoardRuntime {
                 // The Consensus Coordinator takes no place of the Counsels'.
                 if sessions.len() > MemberRole::Chief.slot_cap() + MemberRole::Counsel.slot_cap() + 1 {
                     return Err(refused(
-                        "a project supports a session for its Chief, up to ten Counsels and the Consensus Coordinator",
+                        "a project supports a session for its Chief, up to twelve Counsels and the Consensus Coordinator",
                     ));
                 }
                 for spec in sessions {

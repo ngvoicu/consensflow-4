@@ -357,6 +357,10 @@ pub struct SpecLinkedMemoryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub via_task_id: Option<String>,
+    /// The thread it was saved in, where that is another one or was removed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread: Option<String>,
 }
 
 /// Live derived progress counters computed strictly from stored criteria and linked Board tasks.
@@ -392,7 +396,8 @@ pub struct NativeSpecSummary {
 
 /// Complete Native Spec detail view returned by `BoardCall::NativeSpecGet` and Native Spec write
 /// operations. For `--blind` task callers, the host returns a neutral projection with
-/// `blind_projected == true` and zero linked tasks, linked memory, acceptors, or verdicts.
+/// `blind_projected == true` and zero linked tasks, linked memory, acceptors, or verdicts, and no
+/// revision or count of other threads' tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -403,12 +408,20 @@ pub struct NativeSpecView {
     pub priority: NativeSpecPriority,
     pub objective: String,
     pub body_md: String,
+    /// Counted up by each update, and by nothing else: what an update gives back as its
+    /// `expected_revision`. 0 in a blind view.
+    pub revision: u32,
     #[serde(default)]
     pub milestones: Vec<SpecMilestoneView>,
     #[serde(default)]
     pub criteria: Vec<SpecCriterionView>,
+    /// The linked tasks of the thread it is read in.
     #[serde(default)]
     pub linked_tasks: Vec<SpecLinkedTaskView>,
+    /// How many unfinished linked tasks the other threads that share the spec have.
+    #[serde(default, skip_serializing_if = "crate::host::is_zero")]
+    #[ts(as = "Option<u32>", optional)]
+    pub tasks_elsewhere: u32,
     #[serde(default)]
     pub linked_memory: Vec<SpecLinkedMemoryView>,
     pub progress: SpecProgressView,
@@ -548,9 +561,11 @@ mod tests {
             priority: NativeSpecPriority::High,
             objective: "Store specs on host.".to_owned(),
             body_md: "# Body".to_owned(),
+            revision: 7,
             milestones: Vec::new(),
             criteria: Vec::new(),
             linked_tasks: Vec::new(),
+            tasks_elsewhere: 0,
             linked_memory: Vec::new(),
             progress: SpecProgressView::default(),
             created_at_ms: 10,
@@ -559,9 +574,16 @@ mod tests {
         };
         let normal = serde_json::to_value(&view).unwrap();
         assert!(normal.get("blindProjected").is_none());
+        assert_eq!(normal["revision"], serde_json::json!(7));
+        assert!(normal.get("tasksElsewhere").is_none());
         assert_eq!(serde_json::from_value::<NativeSpecView>(normal).unwrap(), view);
 
-        let blind_view = NativeSpecView { blind_projected: true, ..view };
+        let busy = NativeSpecView { tasks_elsewhere: 3, ..view.clone() };
+        let busy_json = serde_json::to_value(&busy).unwrap();
+        assert_eq!(busy_json["tasksElsewhere"], serde_json::json!(3));
+        assert_eq!(serde_json::from_value::<NativeSpecView>(busy_json).unwrap(), busy);
+
+        let blind_view = NativeSpecView { blind_projected: true, revision: 0, ..view };
         let blind_json = serde_json::to_value(&blind_view).unwrap();
         assert_eq!(blind_json["blindProjected"], serde_json::json!(true));
         assert_eq!(serde_json::from_value::<NativeSpecView>(blind_json).unwrap(), blind_view);
@@ -584,10 +606,16 @@ mod tests {
         assert_eq!((neither.explicit_link, neither.via_task_id.as_deref()), (false, None));
         assert_eq!(serde_json::to_value(&neither).unwrap(), older);
 
-        let both = SpecLinkedMemoryView { explicit_link: true, via_task_id: Some("T-1807".to_owned()), ..neither };
+        let both = SpecLinkedMemoryView {
+            explicit_link: true,
+            via_task_id: Some("T-1807".to_owned()),
+            origin_thread: Some("Billing".to_owned()),
+            ..neither
+        };
         let json = serde_json::to_value(&both).unwrap();
         assert_eq!(json["explicitLink"], true);
         assert_eq!(json["viaTaskId"], "T-1807");
+        assert_eq!(json["originThread"], "Billing");
         assert_eq!(serde_json::from_value::<SpecLinkedMemoryView>(json).unwrap(), both);
     }
 }

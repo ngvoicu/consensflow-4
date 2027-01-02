@@ -999,7 +999,7 @@ describe("New thread: the rules it begins with", () => {
     const page = await newThread(host, "fork");
     expect(pick(page)).toBeNull();
     expect(host.sent("ruleSetsList")).toEqual([]);
-    expect(page.querySelector(".project-thread-summary")?.textContent).toContain("Copies team, memory, native specs, routines, and rules from Main");
+    expect(page.querySelector(".project-thread-summary")?.textContent).toContain("Copies team, routines and rules from Main, and shares memory and specs with it.");
     expect("rules" in (await start(host, page, "Fork thread"))).toBe(false);
     expect(await host.rules("pantry-trial")).toEqual(MINE);
   });

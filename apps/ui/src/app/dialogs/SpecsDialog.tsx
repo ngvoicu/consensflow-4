@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { NativeSpecSummary } from "../../bindings/NativeSpecSummary";
+import type { ProjectView } from "../../bindings/ProjectView";
 import type { SpecsFileView } from "../../bindings/SpecsFileView";
 import type { SpecsTreeView } from "../../bindings/SpecsTreeView";
 import { ask, type Asked } from "../../host/board";
@@ -146,7 +147,9 @@ export function SpecsDialog({
   bridge,
   projectSlug,
   projectName,
+  projects = [],
   archived = false,
+  change,
   onChanged,
   onClose,
   saveExport,
@@ -154,7 +157,11 @@ export function SpecsDialog({
   bridge: Bridge;
   projectSlug: string;
   projectName: string;
+  /** Every project listed, archived ones too: a thread something came from is called as the sidebar calls it. */
+  projects?: readonly ProjectView[] | undefined;
   archived?: boolean | undefined;
+  /** The board's `change`, which a thread that shares the specs moves too: at each, what is shown is read again. */
+  change?: number | undefined;
   onChanged?: (() => void) | undefined;
   onClose: () => void;
   saveExport?: SaveExportFn | undefined;
@@ -171,6 +178,7 @@ export function SpecsDialog({
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeProblem, setNativeProblem] = useState<string | null>(null);
   const [nativeRefreshNonce, setNativeRefreshNonce] = useState(0);
+  const [nativeChangeNonce, setNativeChangeNonce] = useState(0);
   const [exportingAll, setExportingAll] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
 
@@ -391,6 +399,29 @@ export function SpecsDialog({
     }
   }, [bridge, projectSlug]);
 
+  // Read in place at each change of the board: no button waits for it, and what is being read, done or refused
+  // stays. One that comes while the list is loading is read after it.
+  const readAtChange = useRef(change);
+  useEffect(() => {
+    if (nativeLoading || readAtChange.current === change) {
+      return;
+    }
+    readAtChange.current = change;
+    let current = true;
+    void ask(bridge, projectSlug, { call: "nativeSpecList" }).then((answer) => {
+      const { specs } = nativeListOf(answer);
+      if (!current || !specs) {
+        return;
+      }
+      setNativeSpecs(specs);
+      setNativeProblem(null);
+      setNativeChangeNonce((n) => n + 1);
+    });
+    return () => {
+      current = false;
+    };
+  }, [bridge, projectSlug, change, nativeLoading]);
+
   const handleExportAll = useCallback(async () => {
     if (exportingAll || nativeSpecs.length === 0) {
       return;
@@ -596,11 +627,13 @@ export function SpecsDialog({
             <NativeSpecsView
               bridge={bridge}
               projectSlug={projectSlug}
+              projects={projects}
               archived={archived}
               specs={nativeSpecs}
               loading={nativeLoading}
               problem={nativeProblem}
               refreshNonce={nativeRefreshNonce}
+              changeNonce={nativeChangeNonce}
               hasLegacySpecs={hasLegacyFiles}
               exportFeedback={exportFeedback}
               exportingAll={exportingAll}

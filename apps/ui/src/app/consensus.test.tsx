@@ -67,7 +67,7 @@ const REGULAR = [counsel("c1", { inConsensus: true }), counsel("c2", { inConsens
 const GROUP = [...REGULAR, counsel("coordinator", { isConsensusCoordinator: true })];
 const ALL = GROUP.map((one) => one.name);
 /** Every Counsel a project may have, all taking part. */
-const TEN = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"].map((name) => counsel(name, { inConsensus: true }));
+const TWELVE = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"].map((name) => counsel(name, { inConsensus: true }));
 
 const participant = (member: string, over: Partial<ConsensusParticipantView> = {}): ConsensusParticipantView => ({
   member,
@@ -198,14 +198,14 @@ async function column(first: Shown = {}, answer: Answer = { kind: "ok" }) {
 }
 
 describe("the Counsel column's tabs", () => {
-  it("has one for each of two to ten Counsels while none is the Coordinator, whatever the board says of rounds, and none for one", async () => {
+  it("has one for each of two to twelve Counsels while none is the Coordinator, whatever the board says of rounds, and none for one", async () => {
     const variants: Array<ConsensusView | null | undefined> = [
       undefined,
       null,
       { rounds: [CLOSED, round({ participants: [participant("c2", { liveState: "blocked" })] })] },
     ];
-    for (const count of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-      const counsels = TEN.slice(0, count);
+    for (const count of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+      const counsels = TWELVE.slice(0, count);
       const names = counsels.map((one) => one.name);
       const first = variants[count % variants.length];
       const { page, show, drawn, tab } = await column({ counsels, consensus: first });
@@ -538,28 +538,28 @@ describe("the rounds' record", () => {
     expect([colour(row("c1")), colour(tab("c1"))]).toEqual([colour(entries[0]!), colour(entries[0]!)]);
   });
 
-  it("tells ten Counsels apart by colour beside the Coordinator, on tab, row and entry, and never by a state's", async () => {
-    const names = TEN.map((one) => one.name);
+  it("tells twelve Counsels apart by colour beside the Coordinator, on tab, row and entry, and never by a state's", async () => {
+    const names = TWELVE.map((one) => one.name);
     const asked = round({
       participants: names.map((name) => participant(name, { status: "answered", liveState: "answered", answeredVersion: 2 })),
       entries: names.map((member, at) => ({ member, kind: "position", version: 2, body: `Position of ${member}.`, createdAtMs: 3 + at })),
     });
     const { page, openRecord, row, tab, press, drawn } = await column({
-      counsels: [...TEN, counsel("coordinator", { isConsensusCoordinator: true })],
+      counsels: [...TWELVE, counsel("coordinator", { isConsensusCoordinator: true })],
       consensus: { rounds: [asked] },
     });
     expect([...page.querySelectorAll('[role="tab"]')].map((one) => one.textContent)).toEqual(["Consensus", ...names.map((name) => `@${name}in group`)]);
-    expect(page.querySelector(".consensus-progress")?.textContent).toContain("10 of 10");
+    expect(page.querySelector(".consensus-progress")?.textContent).toContain("12 of 12");
     await openRecord();
     const colour = (el: HTMLElement) => el.style.getPropertyValue("--speaker");
     const colours = names.map((name) => colour(tab(name)));
-    expect(new Set(colours).size).toBe(10);
-    // Amber needs the person, violet works, green answered, fuchsia is the group's, and grey has left the team.
-    for (const taken of ["", "#fcd34d", "#a78bfa", "#6ee7b7", "#e879f9", "#d4d4d8"]) expect(colours).not.toContain(taken);
+    expect(new Set(colours).size).toBe(12);
+    // Amber needs the person, violet works, green answered, red failed, fuchsia is the group's, and grey has left the team.
+    for (const taken of ["", "#fcd34d", "#a78bfa", "#6ee7b7", "#f87171", "#e879f9", "#d4d4d8"]) expect(colours).not.toContain(taken);
     expect(names.map((name) => colour(row(name)))).toEqual(colours);
     expect([...page.querySelectorAll<HTMLElement>(".consensus-entry")].map((one) => [one.dataset.member, colour(one)])).toEqual(names.map((name, at) => [name, colours[at]]));
-    await press(tab("c10"));
-    expect(drawn()).toEqual(["c10"]);
+    await press(tab("c12"));
+    expect(drawn()).toEqual(["c12"]);
   });
 
   it("follows the active round again once it is pressed, and keeps an earlier round that was picked", async () => {

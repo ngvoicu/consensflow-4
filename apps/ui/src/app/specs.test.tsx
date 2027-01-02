@@ -159,6 +159,7 @@ describe("SpecsDialog", () => {
     };
     const nativeDetail: NativeSpecView = {
       ...nativeSummary,
+      revision: 1,
       bodyMd: "Native spec body.",
       milestones: [],
       criteria: [{ seq: 1, text: "Ships cleanly", accepted: false, updatedAtMs: 1_700_000_000_000 }],

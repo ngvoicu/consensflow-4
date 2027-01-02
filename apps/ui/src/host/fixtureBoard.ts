@@ -26,7 +26,7 @@ const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000;
 
 /** The made-up board, for a test to look at too: its team holds each slot once. */
 export const FIXTURE_BOARD: BoardView = {
-  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false, workspace: { id: 1, name: "pantry" } },
+  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false, workspace: { id: 1, name: "pantry" }, storeId: 1 },
   change: 1,
   unreadForYou: 1,
   defaultTeamDiffering: [],

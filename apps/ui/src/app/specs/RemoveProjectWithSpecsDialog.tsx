@@ -1,8 +1,10 @@
 // Permanent project or thread removal dialog with atomic Native Specs export guard (`[NS-04]`).
 // Accepts either a single project/thread (`project`) or a list of threads (`targets`, e.g. all
-// threads of a parent project). Freezes the target snapshot on open, fetches fresh exports across
-// every target at confirm time, saves ONE confirmed export BEFORE calling `projectRemove` on the
-// first thread, and removes threads sequentially (stopping on first error with clear reporting).
+// threads of a parent project). Specs belong to a store that threads share, so it counts and exports
+// them once for each store that goes with the targets, and not at all where every store stays.
+// Freezes the target snapshot on open, fetches fresh exports at confirm time, saves ONE confirmed
+// export BEFORE calling `projectRemove` on the first thread, and removes threads sequentially
+// (stopping on first error with clear reporting).
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectView } from "../../bindings/ProjectView";
@@ -22,6 +24,7 @@ import {
   projectsNamed,
   projectSaid,
   sameProjectDir,
+  storesLeaving,
   threadLabel,
 } from "../projectForms";
 import {
@@ -73,7 +76,7 @@ export function RemoveProjectDialog({
   targets?: readonly ProjectView[] | undefined;
   /** Present when removing the whole parent, even if it has just one thread. */
   parentName?: string | undefined;
-  /** Every project listed: those left alone in the same folder are named. */
+  /** Every project listed, archived ones too: those left alone in the same folder are named, and any may share a target's specs. */
   projects?: readonly ProjectView[] | undefined;
   /** Notified synchronously when exporting or removing starts/ends so callers do not auto-close mid-removal. */
   onBusyChange?: ((busy: boolean) => void) | undefined;
@@ -88,9 +91,10 @@ export function RemoveProjectDialog({
     const context = liveProjects ?? list;
     const parent = parentsOf(context).find((one) => one.threads.some((thread) => thread.slug === list[0]?.slug));
     const workspaceName = parent ? parentLabel(context, parent) : parentName ?? list[0]?.workspace?.name;
-    return { list, context, workspaceName, sessionScope: session?.scope, connectionGen: session?.connectionGen };
+    const leaving = storesLeaving(context, list);
+    return { list, leaving, context, workspaceName, sessionScope: session?.scope, connectionGen: session?.connectionGen };
   });
-  const { list, connectionGen, workspaceName } = snapshot;
+  const { list, leaving, connectionGen, workspaceName } = snapshot;
   const projects = liveProjects ?? list;
   const { check, run, remove, mounted, sessionProblem } = useRemovalGuard(bridge, session, snapshot, projects);
   const invalid = check();
@@ -149,7 +153,7 @@ export function RemoveProjectDialog({
     const seq = ++probeSeq.current;
     setInventory({ kind: "loading" });
     let count = 0;
-    for (const item of list) {
+    for (const item of leaving) {
       const problem = check();
       if (problem) {
         setInventory({ kind: "error", reason: problem });
@@ -171,7 +175,7 @@ export function RemoveProjectDialog({
       count += answer.reply.specs.length;
     }
     setInventory({ kind: "ready", count });
-  }, [bridge, list, check, connectionGen]);
+  }, [bridge, leaving, check, connectionGen]);
 
   useEffect(() => {
     setFeedback(null);
@@ -192,9 +196,9 @@ export function RemoveProjectDialog({
   const pendingWarnings = useMemo(() => {
     if (!pendingWarningExports) return [];
     return pendingWarningExports.flatMap(({ target, bundle }) =>
-      (bundle.warnings ?? []).map((warning) => (isMulti ? `${threadLabel(list, target)}: ${warning}` : warning)),
+      (bundle.warnings ?? []).map((warning) => (leaving.length > 1 ? `${threadLabel(list, target)}: ${warning}` : warning)),
     );
-  }, [pendingWarningExports, isMulti, list]);
+  }, [pendingWarningExports, leaving, list]);
 
   const removeSequentially = async (exported?: { filename: string; warningCount: number }) => {
     setBusy("removing");
@@ -258,7 +262,7 @@ export function RemoveProjectDialog({
 
   /**
    * Step 2 & 3 of atomic export-and-delete: saves ONE confirmed export (single-thread bundle or
-   * combined multi-thread ZIP with `<slug>/...` folders) BEFORE calling `projectRemove` on the
+   * combined ZIP with a `<slug>/...` folder for each store) BEFORE calling `projectRemove` on the
    * first thread. If saving is cancelled, unconfirmed, or fails/throws, EVERY thread stays intact.
    */
   const saveAllAndRemove = async (fetched: readonly FetchedExport[]) => {
@@ -322,8 +326,8 @@ export function RemoveProjectDialog({
   };
 
   /**
-   * Step 1 of atomic export-and-delete: fetches fresh `nativeSpecExport` bundles for EVERY target
-   * thread at confirm time (so specs added while the dialog was open are never missed), skipping
+   * Step 1 of atomic export-and-delete: fetches a fresh `nativeSpecExport` bundle for EVERY store that
+   * goes at confirm time (so specs added while the dialog was open are never missed), skipping
    * empty bundles in multi-thread mode. If any bundle contains warnings, STOPS before saving or
    * deleting so the owner can review warnings and explicitly choose "Continue export and delete".
    */
@@ -341,7 +345,7 @@ export function RemoveProjectDialog({
     setPendingWarningExports(null);
 
     const fetched: FetchedExport[] = [];
-    for (const target of list) {
+    for (const target of leaving) {
       const exported = await run(keepSiblings, () => ask(bridge, target.slug, { call: "nativeSpecExport" }, connectionGen));
       if (stopped(check(keepSiblings))) return;
       if (!exported.ok || exported.reply.reply !== "nativeSpecExport") {
@@ -400,8 +404,8 @@ export function RemoveProjectDialog({
           <>
             <p className="dialog-help">
               Remove thread <strong>{subjectName}</strong> from <strong>{workspaceName}</strong>? Running
-              terminals for this thread will be ended and its board, team, tasks, and message history deleted.
-              {!lastThread && ` Other threads in ${workspaceName} are left untouched.`}
+              terminals for this thread will be ended and its board, team, tasks, and message history deleted
+              {lastThread ? "." : ` (forked threads keep their frozen copy). Other threads in ${workspaceName} are left untouched.`}
             </p>
             {lastThread ? (
               <p className="remove-last-thread" id="remove-last-thread" role="note">
@@ -418,6 +422,9 @@ export function RemoveProjectDialog({
         <p className="dialog-help">
           Your folder on disk (<code>{primaryDir}</code>) and all files inside it will <strong>not</strong> be touched.
         </p>
+        {leaving.length === 0 && !invalid ? (
+          <p className="dialog-help">Its memory and specs stay with the other threads that share them.</p>
+        ) : null}
         {inventory.kind === "loading" ? (
           <p className="dialog-help remove-specs-feedback" role="status">
             Checking for host-stored specs…
@@ -445,16 +452,16 @@ export function RemoveProjectDialog({
             </div>
           </div>
         ) : null}
-        {specCount > 0 ? (
+        {leaving.length > 0 ? (
           <div className="remove-specs-warning" role="note">
             <strong>
-              Permanently deletes {specCount} host-stored native {specCount === 1 ? "spec" : "specs"}
-              {isMulti ? ` across ${list.length} threads` : ""}.
+              Permanently deletes its project memory
+              {specCount > 0 ? ` and ${specCount} host-stored native ${specCount === 1 ? "spec" : "specs"}` : ""}.
             </strong>
             <span>
-              Removing {subjectName} permanently deletes{" "}
-              {specCount === 1 ? "its native spec" : `all ${specCount} native specs`} stored on the host while leaving
-              files on disk untouched. Export a portable Markdown copy first, or delete without exporting.
+              {specCount > 0
+                ? `Export a portable Markdown copy of the ${specCount === 1 ? "spec" : "specs"} first, or delete without exporting. Memory is not in the export.`
+                : "What the team recorded there cannot be brought back."}
             </span>
           </div>
         ) : null}

@@ -10,6 +10,6 @@ import type { MemoryTopic } from "./MemoryTopic";
  */
 export type MemorySavedAck = { 
 /**
- * Project-local handle (`M-<seq>`).
+ * Handle (`M-<seq>`).
  */
 handle: string, origin: MemoryOrigin, scope: MemoryScope, kind: MemoryKind, topic: MemoryTopic, sourceTaskId?: string, supersedes?: string, };

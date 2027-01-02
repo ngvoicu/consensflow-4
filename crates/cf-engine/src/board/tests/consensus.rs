@@ -23,27 +23,27 @@ fn refusal<T: std::fmt::Debug>(tried: Result<T, BoardError>) -> String {
     }
 }
 
-/// Ten Counsels and the Coordinator beside them, added in either order.
+/// Twelve Counsels and the Coordinator beside them, added in either order.
 #[test]
-fn a_project_has_ten_counsels_and_one_coordinator_beside_them() {
+fn a_project_has_twelve_counsels_and_one_coordinator_beside_them() {
     for first in [true, false] {
         let demo = demo();
         let hire = |spec: &MemberSpec| hire(&demo.board, &demo.project, spec);
         if first {
             hire(&coordinator("lead")).unwrap();
         }
-        for name in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"] {
+        for name in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"] {
             hire(&taking_part(name)).unwrap();
         }
-        hire(&spec("c10", MemberRole::Counsel)).unwrap();
+        hire(&spec("c12", MemberRole::Counsel)).unwrap();
         if !first {
             hire(&coordinator("lead")).unwrap();
         }
-        let full = hire(&spec("c11", MemberRole::Counsel)).unwrap_err();
+        let full = hire(&spec("c13", MemberRole::Counsel)).unwrap_err();
         assert_eq!(full.code(), "slot-taken");
         assert_eq!(
             full.to_string(),
-            "a project has at most 10 Counsel: @c1, @c2, @c3, @c4, @c5, @c6, @c7, @c8, @c9, @c10"
+            "a project has at most 12 Counsel: @c1, @c2, @c3, @c4, @c5, @c6, @c7, @c8, @c9, @c10, @c11, @c12"
         );
         assert!(refusal(hire(&coordinator("second"))).contains("already has a Consensus Coordinator"));
 
@@ -53,8 +53,10 @@ fn a_project_has_ten_counsels_and_one_coordinator_beside_them() {
             (member.is_consensus_coordinator, member.in_consensus)
         };
         assert_eq!(
-            ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "lead"].map(marks),
+            ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "lead"].map(marks),
             [
+                (false, true),
+                (false, true),
                 (false, true),
                 (false, true),
                 (false, true),
@@ -97,10 +99,10 @@ fn a_new_project_starts_with_its_group_or_not_at_all() {
     refusal(start(&[coordinator("lead"), coordinator("second")]));
     assert!(board.ledger().projects().unwrap().is_empty());
 
-    let counsels = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"].map(taking_part);
+    let counsels = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"].map(taking_part);
     let whole: Vec<_> = [coordinator("lead")].into_iter().chain(counsels).collect();
     let (_, members) = start(&whole).unwrap();
-    assert_eq!(members.iter().filter(|member| member.in_consensus).count(), 10);
+    assert_eq!(members.iter().filter(|member| member.in_consensus).count(), 12);
     assert!(members[1].is_consensus_coordinator);
 }
 
@@ -176,7 +178,7 @@ fn the_default_counsel_is_the_persons_alone_and_changes_no_project() {
         DefaultCoordinatorSpec { harness: "pi".to_owned(), model: None, effort: None, model_name: None, args: vec![] };
     let config = DefaultCounsel {
         coordinator: Some(coordinator),
-        counsels: ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"].map(counsel).to_vec(),
+        counsels: ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"].map(counsel).to_vec(),
     };
     let members = demo.board.ledger().members(demo.project.id).unwrap();
 
@@ -186,7 +188,7 @@ fn the_default_counsel_is_the_persons_alone_and_changes_no_project() {
     assert_eq!(demo.board.ledger().members(demo.project.id).unwrap(), members);
 
     for names in [
-        &["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"][..],
+        &["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13"][..],
         &["c1", "c1"],
         &["Not Plain"],
         &["you"],

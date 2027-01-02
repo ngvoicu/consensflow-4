@@ -579,6 +579,7 @@ describe("Native Specs & Legacy .specs/ transition coexistence", () => {
                 status: "active",
                 priority: "high",
                 objective: "Stored on the host.",
+                revision: 1,
                 bodyMd: "Native details body.",
                 milestones: [],
                 criteria: [{ seq: 1, text: "First criterion", accepted: false, updatedAtMs: 1_700_000_000_000 }],

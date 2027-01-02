@@ -2,6 +2,7 @@ import { type CSSProperties, type KeyboardEvent, useEffect, useId, useRef, useSt
 import { flushSync } from "react-dom";
 import type { ConsensusView } from "../bindings/ConsensusView";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import type { Bridge } from "../host/bridge";
 import { accentOf, activeRound, hiddenTabNeeds, splitCounsels } from "./consensus";
 import { ConsensusPanel } from "./ConsensusPanel";
@@ -122,6 +123,7 @@ function CounselTabs({
 export function CounselColumn({
   bridge,
   project,
+  projects,
   paused = false,
   closed = false,
   archived = false,
@@ -143,6 +145,7 @@ export function CounselColumn({
 }: {
   bridge: Bridge;
   project: string;
+  projects?: readonly ProjectView[] | undefined;
   paused?: boolean | undefined;
   closed?: boolean | undefined;
   /** Archived, and so paused: its terminals say to restore it first. */
@@ -244,6 +247,7 @@ export function CounselColumn({
               key={counsel.name}
               bridge={bridge}
               project={project}
+              projects={projects}
               paused={paused}
               closed={closed}
               archived={archived}

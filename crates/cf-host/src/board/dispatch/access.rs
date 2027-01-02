@@ -211,7 +211,7 @@ impl BoardRuntime {
             | BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectAutoQuotaRecovery { .. }
-            | BoardCall::ProjectRemove
+            | BoardCall::ProjectRemove { .. }
             | BoardCall::ProjectResume
             | BoardCall::ProjectRetryQuota
             | BoardCall::MemberRetry { .. }

@@ -171,7 +171,9 @@ impl BoardRuntime {
             BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
                 project: self.project_shown(&board.project_describe(caller, project, &description)?, caller),
             }),
-            BoardCall::ProjectRemove => self.project_remove(on, changes),
+            BoardCall::ProjectRemove { expected_store_id, allow_delete_store } => {
+                self.project_remove(on, expected_store_id, allow_delete_store, changes)
+            }
             BoardCall::ProjectResume => self.project_resume(on),
             BoardCall::ProjectClose => self.project_close(on, changes),
             BoardCall::ProjectArchive => self.project_archive(on),
@@ -209,10 +211,29 @@ impl BoardRuntime {
         Ok(BoardReply::ThreadRules { settings: rules_view(now), notified })
     }
 
-    fn project_remove(&self, on: &OnProject<'_>, changes: &mut Changes) -> Result<BoardReply, BoardError> {
+    fn project_remove(
+        &self,
+        on: &OnProject<'_>,
+        expected_store_id: Option<i64>,
+        allow_delete_store: Option<bool>,
+        changes: &mut Changes,
+    ) -> Result<BoardReply, BoardError> {
         let &OnProject { caller, project, .. } = on;
         let board = &self.board;
         Board::may_resume_or_close(caller, "remove a project")?;
+        // What the person confirmed must hold still, looked at before anything is ended.
+        if expected_store_id.is_some_and(|expected| expected != project.store_id) {
+            return Err(refused(
+                "This thread changed since you opened the dialog. Close this dialog and review the project before \
+                 removing it.",
+            ));
+        }
+        if allow_delete_store == Some(false) && !board.ledger().store_has_other_threads(project.id)? {
+            return Err(refused(
+                "The memory and specs would now be removed too. Close this dialog and review the project before \
+                 removing it.",
+            ));
+        }
         // Pause first so the delivery loop starts nothing while terminals are being ended.
         self.set_paused(project.id, true);
         changes.desktop_revocations.push(self.desktop.fence_project(project.id, "project removed"));

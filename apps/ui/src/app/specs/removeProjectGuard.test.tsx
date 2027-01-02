@@ -148,12 +148,14 @@ function buttonNamed(page: ParentNode, label: string): HTMLButtonElement {
 }
 
 describe('Atomic "Export specs and delete" Permanent Project Removal Guard (`NS-04`)', () => {
-  it("hides the native-specs warning and export button when the project has 0 specs", async () => {
+  it("warns of the project memory alone, and offers no export, when the project has 0 specs", async () => {
     const zeroHost = makeDeleteBridge({ specs: [] });
     const pageZero = await mount(
       <RemoveProjectDialog bridge={zeroHost.bridge} project={PROJECT} onRemoved={vi.fn()} onClose={vi.fn()} />,
     );
-    expect(pageZero.querySelector(".remove-specs-warning")).toBeNull();
+    expect(pageZero.querySelector(".remove-specs-warning")?.textContent).toBe(
+      "Permanently deletes its project memory.What the team recorded there cannot be brought back.",
+    );
     expect(actionLabels(pageZero)).toEqual(["Cancel", "Remove thread"]);
     expect(buttonNamed(pageZero, "Remove thread").disabled).toBe(false);
   });
@@ -531,9 +533,10 @@ function readZipEntries(bytes: Uint8Array): Array<{ path: string; text: string }
 
 describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
   const WS = { id: 7, name: "Pantry" };
-  const T1: ProjectView = { slug: "pantry", name: "Pantry", dir: "/work/pantry", description: null, paused: true, workspace: WS };
-  const T2: ProjectView = { slug: "pantry-billing", name: "Billing", dir: "/work/pantry", description: null, paused: true, workspace: WS };
-  const T3: ProjectView = { slug: "pantry-docs", name: "Docs", dir: "/work/pantry", description: null, paused: true, workspace: WS };
+  // Each has a store of its own, as threads from before stores were shared do.
+  const T1: ProjectView = { slug: "pantry", name: "Pantry", dir: "/work/pantry", description: null, paused: true, workspace: WS, storeId: 1 };
+  const T2: ProjectView = { slug: "pantry-billing", name: "Billing", dir: "/work/pantry", description: null, paused: true, workspace: WS, storeId: 2 };
+  const T3: ProjectView = { slug: "pantry-docs", name: "Docs", dir: "/work/pantry", description: null, paused: true, workspace: WS, storeId: 3 };
 
   function makeMultiBridge(opts: { failRemoveSlug?: string } = {}) {
     const events: string[] = [];
@@ -630,7 +633,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
       />,
     );
 
-    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs across 3 threads");
+    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("Permanently deletes its project memory and 2 host-stored native specs.");
     expect(page.querySelector(".shared-folder-note")).toBeNull();
 
     await act(async () => {
@@ -695,7 +698,7 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
     );
 
     // At open time pantry-docs had 0 specs; now a spec is added while the dialog stays open!
-    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("2 host-stored native specs across 3 threads");
+    expect(page.querySelector(".remove-specs-warning")?.textContent).toContain("Permanently deletes its project memory and 2 host-stored native specs.");
     host.addExportFiles("pantry-docs", [
       { path: "INDEX.md", content: "# Docs\n" },
       { path: "fresh/SPEC.md", content: "# Fresh Spec\n" },
@@ -945,5 +948,243 @@ describe("Multi-thread parent RemoveProjectDialog export-before-remove", () => {
       ["pantry"],
     );
     expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Removal by store: threads that share their memory and specs", () => {
+  const WS = { id: 7, name: "Pantry" };
+  const thread = (slug: string, name: string, storeId: number, over: Partial<ProjectView> = {}): ProjectView => ({
+    slug, name, dir: "/work/pantry", description: null, paused: true, workspace: WS, storeId, ...over,
+  });
+  const MAIN = thread("pantry", "Pantry", 1);
+  const BILLING = thread("pantry-billing", "Billing", 1);
+  const DOCS = thread("pantry-docs", "Docs", 1);
+  const LEGACY = thread("pantry-legacy", "Legacy", 2);
+  const STAYS = "Its memory and specs stay with the other threads that share them.";
+  const GOES_TOO = "The memory and specs would now be removed too. Close this dialog and review the project before removing it.";
+
+  const FORKS_KEEP = "message history deleted (forked threads keep their frozen copy).";
+  const confirmed = (storeId: number, allow: boolean) => ({ call: "projectRemove", expected_store_id: storeId, allow_delete_store: allow });
+
+  /**
+   * A host that keeps specs by store: a thread answers with those of its store, whichever thread is asked.
+   * It removes only what was confirmed, as the real one does.
+   */
+  function makeStoreHost(initial: ProjectView[], specsIn: Record<number, number>) {
+    const events: string[] = [];
+    const removals: BoardCall[] = [];
+    let onListed = () => {};
+    let projects = initial;
+    const bridge: Bridge = {
+      onEvent: () => () => undefined,
+      request: async (req): Promise<HostResponse> => {
+        if (req.op !== "board") return { kind: "ok" };
+        if (req.call.call === "projectList") {
+          const answer = { kind: "board", reply: { reply: "projects", projects } } as const;
+          onListed();
+          return answer;
+        }
+        const of = projects.find((one) => one.slug === req.project);
+        if (!of) return { kind: "error", code: "refused", message: "no such project" };
+        events.push(`${req.call.call}:${of.slug}`);
+        const specCount = specsIn[of.storeId!] ?? 0;
+        switch (req.call.call) {
+          case "nativeSpecList": {
+            const specs = Array.from({ length: specCount }, (_, at) => ({ ...TWO_SPECS[0]!, slug: `spec-${at + 1}` }));
+            return { kind: "board", reply: { reply: "nativeSpecs", specs } };
+          }
+          case "nativeSpecExport": {
+            const files = Array.from({ length: specCount }, (_, at) => ({ path: `spec-${at + 1}/SPEC.md`, content: `# Spec ${at + 1}\n` }));
+            return { kind: "board", reply: { reply: "nativeSpecExport", bundle: { projectSlug: of.slug, exportedAtMs: 1_700_000_000_000, specCount, files } } };
+          }
+          case "projectRemove":
+            removals.push(req.call);
+            if (req.call.expected_store_id !== of.storeId) return { kind: "error", code: "refused", message: "This thread changed since you opened the dialog." };
+            if (!req.call.allow_delete_store && !projects.some((one) => one !== of && one.storeId === of.storeId)) {
+              return { kind: "error", code: "refused", message: GOES_TOO };
+            }
+            projects = projects.filter((one) => one !== of);
+            return { kind: "board", reply: { reply: "projectRemoved", project: of, ended: [], all_ended: true } };
+          default:
+            return { kind: "ok" };
+        }
+      },
+    };
+    const saveExport = vi.fn(async (payload: ExportPayload): Promise<ExportSaveResult> => {
+      events.push(`save:${payload.filename}`);
+      return { ok: true, filename: payload.filename, confirmed: true };
+    });
+    const onRemoved = vi.fn();
+    /** The dialog as the window opens it: on one thread, or on all of the project's. */
+    const dialog = (targets: ProjectView[], listed = projects) => (
+      <RemoveProjectDialog
+        bridge={bridge}
+        session={{ scope: "a", hasShell: true, connectionGen: 1, active: () => true }}
+        targets={targets}
+        parentName={targets.length > 1 ? "Pantry" : undefined}
+        projects={listed}
+        saveExport={saveExport}
+        onRemoved={onRemoved}
+        onClose={vi.fn()}
+      />
+    );
+    return {
+      events, removals, saveExport, onRemoved, dialog,
+      setProjects: (next: ProjectView[]) => { projects = next; },
+      /** What another window does just after the list is read, which only the host can see. */
+      afterList: (then: () => void) => { onListed = then; },
+    };
+  }
+  const warning = (page: ParentNode) => page.querySelector(".remove-specs-warning")?.textContent;
+  const press = async (page: ParentNode, label: string) => {
+    await act(async () => buttonNamed(page, label).click());
+    await flush(20);
+  };
+
+  it.each([
+    ["in use", DOCS],
+    ["archived", { ...DOCS, closed: true, archived: true }],
+  ])("asks and warns of no specs where a thread %s still shares the store, and removes the thread alone", async (_, sharing) => {
+    const host = makeStoreHost([BILLING, sharing], { 1: 4 });
+    const page = await mount(host.dialog([BILLING]));
+    expect(host.events).toEqual([]);
+    expect(page.textContent).toContain(STAYS);
+    expect(page.textContent).not.toContain("Checking for host-stored specs");
+    expect(warning(page)).toBeUndefined();
+    expect(actionLabels(page)).toEqual(["Cancel", "Remove thread"]);
+
+    expect(page.textContent).toContain(FORKS_KEEP);
+
+    await press(page, "Remove thread");
+    expect(host.events).toEqual(["projectRemove:pantry-billing"]);
+    expect(host.removals).toEqual([confirmed(1, false)]);
+    expect(host.onRemoved).toHaveBeenCalledOnce();
+  });
+
+  it("counts and exports the specs of a whole project's one store once, whatever its threads", async () => {
+    const all = [MAIN, BILLING, DOCS];
+    const host = makeStoreHost(all, { 1: 4 });
+    const page = await mount(host.dialog(all));
+    expect(warning(page)).toContain("Permanently deletes its project memory and 4 host-stored native specs.");
+    expect(page.textContent).not.toContain(STAYS);
+
+    await press(page, "Export specs and delete");
+    expect(host.events).toEqual([
+      "nativeSpecList:pantry",
+      "nativeSpecExport:pantry",
+      "save:pantry-specs.zip",
+      "projectRemove:pantry",
+      "projectRemove:pantry-billing",
+      "projectRemove:pantry-docs",
+    ]);
+    expect(host.removals).toEqual([confirmed(1, true), confirmed(1, true), confirmed(1, true)]);
+    expect(readZipEntries(host.saveExport.mock.calls[0]![0].bytes)).toHaveLength(4);
+  });
+
+  it("adds up and exports both stores of a project that has an older thread with its own", async () => {
+    const all = [MAIN, LEGACY, BILLING];
+    const host = makeStoreHost(all, { 1: 2, 2: 3 });
+    const page = await mount(host.dialog(all));
+    expect(warning(page)).toContain("Permanently deletes its project memory and 5 host-stored native specs.");
+
+    await press(page, "Export specs and delete");
+    expect(host.events).toEqual([
+      "nativeSpecList:pantry",
+      "nativeSpecList:pantry-legacy",
+      "nativeSpecExport:pantry",
+      "nativeSpecExport:pantry-legacy",
+      "save:pantry-specs.zip",
+      "projectRemove:pantry",
+      "projectRemove:pantry-legacy",
+      "projectRemove:pantry-billing",
+    ]);
+    const paths = readZipEntries(host.saveExport.mock.calls[0]![0].bytes).map((one) => one.path);
+    expect(paths.filter((path) => path.startsWith("pantry/"))).toHaveLength(2);
+    expect(paths.filter((path) => path.startsWith("pantry-legacy/"))).toHaveLength(3);
+    expect(host.removals).toEqual([confirmed(1, true), confirmed(2, true), confirmed(1, true)]);
+  });
+
+  it("warns of and exports the specs of a thread alone in its store, though its project has others", async () => {
+    const host = makeStoreHost([MAIN, BILLING, LEGACY], { 1: 4, 2: 3 });
+    const page = await mount(host.dialog([LEGACY]));
+    expect(warning(page)).toContain("Permanently deletes its project memory and 3 host-stored native specs.");
+    expect(page.textContent).toContain("Other threads in Pantry are left untouched.");
+    expect(page.textContent).not.toContain(STAYS);
+
+    await press(page, "Export specs and delete");
+    expect(host.events.filter((event) => !event.startsWith("save:"))).toEqual([
+      "nativeSpecList:pantry-legacy",
+      "nativeSpecExport:pantry-legacy",
+      "projectRemove:pantry-legacy",
+    ]);
+    expect(host.removals).toEqual([confirmed(2, true)]);
+  });
+
+  it("warns that the memory of a thread alone in its store goes, though it has no specs and other threads stay", async () => {
+    const host = makeStoreHost([MAIN, BILLING, LEGACY], { 1: 4 });
+    const page = await mount(host.dialog([LEGACY]));
+    expect(warning(page)).toBe("Permanently deletes its project memory.What the team recorded there cannot be brought back.");
+    expect(page.textContent).toContain(`${FORKS_KEEP} Other threads in Pantry are left untouched.`);
+    expect(page.textContent).not.toContain(STAYS);
+    expect(actionLabels(page)).toEqual(["Cancel", "Remove thread"]);
+
+    await press(page, "Remove thread");
+    expect(host.removals).toEqual([confirmed(2, true)]);
+  });
+
+  it.each([
+    ["every thread of the project", [MAIN, BILLING]],
+    ["its last thread", [MAIN]],
+  ])("promises no frozen copy where %s goes, as the forks do too", async (_, all) => {
+    const page = await mount(makeStoreHost(all, {}).dialog(all));
+    expect(page.textContent).toContain("message history deleted.");
+    expect(page.textContent).not.toContain("frozen copy");
+  });
+
+  it.each(["the window is told", "only the host knows"])("stops when another thread of another store has taken the short name: %s", async (told) => {
+    const host = makeStoreHost([MAIN, BILLING, LEGACY], {});
+    const page = await mount(host.dialog([BILLING]));
+    host.setProjects([MAIN, LEGACY, { ...BILLING, storeId: 2 }]);
+    if (told === "the window is told") {
+      await act(async () => root?.render(host.dialog([BILLING])));
+      expect(buttonNamed(page, "Remove thread").disabled).toBe(true);
+    } else {
+      await press(page, "Remove thread");
+    }
+    expect(page.querySelector("[role=alert]")?.textContent).toContain("“pantry-billing” is no longer in the original project.");
+    expect(host.removals).toEqual([]);
+  });
+
+  it("says the host's refusal and removes nothing when the store would go only after the list was read", async () => {
+    const host = makeStoreHost([MAIN, BILLING, LEGACY], { 1: 4 });
+    const page = await mount(host.dialog([BILLING]));
+    host.afterList(() => host.setProjects([BILLING, LEGACY]));
+    await press(page, "Remove thread");
+    expect(host.removals).toEqual([confirmed(1, false)]);
+    expect(page.querySelector("[role=alert]")?.textContent).toBe(GOES_TOO);
+    expect(actionLabels(page)).toEqual(["Cancel", "Remove thread"]);
+    expect(host.onRemoved).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the window is told", "the project has another thread", [LEGACY]],
+    ["the window is told", "no thread is left beside it", []],
+    ["only the host knows", "the project has another thread", [LEGACY]],
+    ["only the host knows", "no thread is left beside it", []],
+  ])("stops when the last thread that shared the store is removed elsewhere: %s, %s", async (told, _, others) => {
+    const host = makeStoreHost([MAIN, BILLING, ...others], { 1: 4 });
+    const page = await mount(host.dialog([BILLING]));
+    expect(page.textContent).toContain(STAYS);
+    host.setProjects([BILLING, ...others]);
+    if (told === "the window is told") {
+      await act(async () => root?.render(host.dialog([BILLING])));
+      expect(buttonNamed(page, "Remove thread").disabled).toBe(true);
+      expect(page.textContent).not.toContain(STAYS);
+    } else {
+      await press(page, "Remove thread");
+    }
+    expect(page.querySelector("[role=alert]")?.textContent).toBe(GOES_TOO);
+    expect(host.events).toEqual([]);
+    expect(host.onRemoved).not.toHaveBeenCalled();
   });
 });

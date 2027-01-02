@@ -10,11 +10,12 @@ import type { MemoryVerdict } from "./MemoryVerdict";
 import type { TaskOutcome } from "./TaskOutcome";
 
 /**
- * One authorized project-scoped memory record returned by `BoardCall::MemorySearch`.
+ * One authorized memory record returned by `BoardCall::MemorySearch`: of the thread that reads it, or of
+ * one that shares its memory.
  */
 export type MemoryRecordView = { 
 /**
- * Project-local handle (`M-<seq>`), starting at 1 per project.
+ * Handle (`M-<seq>`), counted from 1 over the threads that share their memory.
  */
 handle: string, 
 /**
@@ -34,7 +35,7 @@ sourceTaskId?: string,
  */
 sourceRemoved?: boolean, 
 /**
- * True when the same-project source task is currently `Cancelled`.
+ * True when the source task is `Cancelled`, or was when its thread was removed.
  */
 sourceCancelled?: boolean, kind: MemoryKind, topic: MemoryTopic, summary?: string, limitation: MemoryLimitation, basis: MemoryBasis, 
 /**
@@ -42,11 +43,11 @@ sourceCancelled?: boolean, kind: MemoryKind, topic: MemoryTopic, summary?: strin
  */
 taskOutcome?: TaskOutcome, attempt?: MemoryAttempt, verdict?: MemoryVerdict, 
 /**
- * Project-local handle (`M-<seq>`) of the earlier record this record supersedes, if any.
+ * Handle (`M-<seq>`) of the earlier record this record supersedes, if any.
  */
 supersedes?: string, 
 /**
- * Project-local handle (`M-<seq>`) of the later record that superseded this record, if any.
+ * Handle (`M-<seq>`) of the later record that superseded this record, if any.
  */
 supersededBy?: string, 
 /**
@@ -68,4 +69,8 @@ withdrawnByName?: string,
 /**
  * Actor role word who explicitly withdrew this record (`"person"` for the person) (`[OE-11]`).
  */
-withdrawnByRole?: string, };
+withdrawnByRole?: string, 
+/**
+ * The thread it was saved in, where that is another one or was removed since.
+ */
+originThread?: string, };

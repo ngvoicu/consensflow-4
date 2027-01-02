@@ -48,7 +48,7 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], cwd: &Path, remote: bool) ->
         }
         ["project", "remove"] => {
             no_more(&line.all, 2, &line.written)?;
-            Command::Call(BoardCall::ProjectRemove)
+            Command::Call(BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None })
         }
         ["specs", "tree"] => {
             no_more(&line.all, 2, &line.written)?;

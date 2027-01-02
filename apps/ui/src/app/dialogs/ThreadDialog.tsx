@@ -14,10 +14,10 @@ function defaultForkName(one: ProjectView): string {
 }
 
 /**
- * Starts a new thread or forks an existing thread inside the same parent project.
- * New thread copies team composition and thread settings, and begins with the rules picked:
- * the source's own unless others are. Fork atomically copies team, memory, native specs, routines
- * (switched off), and rules, with fresh sessions and a written handover.
+ * Starts a new thread or forks an existing thread inside the same parent project. Either shares its
+ * source's memory and specs. New thread copies team composition and thread settings, and begins with
+ * the rules picked: the source's own unless others are. Fork copies team, routines (switched off) and
+ * rules, and its Chief and Consensus Coordinator keep what was said until then as read-only history.
  */
 export function ThreadDialog({
   bridge,
@@ -188,19 +188,22 @@ export function ThreadDialog({
           {mode === "fork" ? (
             <>
               <p className="dialog-help">
-                Copies team, memory, native specs, routines, and rules from <strong>{sourceLabel}</strong> into a new
-                thread with fresh agent sessions.
+                Copies team, routines and rules from <strong>{sourceLabel}</strong>, and shares memory and specs with
+                it.
               </p>
-              <p className="dialog-help">Routines arrive switched off. Tasks and messages stay in {sourceLabel}.</p>
+              <p className="dialog-help">
+                The Chief and the Consensus Coordinator keep what was said in {sourceLabel} as read-only history and
+                start in fresh sessions. Routines arrive switched off. Tasks and messages stay in {sourceLabel}.
+              </p>
             </>
           ) : (
             <>
               <p className="dialog-help">
                 Copies team composition and thread settings from <strong>{sourceLabel}</strong>, with the rules picked
-                above.
+                above. Shares memory and specs with <strong>{sourceLabel}</strong>.
               </p>
               <p className="dialog-help">
-                Starts with fresh sessions and empty tasks, messages, memory, specs, and routines.
+                Starts with fresh sessions, and with no tasks, messages, history or routines.
               </p>
             </>
           )}

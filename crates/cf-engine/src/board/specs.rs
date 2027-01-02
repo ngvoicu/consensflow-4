@@ -1,5 +1,5 @@
-//! Project-scoped Native Specs domain rules, derived progress, portable Markdown export,
-//! transactional archive enforcement, and strictly allowlisted `--blind`
+//! Domain rules of the Native Specs the threads of a store share, derived progress, portable Markdown
+//! export, transactional archive enforcement, and strictly allowlisted `--blind`
 //! projection (`[NS-01]..[NS-04]`).
 //!
 //! Stream B owns this module cleanly without touching `cf-host/src/server.rs` or Stream A modules.
@@ -19,6 +19,7 @@ use cf_proto::{
     SpecMilestoneView, SpecProgressView, TaskState,
 };
 
+use super::memory::origin_thread;
 use super::{compact_preview, refused, Board, BoardError, Caller};
 use crate::text::Channel;
 
@@ -46,6 +47,8 @@ pub struct NativeSpecCreateInput<'a> {
 /// Input for [`Board::native_spec_update`].
 #[derive(Debug, Clone, Default)]
 pub struct NativeSpecUpdateInput<'a> {
+    /// The revision of the spec the change was made from.
+    pub expected_revision: u32,
     pub title: Option<&'a str>,
     pub priority: Option<NativeSpecPriority>,
     pub objective: Option<&'a str>,
@@ -439,8 +442,15 @@ fn context_preview(text: &str, bytes: usize) -> String {
     preview
 }
 
-/// Keep complete rows and reserve the omission count before spending the last bytes.
-fn context_rows(out: &mut String, rows: impl Iterator<Item = String>, mut remaining: usize, label: &str, limit: usize) {
+/// Keep complete rows and reserve the omission count before spending the last bytes. Gives how many were kept.
+fn context_rows(
+    out: &mut String,
+    rows: impl Iterator<Item = String>,
+    total: usize,
+    label: &str,
+    limit: usize,
+) -> usize {
+    let mut remaining = total;
     for row in rows {
         let left = remaining - 1;
         let reserve = if left == 0 { 0 } else { format!("\n    (+{left} more {label})").len() };
@@ -453,12 +463,20 @@ fn context_rows(out: &mut String, rows: impl Iterator<Item = String>, mut remain
     if remaining > 0 {
         let _ = write!(out, "\n    (+{remaining} more {label})");
     }
+    total - remaining
 }
 
-fn memory_context_row(record: &MemoryRecord) -> String {
+/// The bytes a row gives the name of the thread an entry came from.
+const ORIGIN_THREAD_MAX_BYTES: usize = 24;
+
+/// `record` as the thread `project_id` is told it.
+fn memory_context_row(record: &MemoryRecord, project_id: i64) -> String {
     let mut row = format!("\n    {} [{}/{}", memory_label(record.seq), record.kind.word(), record.topic.word());
     if let Some(verdict) = record.verdict {
         let _ = write!(row, " · {}", verdict.word());
+    }
+    if let Some(thread) = origin_thread(record, project_id) {
+        let _ = write!(row, " · from {}", context_preview(&thread, ORIGIN_THREAD_MAX_BYTES));
     }
     row.push(']');
     let summary = context_preview(record.summary.as_deref().unwrap_or_default(), 220 - row.len());
@@ -501,14 +519,17 @@ fn section_line(body: &str, budget: usize) -> String {
     best
 }
 
+/// Writes what a task is told of one linked spec. Gives how many of `memory`'s entries it has room for, those
+/// of the task's own prerequisites first.
 fn append_spec_context(
     out: &mut String,
+    project_id: i64,
     spec: &ProjectSpec,
     criteria: &[SpecCriterion],
     memory: &mut [SpecMemoryEntry],
     needs: &HashSet<i64>,
     limit: usize,
-) {
+) -> usize {
     let _ = write!(
         out,
         "\n- {} [{} · {}] — {}",
@@ -524,9 +545,10 @@ fn append_spec_context(
 
     memory.sort_unstable_by_key(|m| {
         let direct = m.record.source_task_id.is_some_and(|id| needs.contains(&id));
-        std::cmp::Reverse((direct, m.record.seq))
+        let own_thread = m.record.project_id == Some(project_id);
+        std::cmp::Reverse((direct, own_thread, m.record.seq))
     });
-    let mut entries = memory.iter().map(|m| memory_context_row(&m.record)).peekable();
+    let mut entries = memory.iter().map(|m| memory_context_row(&m.record, project_id)).peekable();
     // Keep room for the highest-priority memory even on a spec with many open criteria.
     const MEMORY_HEADING: &str = "\n  Linked memory:";
     let mut reserve = entries.peek().map_or(0, |row| MEMORY_HEADING.len() + row.len());
@@ -548,10 +570,11 @@ fn append_spec_context(
     } else if total > 0 {
         let _ = write!(out, "\n  Criteria: all {total} accepted.");
     }
-    if !memory.is_empty() {
-        out.push_str(MEMORY_HEADING);
-        context_rows(out, entries, memory.len(), "linked memory entries", limit);
+    if memory.is_empty() {
+        return 0;
     }
+    out.push_str(MEMORY_HEADING);
+    context_rows(out, entries, memory.len(), "linked memory entries", limit)
 }
 
 impl Board {
@@ -579,6 +602,7 @@ impl Board {
         }
         let ids = self.ledger.task_spec_ids(project.id, task.id)?;
         let needs: HashSet<_> = self.ledger.task_dependencies_of(task.id)?.into_iter().collect();
+        let of_a_need = |record: &MemoryRecord| record.source_task_id.is_some_and(|id| needs.contains(&id));
         let mut extra = if !needs.is_empty() || !ids.is_empty() {
             self.ledger.task_context_memory(project.id, task.id, !ids.is_empty())?
         } else {
@@ -599,61 +623,71 @@ impl Board {
                 memory.len()
             };
             let mut out = format!("Project memory context (auto-attached; use {memory_cmd} only for missing details):");
-            let fallback = memory.iter().filter(|m| !m.source_task_id.is_some_and(|id| needs.contains(&id)));
-            let entries = extra.iter().chain(fallback).take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES).map(memory_context_row);
+            let fallback = memory.iter().filter(|m| !of_a_need(m));
+            let entries = extra
+                .iter()
+                .chain(fallback)
+                .take(PROJECT_MEMORY_CONTEXT_MAX_ENTRIES)
+                .map(|record| memory_context_row(record, project.id));
             context_rows(&mut out, entries, total, "project memory entries", PROJECT_MEMORY_CONTEXT_MAX_BYTES);
             return Ok(Some(out));
         }
 
         // Assign each record to its first linked spec before counting omissions or reserving tail space.
-        let mut assigned = HashSet::new();
+        let mut spec_of = HashMap::new();
         let mut linked = Vec::with_capacity(ids.len());
-        for id in ids {
+        for (index, id) in ids.into_iter().enumerate() {
             let mut memory = self.ledger.spec_current_memory(project.id, id)?;
-            memory.retain(|m| assigned.insert(m.record.seq));
+            memory.retain(|m| *spec_of.entry(m.record.seq).or_insert(index) == index);
             linked.push((id, memory));
         }
-        extra.retain(|m| !assigned.contains(&m.seq));
+        // A spec shows or counts the memory it has. That of the task's prerequisites goes to the tail where its spec
+        // is left out.
+        extra.retain(|m| of_a_need(m) || !spec_of.contains_key(&m.seq));
+        let extra: Vec<(Option<usize>, String)> =
+            extra.iter().map(|m| (spec_of.get(&m.seq).copied(), memory_context_row(m, project.id))).collect();
+        let tail_without = |first_left_out: usize| {
+            extra.iter().filter(move |(spec, _)| spec.is_none_or(|spec| spec >= first_left_out)).map(|(_, row)| row)
+        };
 
         // Reserve only what fits in the tail's initial allowance. It can use any spare space below.
         const EXTRA_HEADING: &str = "\nDependency and project memory:";
         const MAX_RESERVE: usize = 512;
-        let mut reserve = if extra.is_empty() { 0 } else { EXTRA_HEADING.len() };
-        for record in &extra {
-            reserve = (reserve + memory_context_row(record).len()).min(MAX_RESERVE);
-            if reserve == MAX_RESERVE {
-                break;
-            }
-        }
+        let reserve_without = |first_left_out: usize| match tail_without(first_left_out).map(String::len).sum() {
+            0 => 0,
+            rows => MAX_RESERVE.min(EXTRA_HEADING.len() + rows),
+        };
 
         let mut out =
             format!("Linked spec context (auto-attached; read missing details only via {spec_cmd} or {memory_cmd}):");
         let mut outlines = Vec::new();
         // Keep each heading together with its sections or count the entire spec as omitted.
         let total = linked.len();
+        let mut left_out = total;
         for (index, (id, mut memory)) in linked.into_iter().enumerate() {
             let Some(spec) = self.ledger.spec_get(project.id, id)? else { continue };
             let criteria = self.ledger.spec_criteria_list(project.id, id)?;
             let more = format!("\n(+{} more linked spec(s))", total - index);
-            let limit = TASK_SPEC_CONTEXT_MAX_BYTES - reserve - if index + 1 < total { more.len() } else { 0 };
+            // The specs after this one may be left out: room is kept for what the tail holds then.
+            let limit = TASK_SPEC_CONTEXT_MAX_BYTES
+                - reserve_without(index + 1)
+                - if index + 1 < total { more.len() } else { 0 };
             let start = out.len();
-            append_spec_context(&mut out, &spec, &criteria, &mut memory, &needs, limit);
-            if out.len() > limit {
+            let shown = append_spec_context(&mut out, project.id, &spec, &criteria, &mut memory, &needs, limit);
+            // One with no room for what a prerequisite left is left out as well: the tail tells that.
+            if out.len() > limit || shown == 0 && memory.iter().any(|m| of_a_need(&m.record)) {
                 out.truncate(start);
                 out.push_str(&more);
+                left_out = index;
                 break;
             }
             outlines.push((out.len(), spec.body_md));
         }
-        if !extra.is_empty() {
+        let in_the_tail = tail_without(left_out).count();
+        if in_the_tail > 0 {
             out.push_str(EXTRA_HEADING);
-            context_rows(
-                &mut out,
-                extra.iter().map(memory_context_row),
-                extra.len(),
-                "entries",
-                TASK_SPEC_CONTEXT_MAX_BYTES,
-            );
+            let rows = tail_without(left_out).cloned();
+            context_rows(&mut out, rows, in_the_tail, "entries", TASK_SPEC_CONTEXT_MAX_BYTES);
         }
         // Defer all outlines so even a later spec or a tail memory always takes priority.
         let mut inserted = 0;
@@ -746,9 +780,11 @@ impl Board {
             priority: NativeSpecPriority::Medium,
             objective: spec.objective,
             body_md: String::new(),
+            revision: 0,
             milestones: Vec::new(),
             criteria,
             linked_tasks: Vec::new(),
+            tasks_elsewhere: 0,
             linked_memory: Vec::new(),
             progress: SpecProgressView::default(),
             created_at_ms: 0,
@@ -795,6 +831,7 @@ impl Board {
                 .spec_current_memory(project.id, spec.id)?
                 .into_iter()
                 .map(|SpecMemoryEntry { record, explicit_link, via_task_id }| SpecLinkedMemoryView {
+                    origin_thread: origin_thread(&record, project.id),
                     handle: memory_label(record.seq),
                     kind: record.kind,
                     topic: record.topic,
@@ -822,9 +859,11 @@ impl Board {
             priority: spec.priority,
             objective: spec.objective,
             body_md: spec.body_md,
+            revision: spec.revision,
             milestones: parse_milestones(&spec.milestones_json),
             criteria: criteria.into_iter().map(criterion_view).collect(),
             linked_tasks,
+            tasks_elsewhere: self.ledger.spec_open_tasks_elsewhere(project.id, spec.id)?,
             linked_memory,
             progress,
             created_at_ms: spec.created_at_ms,
@@ -965,7 +1004,8 @@ impl Board {
         })
     }
 
-    /// Updates metadata, Markdown body, milestones, and/or criteria of an existing Native Spec.
+    /// Updates metadata, Markdown body, milestones, and/or criteria of an existing Native Spec. Refused
+    /// where it was updated since the caller read it.
     pub fn native_spec_update(
         &self,
         caller: &Caller,
@@ -992,6 +1032,13 @@ impl Board {
                 .ledger
                 .spec_get_by_slug(live_project.id, &slug)?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
+            if spec.revision != input.expected_revision {
+                return refused(format!(
+                    "spec {slug:?} changed since you read it: it is at revision {} now. Read it again with \
+                     cf4 spec get {slug}, then update it from that revision.",
+                    spec.revision
+                ));
+            }
             let updated = self
                 .ledger
                 .spec_update(
@@ -1013,7 +1060,8 @@ impl Board {
         })
     }
 
-    /// Changes a Native Spec's lifecycle status (`active`, `paused`, `completed`, `archived`).
+    /// Changes a Native Spec's lifecycle status (`active`, `paused`, `completed`, `archived`). Pausing holds,
+    /// and resuming releases, the linked tasks of every thread that shares the spec.
     pub fn native_spec_set_status(
         &self,
         caller: &Caller,
@@ -1033,18 +1081,22 @@ impl Board {
                 .spec_set_status(live_project.id, spec.id, status, self.now())?
                 .ok_or_else(|| BoardError::NotFound(format!("no spec named {slug:?} in this project")))?;
             if status == NativeSpecStatus::Paused {
-                self.hold_queued_tasks_for_paused_spec(live_project.id, spec.id)?;
+                for thread in self.ledger.threads_of_store(live_project.id)? {
+                    self.hold_queued_tasks_for_paused_spec(thread.id, spec.id)?;
+                }
             } else if spec.status == NativeSpecStatus::Paused {
                 // Resumed: the routing guard rechecks every other linked spec and each `--needs`,
                 // and only lined tasks start, so cancelled work stays cancelled.
-                self.dispatch_all_free_slots(live_project.id)?;
+                for thread in self.ledger.threads_of_store(live_project.id)? {
+                    self.dispatch_all_free_slots(thread.id)?;
+                }
             }
             self.build_native_spec_view(&live_project, updated, true)
         })
     }
 
-    /// Holds every task linked to the paused `spec_id` that is given but not yet read (`Queued`)
-    /// back at the head of its member's line, the same member and route kept, then gives each
+    /// Holds every task of the thread `project_id` linked to the paused `spec_id` that is given but not yet
+    /// read (`Queued`) back at the head of its member's line, the same member and route kept, then gives each
     /// slot this frees its next task that may start (`m-4662` #1). Work under way is not
     /// touched, nor a task sent back for rework or moved on after its member read it: that
     /// work has started, and its unread instruction carries what it needs.
@@ -1052,7 +1104,7 @@ impl Board {
     /// Its unread messages are retired as replaced, as an exhausted dispatch's are on
     /// reassignment: never read, so the next give is not taken for a send-back. Unread notes
     /// from people are kept in the brief (never for a `--blind` task).
-    fn hold_queued_tasks_for_paused_spec(&self, project_id: i64, spec_id: i64) -> Result<(), BoardError> {
+    pub(super) fn hold_queued_tasks_for_paused_spec(&self, project_id: i64, spec_id: i64) -> Result<(), BoardError> {
         let now = self.now();
         let mut held_any = false;
         // Newest first: each goes to the head of the line, so the oldest ends up first.
@@ -1112,7 +1164,7 @@ impl Board {
         })
     }
 
-    /// Links a same-project Board task (`task_id`) to a Native Spec.
+    /// Links a Board task of `project`'s own (`task_id`) to a Native Spec its store holds.
     pub fn native_spec_link_task(
         &self,
         caller: &Caller,
@@ -1163,7 +1215,8 @@ impl Board {
         })
     }
 
-    /// Links a same-project CF4 Memory record (`memory_seq`) to a Native Spec.
+    /// Links a CF4 Memory record (`memory_seq`) to a Native Spec: both of the store `project` shares with its
+    /// other threads, whichever wrote them.
     pub fn native_spec_link_memory(
         &self,
         caller: &Caller,
@@ -1701,6 +1754,32 @@ mod tests {
     }
 
     #[test]
+    fn an_update_from_a_revision_that_is_no_longer_the_specs_changes_nothing() {
+        let t = team();
+        t.spec("auth");
+        let read = || t.board.native_spec_get(&t.chief, &t.project, "auth").unwrap();
+        let retitle = |expected_revision, title| {
+            let edit = NativeSpecUpdateInput { expected_revision, title: Some(title), ..Default::default() };
+            t.board.native_spec_update(&t.chief, &t.project, "auth", &edit)
+        };
+        assert_eq!(read().revision, 1);
+        assert_eq!(retitle(1, "First").unwrap().revision, 2);
+
+        let before = read();
+        let why = retitle(1, "Second").unwrap_err().to_string();
+        assert_eq!(
+            why,
+            "spec \"auth\" changed since you read it: it is at revision 2 now. Read it again with \
+             cf4 spec get auth, then update it from that revision."
+        );
+        assert_eq!(read(), before);
+
+        // A change of its status is no update.
+        assert_eq!(t.set_status("auth", NativeSpecStatus::Paused).revision, 2);
+        assert_eq!(retitle(2, "Second").unwrap().title, "Second");
+    }
+
+    #[test]
     fn pause_lets_work_under_way_finish_and_planning_go_on() {
         let t = team();
         t.spec("held");
@@ -1718,8 +1797,11 @@ mod tests {
         let planned = t.board.task_new(&t.chief, &t.project, "Planned", "Later.").unwrap();
         let view = t.link("held", &planned);
         assert_eq!(view.linked_tasks.len(), 3);
-        let edit =
-            NativeSpecUpdateInput { objective: Some("Planned while paused."), ..NativeSpecUpdateInput::default() };
+        let edit = NativeSpecUpdateInput {
+            expected_revision: 1,
+            objective: Some("Planned while paused."),
+            ..NativeSpecUpdateInput::default()
+        };
         t.board.native_spec_update(&t.chief, &t.project, "held", &edit).unwrap();
 
         // Work under way finishes; sent back, it has started already and keeps its note.
@@ -1853,6 +1935,49 @@ mod tests {
         assert!(!text.contains("Dependency and project memory:"), "{text}");
     }
 
+    /// Where a later spec is left out, what a prerequisite saved under it is told in the tail; where that spec is
+    /// shown, under it alone.
+    #[test]
+    fn a_prerequisites_memory_is_told_where_its_spec_is_left_out() {
+        let t = team();
+        let [task, build] = [("Verify", "w1"), ("Build", "w2")].map(|(title, to)| t.given(title, to));
+        t.board.ledger().task_dependencies_add(task.id, &[build.id]).unwrap();
+        let long = "x".repeat(300);
+        let spec = |slug, criteria: &[SpecCriterionInput]| {
+            let input = NativeSpecCreateInput {
+                slug,
+                title: &long,
+                priority: NativeSpecPriority::High,
+                objective: &long,
+                body_md: "",
+                milestones: &[],
+                criteria,
+            };
+            t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
+            t.link(slug, &task);
+        };
+        spec("first", &vec![SpecCriterionInput { seq: None, text: long.clone() }; 20]);
+        spec("second", &[]);
+        t.link("second", &build);
+        memory_record(&t.board, t.project.id, "Needed.", Some(build.id), None);
+        memory_record(&t.board, t.project.id, "Of the task itself.", Some(task.id), None);
+
+        let context = || t.board.task_spec_context(&t.project, task.id, Channel::Cli).unwrap().unwrap();
+        let crowded = context();
+        assert!(crowded.len() <= TASK_SPEC_CONTEXT_MAX_BYTES);
+        assert!(crowded.contains("- first [") && !crowded.contains("- second ["), "{crowded}");
+        let tail =
+            "\n(+1 more linked spec(s))\nDependency and project memory:\n    M-1 [verification/test · fail] Needed.";
+        assert!(crowded.ends_with(tail), "{crowded}");
+
+        for seq in 1..=20 {
+            t.board.native_spec_criterion_accept(&t.chief, &t.project, "first", seq, true).unwrap();
+        }
+        let roomy = context();
+        assert!(roomy.contains("- second [") && !roomy.contains("Dependency and project memory:"), "{roomy}");
+        assert_eq!(roomy.matches("M-1 [").count(), 1, "{roomy}");
+    }
+
     #[test]
     fn attached_sections_use_searchable_titles_outside_code_only_on_informed_tasks() {
         let t = team();
@@ -1860,7 +1985,7 @@ mod tests {
         t.spec("contract");
         t.link("contract", &task);
         let body = "# Top\r\n## Inputs ##\r\n- ```md\n  ## fake\n  ```\n~~~\n## hidden\n~~~\n## Résumé\n### Nested";
-        let update = NativeSpecUpdateInput { body_md: Some(body), ..Default::default() };
+        let update = NativeSpecUpdateInput { expected_revision: 1, body_md: Some(body), ..Default::default() };
         t.board.native_spec_update(&t.chief, &t.project, "contract", &update).unwrap();
         let context = |channel| t.board.task_spec_context(&t.project, task.id, channel).unwrap();
         for channel in [Channel::Cli, Channel::Mcp] {
@@ -1915,7 +2040,7 @@ mod tests {
 
         // A full outline in the first spec would displace the second spec and project memory.
         let headings = format!("## {}\n## End", "é".repeat(85));
-        let update = NativeSpecUpdateInput { body_md: Some(&headings), ..Default::default() };
+        let update = NativeSpecUpdateInput { expected_revision: 1, body_md: Some(&headings), ..Default::default() };
         t.board.native_spec_update(&t.chief, &t.project, "a", &update).unwrap();
         assert_eq!(context(), with_note);
     }
@@ -2120,7 +2245,8 @@ mod tests {
         // Changing one criterion flags it alone; the other acceptance stands.
         let edited = [(1, "Fast"), (2, "Safe under load"), (3, "Small")]
             .map(|(seq, text)| SpecCriterionInput { seq: Some(seq), text: text.into() });
-        let edit = NativeSpecUpdateInput { criteria: Some(&edited), ..NativeSpecUpdateInput::default() };
+        let edit =
+            NativeSpecUpdateInput { expected_revision: 1, criteria: Some(&edited), ..NativeSpecUpdateInput::default() };
         let view = t.board.native_spec_update(&t.chief, &t.project, "evidence", &edit).unwrap();
         let flags: Vec<(bool, bool)> = view.criteria.iter().map(|c| (c.accepted, c.needs_recheck)).collect();
         assert_eq!(flags, [(true, false), (true, true), (false, false)]);
@@ -2333,7 +2459,8 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
             t.board.native_spec_create(&t.chief, &t.project, &input).unwrap();
         }
         t.board.native_spec_criterion_accept(&t.chief, &t.project, "alpha", 1, true).unwrap();
-        let recheck = NativeSpecUpdateInput { recheck_seqs: &[1], ..NativeSpecUpdateInput::default() };
+        let recheck =
+            NativeSpecUpdateInput { expected_revision: 1, recheck_seqs: &[1], ..NativeSpecUpdateInput::default() };
         t.board.native_spec_update(&t.chief, &t.project, "alpha", &recheck).unwrap();
         t.set_status("zeta", NativeSpecStatus::Paused);
         // Private Board and Memory records linked to the specs never travel.
@@ -2473,7 +2600,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
                 &chief_caller,
                 &project,
                 "auth-flow",
-                &NativeSpecUpdateInput { recheck_seqs: &[2], ..NativeSpecUpdateInput::default() },
+                &NativeSpecUpdateInput { expected_revision: 1, recheck_seqs: &[2], ..NativeSpecUpdateInput::default() },
             )
             .unwrap();
         assert_eq!(rechecked.progress.criteria_total, 2);
@@ -2515,6 +2642,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
         assert_eq!(board.task_spec_context(&project, blind_task.id, Channel::Mcp).unwrap(), None);
         let projected = board.native_spec_get(&blind_caller, &project, "auth-flow").unwrap();
         assert!(projected.blind_projected);
+        assert_eq!((projected.revision, projected.tasks_elsewhere), (0, 0));
         assert_eq!(projected.slug, "auth-flow");
         assert_eq!(projected.title, "Auth Flow");
         assert_eq!(projected.objective, "Verify auth.");
@@ -2624,7 +2752,11 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
                     agent,
                     &project,
                     "chief-spec",
-                    &NativeSpecUpdateInput { title: Some("Hijack"), ..NativeSpecUpdateInput::default() },
+                    &NativeSpecUpdateInput {
+                        expected_revision: 1,
+                        title: Some("Hijack"),
+                        ..NativeSpecUpdateInput::default()
+                    },
                 ),
                 Err(BoardError::NotAllowed(_))
             ));
@@ -2671,7 +2803,7 @@ graph TD; A[\"x\"] --> B; click A \"/in/fence\"
                 &Caller::Person,
                 &project,
                 "chief-spec",
-                &NativeSpecUpdateInput { title: Some("X"), ..NativeSpecUpdateInput::default() },
+                &NativeSpecUpdateInput { expected_revision: 1, title: Some("X"), ..NativeSpecUpdateInput::default() },
             ),
             Err(BoardError::Refused(_))
         ));

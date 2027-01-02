@@ -2,10 +2,12 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { MemoryKind } from "../../bindings/MemoryKind";
 import type { MemoryRecordView } from "../../bindings/MemoryRecordView";
 import type { MemoryTopic } from "../../bindings/MemoryTopic";
+import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import { formatUtcTime } from "../boardMessages";
 import { Dialog } from "../parts";
+import { originThreadLabel } from "../projectForms";
 import {
   MEMORY_BASIS_LABELS,
   MEMORY_KIND_LABELS,
@@ -57,9 +59,12 @@ function retirementWords(record: MemoryRecordView, reason: MemoryRetirement): { 
  */
 function MemoryEntry({
   record,
+  origin,
   onWithdraw,
 }: {
   record: MemoryRecordView;
+  /** The thread it came from, where that is another. */
+  origin: string | undefined;
   /** Withdraws this entry and says why it could not; absent where it may not be withdrawn. */
   onWithdraw?: ((handle: string) => Promise<string | null>) | undefined;
 }) {
@@ -122,6 +127,7 @@ function MemoryEntry({
         <span>{memoryActor(record.author, record.authorRole)}</span>
         <span>{MEMORY_BASIS_LABELS[record.basis]}</span>
         {record.limitation !== "none_stated" ? <span>{MEMORY_LIMITATION_LABELS[record.limitation].toLowerCase()}</span> : null}
+        {origin ? <span>from {origin}</span> : null}
         {record.supersedes ? <span>supersedes {record.supersedes}</span> : null}
         {record.sourceTaskId ? <span>{record.sourceTaskId}</span> : record.sourceRemoved ? <span>its task was deleted</span> : null}
         <time dateTime={Number.isFinite(saved.getTime()) ? saved.toISOString() : undefined} title={`Saved ${formatUtcTime(record.createdAtMs)} UTC`}>
@@ -166,6 +172,7 @@ export function ProjectMemoryDialog({
   bridge,
   projectSlug,
   projectName,
+  projects = [],
   archived = false,
   change,
   onClose,
@@ -173,6 +180,8 @@ export function ProjectMemoryDialog({
   bridge: Bridge;
   projectSlug: string;
   projectName: string;
+  /** Every project listed, archived ones too: a thread something came from is called as the sidebar calls it. */
+  projects?: readonly ProjectView[] | undefined;
   /** An archived project's memory is read and searched only. */
   archived?: boolean | undefined;
   /** The board's change count: the entries are read again as the team adds to them. */
@@ -234,7 +243,7 @@ export function ProjectMemoryDialog({
               </span>
             </div>
             <p className="dialog-help">
-              The team records decisions, findings, attempts and verifications for this thread in their own words.
+              The team records decisions, findings, attempts and verifications for this project in their own words.
             </p>
           </div>
           <div className="project-memory-head-actions">
@@ -340,7 +349,12 @@ export function ProjectMemoryDialog({
             <>
               <ol className="memory-entries">
                 {found.records.map((record) => (
-                  <MemoryEntry key={record.handle} record={record} onWithdraw={archived ? undefined : withdraw} />
+                  <MemoryEntry
+                    key={record.handle}
+                    record={record}
+                    origin={record.originThread && originThreadLabel(projects, projectSlug, record.originThread)}
+                    onWithdraw={archived ? undefined : withdraw}
+                  />
                 ))}
               </ol>
               {found.truncated ? (

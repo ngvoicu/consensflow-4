@@ -40,6 +40,7 @@ fn resolve_participant(
         Ok(found.map(|m| ParticipantFilter::Member {
             handle: format!("@{}", m.name),
             is_inspected_seat: inspected.name.eq_ignore_ascii_case(&m.name),
+            is_chief: m.role == MemberRole::Chief,
         }))
     };
     if explicit_handle {

@@ -1,5 +1,6 @@
 import { type CSSProperties, Fragment, type ReactNode } from "react";
 import type { BoardView } from "../../bindings/BoardView";
+import type { ProjectView } from "../../bindings/ProjectView";
 import type { Bridge } from "../../host/bridge";
 import { ChiefColumn } from "../ChiefColumn";
 import { CounselColumn } from "../CounselColumn";
@@ -17,6 +18,7 @@ import type { Workspace } from "./useWorkspace";
 export function WorkspaceColumns({
   bridge,
   host,
+  projects,
   board,
   workspace,
   recoveryActions,
@@ -25,6 +27,7 @@ export function WorkspaceColumns({
 }: {
   bridge: Bridge;
   host: Host;
+  projects: readonly ProjectView[] | null;
   board: BoardView | null;
   workspace: Workspace;
   /** What a member's way out of a limit does here. */
@@ -56,6 +59,7 @@ export function WorkspaceColumns({
     const of = {
       ...terminals,
       project: board.project.slug,
+      projects: projects ?? undefined,
       paused: board.project.paused,
       closed: board.project.closed,
       archived: Boolean(board.project.archived),

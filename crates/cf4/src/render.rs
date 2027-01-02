@@ -2203,15 +2203,15 @@ fn render(channel: Channel, reader: Reader, task_in_full: bool, reply: &BoardRep
                         None => "detached".to_owned(),
                     },
                 };
+                let thread = r.origin_thread.as_ref().map(|name| format!(" · thread: {name}")).unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "{}  {} · {}  by {} ({})  scope: {}",
+                    "{}  {} · {}  by {} ({})  scope: {scope_label}{thread}",
                     r.handle,
                     r.kind.word(),
                     r.topic.word(),
                     r.author,
                     r.author_role,
-                    scope_label,
                 );
                 let _ = writeln!(
                     out,

@@ -4419,7 +4419,15 @@ mod tests {
         assert!(rt.is_project_incarnation_live(project.id, inc_before));
 
         rt.panes.kill(&pane2);
-        let removed = rt.handle(None, Some(&project.slug), None, None, BoardCall::ProjectRemove).unwrap();
+        let removed = rt
+            .handle(
+                None,
+                Some(&project.slug),
+                None,
+                None,
+                BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+            )
+            .unwrap();
         assert!(matches!(removed, BoardReply::ProjectRemoved { .. }));
 
         assert!(!rt.is_project_incarnation_live(project.id, inc_before), "ProjectRemove must retire incarnation");

@@ -43,7 +43,7 @@ window.matchMedia ??= () =>
   }) as MediaQueryList;
 
 /** Every Counsel a project may have, by the names they are offered. */
-const TEN_COUNSELS = ["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel8", "counsel9", "counsel10"];
+const TWELVE_COUNSELS = ["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel8", "counsel9", "counsel10", "counsel11", "counsel12"];
 
 const makeMember = (name: string, role: MemberRole, extra: Partial<MemberView> = {}): MemberView => ({
   name,
@@ -262,7 +262,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
     };
     const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     expect(page.querySelector<HTMLButtonElement>('button[aria-label="Fire chief"]')).toBeNull();
-    // A further Counsel can still be hired (1/10).
+    // A further Counsel can still be hired (1/12).
     expect(page.textContent).toContain("Hire Counsel");
     const fireCounsel = page.querySelector<HTMLButtonElement>('button[aria-label="Fire counsel"]');
     expect(fireCounsel?.disabled).toBe(false);
@@ -285,7 +285,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
     const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     const helps = () => [...page.querySelectorAll(".dialog-help")].map((one) => one.textContent);
     expect(helps()).toContain(
-      "One mandatory Chief of Staff and up to 10 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+      "One mandatory Chief of Staff and up to 12 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
     );
     expect(page.querySelector('.leader-card[data-role="counsel"] .member-meta')?.textContent).toBe("project read-only · approval-gated drafts to Chief");
 
@@ -299,8 +299,8 @@ describe("Counsel in ProjectSettingsDialog", () => {
     expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
   });
 
-  it("holds none to ten Counsels: the next is offered by its own name, and none at ten", async () => {
-    const hired = TEN_COUNSELS;
+  it("holds none to twelve Counsels: the next is offered by its own name, and none at twelve", async () => {
+    const hired = TWELVE_COUNSELS;
     for (let count = 0; count <= hired.length; count += 1) {
       const { bridge } = makeHost();
       const board: BoardView = {
@@ -313,16 +313,16 @@ describe("Counsel in ProjectSettingsDialog", () => {
       };
       const page = await mount(<ProjectSettingsDialog bridge={bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
       expect([...page.querySelectorAll('.leader-card[data-role="counsel"]')].map((card) => card.getAttribute("data-member"))).toEqual(hired.slice(0, count));
-      // Each is fired on its own, whichever of the ten it is.
+      // Each is fired on its own, whichever of the twelve it is.
       for (const name of hired.slice(0, count)) {
         expect(page.querySelector<HTMLButtonElement>(`button[aria-label="Fire ${name}"]`)?.disabled).toBe(false);
       }
       const well = page.querySelector('.leader-empty[data-role="counsel"]:not([data-coordinator])');
-      if (count === 10) {
+      if (count === 12) {
         expect(well).toBeNull();
         expect([...page.querySelectorAll("button")].some((one) => one.textContent === "Hire Counsel")).toBe(false);
       } else {
-        expect(well?.querySelector(".leader-empty-label")?.textContent).toBe(`Counsel (${count}/10)`);
+        expect(well?.querySelector(".leader-empty-label")?.textContent).toBe(`Counsel (${count}/12)`);
         await act(async () => well?.querySelector<HTMLButtonElement>("button")?.click());
         expect(page.querySelector<HTMLInputElement>('input[aria-label="Name of the team member"]')?.value).toBe(hired[count]);
       }
@@ -333,7 +333,7 @@ describe("Counsel in ProjectSettingsDialog", () => {
   });
 });
 
-describe("Copy to Counsel, with ten Counsels", () => {
+describe("Copy to Counsel, with twelve Counsels", () => {
   const typeInto = (field: HTMLSelectElement | HTMLTextAreaElement, value: string) =>
     act(() => {
       const proto = field instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLTextAreaElement.prototype;
@@ -342,7 +342,7 @@ describe("Copy to Counsel, with ten Counsels", () => {
     });
 
   it("sends the copy to the Counsel chosen, and to that one alone", async () => {
-    for (const target of TEN_COUNSELS) {
+    for (const target of TWELVE_COUNSELS) {
       const calls: BoardCall[] = [];
       const bridge: Bridge = {
         onEvent: () => () => undefined,
@@ -359,7 +359,7 @@ describe("Copy to Counsel, with ten Counsels", () => {
         <CopyToCounselDialog
           bridge={bridge}
           project="p"
-          counsels={TEN_COUNSELS.map((name) => makeMember(name, "counsel"))}
+          counsels={TWELVE_COUNSELS.map((name) => makeMember(name, "counsel"))}
           initialText="Check the release notes."
           sourceLabel="m-7"
           onSent={(_id, to) => sentTo.push(to)}
@@ -367,7 +367,7 @@ describe("Copy to Counsel, with ten Counsels", () => {
         />,
       );
       const select = page.querySelector<HTMLSelectElement>('select[aria-label="Target Counsel"]')!;
-      expect([...select.options].map((option) => option.value)).toEqual(TEN_COUNSELS);
+      expect([...select.options].map((option) => option.value)).toEqual(TWELVE_COUNSELS);
       // The first is picked until the person picks another.
       expect(select.value).toBe("counsel");
       typeInto(select, target);

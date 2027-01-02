@@ -133,6 +133,15 @@ pub(crate) fn seq_of(raw: &str) -> Result<u32, String> {
         .ok_or_else(|| "a criterion is named by its number, a positive integer like 2".to_owned())
 }
 
+/// The revision of a spec its update was made from, as `cf4 spec get` shows it.
+fn revision_of(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| "--revision takes the number cf4 spec get <slug> shows, a positive integer like 3".to_owned())
+}
+
 /// Criterion numbers written `2,5` (`cf4 spec update --recheck`, `cf4 spec accept`).
 pub(crate) fn seqs_of(raw: &str) -> Result<Vec<u32>, String> {
     list_of(raw, seq_of)
@@ -300,11 +309,12 @@ fn spec_tool(name: &str) -> Value {
         }),
         "spec_update" => json!({
             "name": name,
-            "description": "Update a spec's title, priority, objective, Markdown body, milestones or criteria. `milestones` and `criteria` each replace the whole list: keep a criterion by giving its `seq` (one left out is removed); a criterion whose text changes is flagged for recheck, and others keep their acceptance. `recheck_seqs` flags criteria affected by the change for recheck.",
+            "description": "Update a spec's title, priority, objective, Markdown body, milestones or criteria. `milestones` and `criteria` each replace the whole list: keep a criterion by giving its `seq` (one left out is removed); a criterion whose text changes is flagged for recheck, and others keep their acceptance. `recheck_seqs` flags criteria affected by the change for recheck. Refused when the spec was updated after the `revision` you read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "slug": slug_prop(),
+                    "revision": { "type": "integer", "minimum": 1, "description": "The spec's revision your change is made from, as spec_get shows it" },
                     "title": { "type": "string", "description": "A new title" },
                     "priority": priority_prop(),
                     "objective": { "type": "string", "description": "A new objective" },
@@ -329,12 +339,12 @@ fn spec_tool(name: &str) -> Value {
                         "description": "Numbers of unchanged criteria the change affects, to flag for recheck"
                     }
                 },
-                "required": ["slug"]
+                "required": ["slug", "revision"]
             }
         }),
         "spec_status" => json!({
             "name": name,
-            "description": "Set a spec's status. Pausing holds unstarted linked tasks. Set active to resume.",
+            "description": "Set a spec's status. Pausing holds unstarted linked tasks in every thread that shares the spec. Set active to resume.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "slug": slug_prop(), "status": status_prop("The new status") },
@@ -438,6 +448,7 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
         },
         "spec_update" => {
             let slug = slug()?;
+            let revision = args.seq("revision")?;
             let title = args.read("title", title_of)?;
             let priority = args.read("priority", priority_of)?;
             let objective = args.text("objective")?;
@@ -475,8 +486,16 @@ pub(crate) fn call_for(tool: &str, given: &Value) -> Result<ToolCall, CatalogErr
                      Nothing was done.",
                 ));
             }
+            let Some(expected_revision) = revision else {
+                return Err(CatalogError::new(
+                    CatalogError::MISSING_ARGUMENT,
+                    "spec_update needs the spec's revision your change is made from. Read it with spec_get \
+                     (cf4 spec get <slug>), then give it as revision. Nothing was done.",
+                ));
+            };
             BoardCall::NativeSpecUpdate {
                 slug,
+                expected_revision,
                 title,
                 priority,
                 objective,
@@ -524,6 +543,7 @@ pub(crate) fn shape(verb: &[&str]) -> Shape {
         },
         "spec update" => Shape {
             values: &[
+                "--revision",
                 "--title",
                 "--priority",
                 "--objective",
@@ -615,6 +635,7 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], member: bool) -> Result<(Com
         ["spec", "update"] => {
             no_more_private(&line.all, 3, &line.written)?;
             let slug = spec_slug(&line.all)?;
+            let revision = line.option_as("--revision", revision_of)?;
             let title = line.option_as("--title", title_of)?;
             let priority = line.option_as("--priority", priority_of)?;
             let objective = line.option("--objective");
@@ -636,8 +657,12 @@ pub(crate) fn parse(line: &mut Line, verb: &[&str], member: bool) -> Result<(Com
                             --milestone, or --recheck"
                     .to_owned());
             }
+            let expected_revision = revision.ok_or(
+                "say the spec's revision your change is made from: --revision <n>. Read it with cf4 spec get <slug>",
+            )?;
             Command::Call(BoardCall::NativeSpecUpdate {
                 slug,
+                expected_revision,
                 title,
                 priority,
                 objective,
@@ -727,13 +752,13 @@ fn items_of(calls: &[BoardCall]) -> String {
     }
 }
 
-/// What `calls`, issued by one command, changed in a spec: `accepted criterion (4)`, `linked T-1, T-2`.
-fn change_of(calls: &[BoardCall]) -> String {
+/// What `calls`, issued by one command, changed in `spec`: `accepted criterion (4)`, `linked T-1, T-2`.
+fn change_of(calls: &[BoardCall], spec: &NativeSpecView) -> String {
     let items = items_of(calls);
     let criteria = if calls.len() == 1 { "criterion" } else { "criteria" };
     match calls.first() {
         Some(BoardCall::NativeSpecCreate { .. }) => "created".to_owned(),
-        Some(BoardCall::NativeSpecUpdate { .. }) => "updated".to_owned(),
+        Some(BoardCall::NativeSpecUpdate { .. }) => format!("updated to revision {}", spec.revision),
         Some(BoardCall::NativeSpecSetStatus { status: NativeSpecStatus::Paused, .. }) => "paused".to_owned(),
         Some(BoardCall::NativeSpecSetStatus { status: NativeSpecStatus::Active, .. }) => "resumed".to_owned(),
         Some(BoardCall::NativeSpecSetStatus { status, .. }) => format!("status {}", status.word()),
@@ -757,7 +782,7 @@ pub fn render_spec_change(calls: &[BoardCall], spec: &NativeSpecView) -> String 
         spec.slug,
         spec.status.word(),
         spec.priority.word(),
-        change_of(calls),
+        change_of(calls, spec),
         progress_line(&spec.progress)
     )
 }
@@ -915,8 +940,20 @@ pub(crate) fn render_spec_view_with(spec: &NativeSpecView, mode: &SpecBodyMode, 
         }
         return out;
     }
-    let _ = writeln!(out, "{} — {} [{} · {}]", spec.slug, spec.title, spec.status.word(), spec.priority.word());
+    let _ = writeln!(
+        out,
+        "{} — {} [{} · {} · revision {}]",
+        spec.slug,
+        spec.title,
+        spec.status.word(),
+        spec.priority.word(),
+        spec.revision
+    );
     let _ = writeln!(out, "Progress: {}", progress_line(&spec.progress));
+    if spec.tasks_elsewhere > 0 {
+        let noun = if spec.tasks_elsewhere == 1 { "task" } else { "tasks" };
+        let _ = writeln!(out, "Open in other threads: {} linked {noun}", spec.tasks_elsewhere);
+    }
     if !spec.objective.trim().is_empty() {
         let _ = writeln!(out, "Objective: {}", spec.objective.trim());
     }
@@ -965,16 +1002,17 @@ pub(crate) fn render_spec_view_with(spec: &NativeSpecView, mode: &SpecBodyMode, 
         let _ = writeln!(out, "Linked memory:");
         for memory in &spec.linked_memory {
             let mut line = format!("  {}  {}/{}", memory.handle, memory.kind.word(), memory.topic.word());
-            // How it came to the spec: linked by hand, from a linked task, or both.
-            match (memory.explicit_link, &memory.via_task_id) {
-                (true, Some(task)) => {
-                    let _ = write!(line, "  (linked, via {task})");
-                }
-                (true, None) => line.push_str("  (linked)"),
-                (false, Some(task)) => {
-                    let _ = write!(line, "  (via {task})");
-                }
-                (false, None) => {}
+            // How it came to the spec: linked by hand, from a linked task, or both; and from which other thread.
+            let came: Vec<String> = [
+                memory.explicit_link.then(|| "linked".to_owned()),
+                memory.via_task_id.as_ref().map(|task| format!("via {task}")),
+                memory.origin_thread.as_ref().map(|thread| format!("from {thread}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !came.is_empty() {
+                let _ = write!(line, "  ({})", came.join(", "));
             }
             if let Some(verdict) = memory.verdict {
                 let _ = write!(line, "  [{}]", verdict.word());
@@ -1181,6 +1219,8 @@ pub(crate) mod tests {
             priority: NativeSpecPriority::High,
             objective: "Host-stored specs".into(),
             body_md: "## Design\n\n```mermaid\ngraph TD; A-->B\n```\n".into(),
+            revision: 1,
+            tasks_elsewhere: 0,
             milestones: vec![SpecMilestoneView {
                 id: "m1".into(),
                 title: "Schema".into(),
@@ -1213,6 +1253,7 @@ pub(crate) mod tests {
                 verdict: Some(MemoryVerdict::Pass),
                 attempt: None,
                 explicit_link: false,
+                origin_thread: None,
                 via_task_id: None,
             }],
             progress: SpecProgressView {
@@ -1234,7 +1275,7 @@ pub(crate) mod tests {
     fn a_spec_is_shown_whole_with_its_criteria_links_and_derived_progress() {
         let shown = render_spec_view(&full_view());
         for says in [
-            "native-specs — Native Specs [paused · high]\n",
+            "native-specs — Native Specs [paused · high · revision 1]\n",
             "Progress: 1/3 criteria accepted, 1 to recheck · 2/5 tasks finished, 1 active, 1 cancelled\n",
             "Objective: Host-stored specs\n",
             "Milestones:\n  m1 Schema [done]: Layout 46\n",
@@ -1246,6 +1287,38 @@ pub(crate) mod tests {
             "Linked memory:\n  M-4  verification/test  [pass]  Guard suite passes\n",
         ] {
             assert!(shown.contains(says), "missing {says:?} in:\n{shown}");
+        }
+    }
+
+    #[test]
+    fn a_spec_that_threads_share_says_what_is_open_elsewhere_and_which_thread_its_memory_is_from() {
+        let mut view = full_view();
+        for never in ["Open in other threads", "from "] {
+            assert!(!render_spec_view(&view).contains(never), "{never}");
+        }
+        view.revision = 7;
+        view.tasks_elsewhere = 1;
+        view.linked_memory[0].origin_thread = Some("Billing".into());
+        for (explicit_link, via, came) in [
+            (false, None, "(from Billing)"),
+            (true, None, "(linked, from Billing)"),
+            (false, Some("T-9"), "(via T-9, from Billing)"),
+            (true, Some("T-9"), "(linked, via T-9, from Billing)"),
+        ] {
+            let entry = &mut view.linked_memory[0];
+            (entry.explicit_link, entry.via_task_id) = (explicit_link, via.map(str::to_owned));
+            let row = format!("  M-4  verification/test  {came}  [pass]  Guard suite passes\n");
+            assert!(render_spec_view(&view).contains(&row), "{came}");
+        }
+        for (count, said) in [(1, "1 linked task"), (3, "3 linked tasks")] {
+            view.tasks_elsewhere = count;
+            for mode in [SpecBodyMode::Compact, SpecBodyMode::Full, SpecBodyMode::Section("Design".into())] {
+                for channel in [Channel::Cli, Channel::Mcp] {
+                    let shown = render_spec_view_with(&view, &mode, channel);
+                    assert!(shown.starts_with("native-specs — Native Specs [paused · high · revision 7]\n"), "{shown}");
+                    assert!(shown.contains(&format!("\nOpen in other threads: {said}\n")), "{shown}");
+                }
+            }
         }
     }
 
@@ -1610,6 +1683,7 @@ pub(crate) mod tests {
             (
                 vec![BoardCall::NativeSpecUpdate {
                     slug: slug(),
+                    expected_revision: 1,
                     title: None,
                     priority: None,
                     objective: Some("x".into()),
@@ -1618,7 +1692,7 @@ pub(crate) mod tests {
                     criteria: None,
                     recheck_seqs: Vec::new(),
                 }],
-                "updated",
+                "updated to revision 1",
             ),
             (vec![BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Paused }], "paused"),
             (vec![BoardCall::NativeSpecSetStatus { slug: slug(), status: NativeSpecStatus::Active }], "resumed"),

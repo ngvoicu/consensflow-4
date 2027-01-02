@@ -4922,6 +4922,7 @@ mod lost_link {
                     ended_at_ms: 2,
                     cut: false,
                     task_id: Some(earlier.id),
+                    origin_thread: None,
                 },
             )
             .unwrap();

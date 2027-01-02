@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { MemberView } from "../bindings/MemberView";
+import type { ProjectView } from "../bindings/ProjectView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -50,6 +51,7 @@ export function cardAsked(cards: Card[], member: string, task: string | null): s
 export function TerminalCard({
   bridge,
   project,
+  projects,
   paused = false,
   closed = false,
   archived = false,
@@ -71,6 +73,8 @@ export function TerminalCard({
 }: {
   bridge: Bridge;
   project: string;
+  /** Every project listed: History says by it which thread a fork's earlier conversations were held in. */
+  projects?: readonly ProjectView[] | undefined;
   paused?: boolean | undefined;
   closed?: boolean | undefined;
   /** Archived, and so paused: restored (to closed) before it is resumed. */
@@ -423,7 +427,7 @@ export function TerminalCard({
           onClose={() => setSwitching(false)}
         />
       ) : null}
-      {reading ? <HistoryDialog bridge={bridge} project={project} member={member} counsels={counsels} onClose={() => setReading(false)} /> : null}
+      {reading ? <HistoryDialog bridge={bridge} project={project} projects={projects} member={member} counsels={counsels} onClose={() => setReading(false)} /> : null}
       {paneId ? (
         <TerminalPane
           bridge={bridge}

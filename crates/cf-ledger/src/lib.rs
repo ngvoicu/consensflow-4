@@ -178,6 +178,8 @@ pub struct Project {
     pub id: i64,
     pub workspace_id: i64,
     pub workspace_name: String,
+    /// What it shares its memory and specs by: threads of one store read and write the same.
+    pub store_id: i64,
     /// The short name of the thread it was forked from; none where it was not, or where that one was
     /// removed since.
     pub forked_from: Option<String>,
@@ -482,6 +484,9 @@ pub struct EarlierConversation {
     pub cut: bool,
     /// Task id for an archived worker task conversation (`None` for coordinator conversations, `A2-04`).
     pub task_id: Option<i64>,
+    /// The thread it was held in, for a conversation a fork keeps of its source's: whole as it is, under a name
+    /// no harness knows. None for the member's own.
+    pub origin_thread: Option<String>,
 }
 
 /// An active conversation row held by a member (`task_id = None` for coordinators, `Some(id)` for
@@ -518,6 +523,9 @@ pub enum Sayer {
     /// The coordinator's reasoning, in the words its harness wrote of it; none where its
     /// harness kept it unreadable.
     Reasoning,
+    /// The Chief, writing to the Consensus Coordinator on the board of the thread a fork was made from. Found in
+    /// the conversations a fork keeps alone: no harness's record has it.
+    Chief,
 }
 
 impl Sayer {
@@ -528,6 +536,7 @@ impl Sayer {
             Self::Summary => "summary",
             Self::Tool => "tool",
             Self::Reasoning => "reasoning",
+            Self::Chief => "chief",
         }
     }
 
@@ -539,6 +548,7 @@ impl Sayer {
             "summary" => Some(Self::Summary),
             "tool" => Some(Self::Tool),
             "reasoning" => Some(Self::Reasoning),
+            "chief" => Some(Self::Chief),
             _ => None,
         }
     }
@@ -579,6 +589,8 @@ pub struct SaidConversation {
     pub lines: Vec<SaidLine>,
     pub copied_at_ms: Option<u64>,
     pub missing: Option<String>,
+    /// Kept by a fork of its source's conversation ([`EarlierConversation::origin_thread`]).
+    pub frozen: bool,
 }
 
 /// What a conversation's last terminal was started on, and when.

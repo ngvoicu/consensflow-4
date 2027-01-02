@@ -1,5 +1,8 @@
 //! A worker's history over its archived and active tasks, and tasks continued with `--after`.
 
+use cf_ledger::Sayer;
+
+use super::threads::{copied_said, forked};
 use super::*;
 
 #[tokio::test]
@@ -1094,5 +1097,82 @@ mod delayed_export {
                 assert!(items[a + 1..b].iter().any(|i| i.text == word));
             }
         });
+    }
+}
+
+/// The Chief of a fork reads what was said in the source first, under a heading that names it, and then its own
+/// conversation, with the hand-over in it. The Chief's words to the Coordinator are found by the Chief's name.
+#[tokio::test]
+async fn a_forks_history_begins_with_what_was_said_in_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let source = project_of(&rt, tmp.path(), "site");
+    let ledger = rt.board.ledger();
+    let boss = member_on(&rt, &source, "boss", MemberRole::Chief, "mock", None);
+    let lead = member_on(&rt, &source, "lead", MemberRole::Counsel, "mock", None);
+    ledger.member_set_consensus(lead.id, true, false).unwrap();
+    ledger.conversation_set(boss.id, None, "mock", "of-boss", 60_000).unwrap();
+    ledger.conversation_launched(boss.id, None, Some("Opus"), Some("high"), 60_000).unwrap();
+    copied_said(&rt, &boss, ("mock", "of-boss"), &[(Sayer::Person, "Add refunds.")], 120_000, None);
+    for (from, body) in [(Party::Member(boss.id), "Ask about refunds."), (Party::Person, "And keep it short.")] {
+        let message = cf_ledger::NewMessage {
+            project_id: source.id,
+            to: Party::Member(lead.id),
+            from,
+            task_id: None,
+            kind: cf_proto::MessageKind::Note,
+            body,
+            reply_to: None,
+            subject_member_id: None,
+        };
+        let message = ledger.message_add(&message, NOW).unwrap();
+        ledger.mark_read(&[message.id], NOW).unwrap();
+    }
+
+    let fork = forked(&rt, &source, "Billing");
+    let keeper = ledger.member_by_name(fork.id, "boss").unwrap().unwrap();
+    ledger.run_grant_issue("rg-boss", keeper.id, None, 1, NOW).unwrap();
+    ledger.conversation_set(keeper.id, None, "mock", "of-the-fork", NOW).unwrap();
+    let reads = |pass: Option<&str>, of: Option<&str>, participant: Option<&str>| {
+        let call = BoardCall::History {
+            message_id: None,
+            of: of.map(str::to_owned),
+            page: None,
+            find: None,
+            tools: false,
+            before: None,
+            limit: None,
+            participant: participant.map(str::to_owned),
+            dialogue: false,
+        };
+        let BoardReply::History { text, items, .. } = rt.handle(pass, Some(&fork.slug), None, None, call).unwrap()
+        else {
+            panic!("expected History");
+        };
+        (text, items)
+    };
+
+    // Its hand-over shows in its own history once it is read.
+    rt.board.inbox(&Caller::Member(keeper), &fork).unwrap();
+    let (text, items) = reads(Some("rg-boss"), None, None);
+    let heading =
+        format!("── the Chief on mock (Opus · high), 1970-01-01 00:01 UTC to {}", cf_engine::history::utc(NOW));
+    let kept = format!(
+        "{heading}, in \"site\" before this thread was forked ──\n(kept as it was then: T-<n> and m-<n> in it are that thread's and cannot be opened here)\n\n\
+         The person: Add refunds.\n\n── the Chief on mock, now, since "
+    );
+    assert!(text.contains(&kept), "{text}");
+    let origin = |item: &cf_proto::HistoryItemView| item.meta.as_ref().and_then(|meta| meta.origin_thread.clone());
+    let [first, asked, now, handed] = &items[..] else { panic!("{items:?}") };
+    // The window is given the thread apart from the heading.
+    assert_eq!((first.text.as_str(), origin(first).as_deref()), (&*format!("{heading} ──"), Some("site")));
+    assert_eq!((asked.text.as_str(), origin(now)), ("Add refunds.", None));
+    assert!(handed.text.starts_with("You are the Chief of a new thread, forked from \"site\""), "{handed:?}");
+
+    for (participant, theirs, others) in
+        [("boss", "The Chief: Ask about refunds.", "keep it short"), ("user", "keep it short", "Ask about refunds.")]
+    {
+        let (text, _) = reads(None, Some("lead"), Some(participant));
+        assert!(text.contains(theirs) && !text.contains(others), "{participant}: {text}");
     }
 }

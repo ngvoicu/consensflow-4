@@ -212,35 +212,81 @@ fn parse_global_rules_state(stored: &serde_json::Value) -> GlobalRulesState {
 }
 
 impl Ledger {
-    /// Writes down a project as the one thread of a new workspace of its name.
+    /// The store whose memory and specs a thread has with the others of it; none where the thread is gone.
+    pub(crate) fn store_of(&self, project_id: i64) -> Result<Option<i64>, LedgerError> {
+        self.one("SELECT store_id FROM projects WHERE id = ?1", [project_id], |row| Ok(Ok(row.get(0)?)))
+    }
+
+    /// The threads that share a thread's memory and specs and are not archived: itself first.
+    pub fn threads_of_store(&self, project_id: i64) -> Result<Vec<Project>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {PROJECT_COLS} FROM projects
+                 WHERE store_id = (SELECT store_id FROM projects WHERE id = ?1) AND archived_at_ms IS NULL
+                 ORDER BY id IS ?1 DESC, id"
+            ),
+            [project_id],
+            |row| project_row(row).map(Ok),
+        )
+    }
+
+    /// Whether any other thread, archived ones counted, shares the store of the thread `project_id`: removed
+    /// without one, a thread takes its memory and its specs with it ([`Self::project_remove`]).
+    pub fn store_has_other_threads(&self, project_id: i64) -> Result<bool, LedgerError> {
+        let found = self.one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM projects WHERE store_id = (SELECT store_id FROM projects WHERE id = ?1) AND id <> ?1
+             )",
+            [project_id],
+            |row| Ok(Ok(row.get(0)?)),
+        )?;
+        Ok(found.unwrap_or_default())
+    }
+
+    /// Writes down a project as the one thread of a new workspace of its name, with a store of its own.
     pub fn project_add(&self, slug: &str, name: &str, dir: &str, now_ms: u64) -> Result<Project, LedgerError> {
         self.atomic(|| {
             self.exec("INSERT INTO workspaces (name) VALUES (?1)", [name])?;
             let workspace_id = self.conn().last_insert_rowid();
-            self.project_add_in_workspace(workspace_id, None, slug, name, dir, now_ms)
+            self.exec("INSERT INTO project_stores DEFAULT VALUES", [])?;
+            let store_id = self.conn().last_insert_rowid();
+            self.exec(
+                "INSERT INTO projects (workspace_id, store_id, slug, name, dir, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![workspace_id, store_id, slug, name, dir, ms(now_ms)],
+            )?;
+            self.project_just_added()
         })
     }
 
-    /// Writes down another thread of a workspace: an empty board, which names the thread it is a fork of
-    /// where it is one.
-    pub fn project_add_in_workspace(
+    /// Writes down another thread of `source`'s workspace, in its folder: an empty board, which shares
+    /// its memory and specs, and names it where it is a fork of it.
+    pub fn project_thread_add(
         &self,
-        workspace_id: i64,
-        forked_from_id: Option<i64>,
+        source: i64,
+        fork: bool,
         slug: &str,
         name: &str,
-        dir: &str,
         now_ms: u64,
     ) -> Result<Project, LedgerError> {
         self.atomic(|| {
-            self.exec(
-                "INSERT INTO projects (workspace_id, forked_from_id, slug, name, dir, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![workspace_id, forked_from_id, slug, name, dir, ms(now_ms)],
-            )?;
-            let id = self.conn().last_insert_rowid();
-            self.project(id)?.ok_or_else(|| LedgerError::Unknown(format!("project {id}, just written")))
+            let added = self
+                .conn()
+                .prepare_cached(
+                    "INSERT INTO projects (workspace_id, store_id, forked_from_id, slug, name, dir, created_at_ms)
+                     SELECT workspace_id, store_id, iif(?2, id, NULL), ?3, ?4, dir, ?5 FROM projects WHERE id = ?1",
+                )?
+                .execute(params![source, fork, slug, name, ms(now_ms)])?;
+            if added == 0 {
+                return Err(LedgerError::Unknown(format!("project {source} is gone")));
+            }
+            self.project_just_added()
         })
+    }
+
+    fn project_just_added(&self) -> Result<Project, LedgerError> {
+        let id = self.conn().last_insert_rowid();
+        self.project(id)?.ok_or_else(|| LedgerError::Unknown(format!("project {id}, just written")))
     }
 
     /// Gives a thread (`projects` row) another name to be shown by, without changing its
@@ -467,9 +513,9 @@ impl Ledger {
     pub fn project_remove(&self, id: i64) -> Result<(), LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
-            let Some((created_at_ms, workspace_id)) = conn
-                .prepare_cached("SELECT created_at_ms, workspace_id FROM projects WHERE id = ?1")?
-                .query_row([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            let Some((created_at_ms, workspace_id, store_id)) = conn
+                .prepare_cached("SELECT created_at_ms, workspace_id, store_id FROM projects WHERE id = ?1")?
+                .query_row([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
                 .optional()?
             else {
                 return Ok(());
@@ -481,14 +527,32 @@ impl Ledger {
             let blind_high = format!("blind_session:{id};");
             conn.prepare_cached("DELETE FROM app_settings WHERE key >= ?1 AND key < ?2")?
                 .execute(params![blind_low, blind_high])?;
-            conn.prepare_cached("DELETE FROM project_specs WHERE project_id = ?1")?.execute([id])?;
+            // What the other threads of its store keep of it, while its tasks and its name are still there. The
+            // memory of a cancelled task stays out of sight.
+            conn.prepare_cached(
+                "UPDATE project_memory SET source_cancelled = 1
+                 WHERE source_task_id IN (SELECT id FROM tasks WHERE project_id = ?1 AND state = 'cancelled')",
+            )?
+            .execute([id])?;
+            // What a spec shows of its tasks' memory it shows by hand from here on.
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO spec_memory_links (spec_id, memory_id)
+                 SELECT l.spec_id, m.id
+                 FROM tasks AS t
+                 JOIN spec_task_links AS l ON l.task_id = t.id
+                 JOIN project_memory AS m ON m.source_task_id = t.id
+                 WHERE t.project_id = ?1 AND m.source_cancelled = 0",
+            )?
+            .execute([id])?;
+            conn.prepare_cached(
+                "UPDATE project_memory SET origin_thread = (SELECT name FROM projects WHERE id = ?1)
+                 WHERE project_id = ?1",
+            )?
+            .execute([id])?;
             // With their members and runs, which name the members and rounds deleted below.
             conn.prepare_cached("DELETE FROM project_routines WHERE project_id = ?1")?.execute([id])?;
             // With their participants, who name the members deleted below.
             conn.prepare_cached("DELETE FROM consensus_rounds WHERE project_id = ?1")?.execute([id])?;
-            conn.prepare_cached("UPDATE project_memory SET supersedes_id = NULL WHERE project_id = ?1")?
-                .execute([id])?;
-            conn.prepare_cached("DELETE FROM project_memory WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("UPDATE messages SET reply_to = NULL WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM messages WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached(
@@ -500,6 +564,11 @@ impl Ledger {
             conn.prepare_cached("DELETE FROM tasks WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM members WHERE project_id = ?1")?.execute([id])?;
             conn.prepare_cached("DELETE FROM projects WHERE id = ?1")?.execute([id])?;
+            // With its memory and its specs.
+            conn.prepare_cached(
+                "DELETE FROM project_stores WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE store_id = ?1)",
+            )?
+            .execute([store_id])?;
             conn.prepare_cached(
                 "DELETE FROM workspaces WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE workspace_id = ?1)",
             )?

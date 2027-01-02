@@ -8,6 +8,7 @@ use cf_proto::MemberSessionSpec;
 use serde_json::json;
 
 use super::super::external_sessions::{imported_record, record_since_import};
+use super::threads::{frozen_of, thread_call};
 use super::*;
 
 const ID: &str = "019bca11-1234-7abc-8000-0123456789ab";
@@ -1115,14 +1116,14 @@ async fn invalid_or_conflicting_imports_never_create_a_partial_team() {
     assert!(rt.board.ledger().projects().unwrap().is_empty());
 }
 
-/// The Chief, ten Counsels and the Coordinator may each continue a session; a thirteenth is refused
+/// The Chief, twelve Counsels and the Coordinator may each continue a session; a fifteenth is refused
 /// with nothing made.
 #[tokio::test]
-async fn every_standing_member_may_continue_a_session_and_no_thirteenth() {
+async fn every_standing_member_may_continue_a_session_and_no_fifteenth() {
     let tmp = tempfile::tempdir().unwrap();
     let home = cf_base::paths::canonical(tmp.path()).unwrap();
     let rt = runtime(&home);
-    let names = ["chief", "lead", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"];
+    let names = ["chief", "lead", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12"];
     let mut call = project_start(&home, "unused");
     let BoardCall::ProjectStart { members, sessions, .. } = &mut call else { unreachable!() };
     members.extend(
@@ -1138,11 +1139,11 @@ async fn every_standing_member_may_continue_a_session_and_no_thirteenth() {
             MemberSessionSpec { member: (*name).into(), session_id: format!("saved-{name}") }
         })
         .collect();
-    let mut thirteen = call.clone();
-    let BoardCall::ProjectStart { sessions, .. } = &mut thirteen else { unreachable!() };
+    let mut fifteen = call.clone();
+    let BoardCall::ProjectStart { sessions, .. } = &mut fifteen else { unreachable!() };
     sessions.push(MemberSessionSpec { member: "helper".into(), session_id: "saved-helper".into() });
-    let refused = rt.handle(None, None, None, None, thirteen).unwrap_err().to_string();
-    assert!(refused.contains("up to ten Counsels"), "{refused}");
+    let refused = rt.handle(None, None, None, None, fifteen).unwrap_err().to_string();
+    assert!(refused.contains("up to twelve Counsels"), "{refused}");
     assert!(rt.board.ledger().projects().unwrap().is_empty());
 
     rt.handle(None, None, None, None, call).unwrap();
@@ -1373,6 +1374,35 @@ async fn compaction_cannot_publish_earlier_context_even_on_a_late_switch_copy() 
         .unwrap_err()
         .to_string()
         .contains("claimed"));
+}
+
+/// A fork of a thread whose Chief continues an outside session keeps what was said since the import, and nothing
+/// from before it: not in its history, and not in a hand-over.
+#[tokio::test]
+async fn a_fork_keeps_nothing_from_before_its_sources_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = cf_base::paths::canonical(tmp.path()).unwrap();
+    let rt = runtime(&home);
+    let project = project_of(&rt, &home, "site");
+    let file = pi_record(&home, Path::new(&project.dir), "saved");
+    continuing(&rt, &project, "pi", "saved");
+    append(
+        &file,
+        json!({"type":"message","id":"b","parentId":"a","message":{"role":"user","content":[{"type":"text","text":"after-import"}]}}),
+    );
+    append(&file, json!({"type":"compaction","id":"c","parentId":"b","summary":"private-before-import in summary"}));
+
+    let reply = rt.handle(None, Some("site"), None, None, thread_call("Billing", true)).unwrap();
+    let BoardReply::ProjectStarted { project: fork, .. } = reply else { panic!("{reply:?}") };
+    let ledger = rt.board.ledger();
+    let fork = ledger.project_by_slug(&fork.slug).unwrap().unwrap();
+    let chief = ledger.member_by_name(fork.id, "chief").unwrap().unwrap();
+    let kept = frozen_of(&rt, &chief);
+    let lines: Vec<&str> = kept.iter().flat_map(|copy| &copy.lines).map(|line| line.text.as_str()).collect();
+    assert_eq!(lines, ["after-import"]);
+    let told = history(&rt, &fork.slug, "chief");
+    assert!(told.contains("after-import") && !told.contains("private-before-import"), "{told}");
+    assert!(ledger.external_session_get(chief.id).unwrap().is_none(), "the session stays the source's");
 }
 
 #[tokio::test]

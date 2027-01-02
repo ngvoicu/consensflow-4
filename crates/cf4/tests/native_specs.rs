@@ -90,7 +90,7 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     );
     let created = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     for says in [
-        "native-specs — Native Specs [active · high]\n",
+        "native-specs — Native Specs [active · high · revision 1]\n",
         "Objective: Host-stored specs\n",
         "  m1 Schema [done]: Layout 46: shipped\n  m2 CLI\n",
         "  [ ] (1) Isolated per project\n  [ ] (2) Ratio 3:1 holds\n",
@@ -108,7 +108,10 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
         "{other}"
     );
     let other = ok(&host, &slug, person, &["spec", "get", "export-guard"], "").await;
-    assert!(other.contains("export-guard — Guard [active · medium]") && other.contains("Second body"), "{other}");
+    assert!(
+        other.contains("export-guard — Guard [active · medium · revision 1]") && other.contains("Second body"),
+        "{other}"
+    );
     let (code, _, err) = cf4(&host, &slug, person, &["spec", "create", "native-specs", "--title", "Again"], "").await;
     assert!(code != 0 && err.starts_with("cf4: "), "{code} {err}");
 
@@ -141,6 +144,8 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
             "spec",
             "update",
             "native-specs",
+            "--revision",
+            "1",
             "--criterion",
             "1:Isolated per project and folder",
             "--criterion",
@@ -153,17 +158,18 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     .await;
     assert_eq!(
         updated,
-        "native-specs [active · high] — updated\nProgress: 1/3 criteria accepted, 1 to recheck · 0/0 tasks finished\n"
+        "native-specs [active · high] — updated to revision 2\nProgress: 1/3 criteria accepted, 1 to recheck · 0/0 tasks finished\n"
     );
     let updated = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     for says in [
+        "native-specs — Native Specs [active · high · revision 2]\n",
         "  [ ] (1) Isolated per project and folder  [recheck]\n",
         "  [x] (2) Ratio 3:1 holds  (accepted",
         "  [ ] (3) Exported offline\n",
     ] {
         assert!(updated.contains(says), "missing {says:?} in:\n{updated}");
     }
-    ok(&host, &slug, person, &["spec", "update", "native-specs", "--recheck", "2"], "").await;
+    ok(&host, &slug, person, &["spec", "update", "native-specs", "--revision", "2", "--recheck", "2"], "").await;
     let rechecked = ok(&host, &slug, person, &["spec", "get", "native-specs"], "").await;
     assert!(rechecked.contains("  [ ] (2) Ratio 3:1 holds  [recheck]  (accepted"), "{rechecked}");
     let undone = ok(&host, &slug, person, &["spec", "accept", "native-specs", "2", "--undo"], "").await;
@@ -293,6 +299,15 @@ async fn every_spec_subcommand_runs_against_a_real_host() {
     assert!(code == 1 && out.is_empty() && err.starts_with("cf4: "), "{code} {out} {err}");
     let (code, _, err) = cf4(&host, &slug, person, &["spec", "update", "native-specs"], "").await;
     assert!(code == 2 && err.contains("say what to update"), "{code} {err}");
+    let renamed = ["spec", "update", "native-specs", "--title", "Renamed"];
+    let (code, _, err) = cf4(&host, &slug, person, &renamed, "").await;
+    assert!(code == 2 && err.contains("--revision <n>. Read it with cf4 spec get <slug>"), "{code} {err}");
+    // Made from a revision that is no longer the spec's, a change is refused whole.
+    let (code, _, err) = cf4(&host, &slug, person, &[&renamed[..], &["--revision", "1"]].concat(), "").await;
+    assert!(
+        code == 1 && err.contains("spec \"native-specs\" changed since you read it: it is at revision 3 now."),
+        "{code} {err}"
+    );
     host.stop().await;
 }
 
@@ -405,7 +420,11 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
         text(&answers[2]),
         "mcp-spec [active · medium] — accepted criterion (1)\nProgress: 1/1 criteria accepted · 0/0 tasks finished\n"
     );
-    assert!(text(&answers[3]).starts_with("mcp-spec — Over MCP [active · medium]\n"), "{}", text(&answers[3]));
+    assert!(
+        text(&answers[3]).starts_with("mcp-spec — Over MCP [active · medium · revision 1]\n"),
+        "{}",
+        text(&answers[3])
+    );
     assert!(text(&answers[3]).contains("  [x] (1) Reads back  (accepted"), "{}", text(&answers[3]));
     // A bad argument is refused before the host is asked, and its value is never repeated.
     assert_eq!(answers[4]["result"]["isError"], true);
@@ -470,6 +489,66 @@ async fn the_spec_tools_over_a_real_mcp_server_are_each_roles_own() {
     assert_eq!(answers[2]["result"]["_meta"]["errorCode"], "UNKNOWN_TOOL");
     let (_, listed, _) = cf4(&host, &slug, &[], &["spec", "list"], "").await;
     assert!(!listed.contains("not-mine"), "{listed}");
+    host.stop().await;
+}
+
+/// Over the command line and over MCP alike: a spec says its revision, what is open of it in the other
+/// threads and which of them its memory is from; a change of it is made from the revision read.
+#[tokio::test]
+async fn threads_read_and_change_one_spec_and_see_where_its_work_and_memory_are() {
+    let (host, source) = host_with_project().await;
+    let spec = ["spec", "create", "auth", "--title", "Auth"];
+    ok(&host, &source, &[], &spec, "").await;
+    ok(&host, &source, &[], &["project", "thread", "Billing"], "").await;
+    let thread = format!("{source}-billing");
+
+    let chief = host.live_grant(&source, "chief", None).await;
+    let env = [("CF4_MEMBER", chief.as_str()), ("CF4_ROLE", "chief")];
+    let save = ["memory", "save", "--kind", "finding", "--topic", "test", "--summary", "Tests are slow"];
+    ok(&host, &source, &env, &save, "").await;
+    ok(&host, &source, &env, &["spec", "link", "auth", "M-1"], "").await;
+    for (title, open) in [("First", "1 linked task"), ("Second", "2 linked tasks")] {
+        ok(&host, &source, &env, &["task", "new", title, "--brief", "Do it", "--spec", "auth"], "").await;
+        let shown = ok(&host, &thread, &[], &["spec", "get", "auth"], "").await;
+        assert!(shown.contains(&format!("\nOpen in other threads: {open}\n")), "{shown}");
+        assert!(!shown.contains("Linked tasks:"), "{shown}");
+    }
+
+    // The thread it came from is named in the other alone.
+    let billing = host.live_grant(&thread, "chief", None).await;
+    let calls = [
+        tool_call(1, "spec_get", json!({ "slug": "auth" })),
+        tool_call(2, "memory_search", json!({})),
+        tool_call(3, "spec_update", json!({ "slug": "auth", "title": "Sign in" })),
+        tool_call(4, "spec_update", json!({ "slug": "auth", "title": "Sign in", "revision": 1 })),
+        tool_call(5, "spec_get", json!({ "slug": "auth" })),
+    ];
+    let answers = mcp(&host, &thread, &billing, "chief", &calls).await;
+    let text = |at: usize| answers[at]["result"]["content"][0]["text"].as_str().unwrap();
+    let by_cli = ok(&host, &thread, &[], &["memory", "search"], "").await;
+    for (shown, says) in [
+        (text(0), "auth — Auth [active · medium · revision 1]\n"),
+        (text(0), "\nOpen in other threads: 2 linked tasks\n"),
+        (text(0), &format!("  M-1  finding/test  (linked, from {source})  Tests are slow\n")),
+        (text(1), &format!("scope: project · thread: {source}\n")),
+        (&by_cli, &format!("scope: project · thread: {source}\n")),
+        (text(2), "Read it with spec_get (cf4 spec get <slug>), then give it as revision. Nothing was done."),
+        (text(3), "auth [active · medium] — updated to revision 2\n"),
+        (text(4), "auth — Sign in [active · medium · revision 2]\n"),
+    ] {
+        assert!(shown.contains(says), "missing {says:?} in:\n{shown}");
+    }
+    let here = ok(&host, &source, &env, &["spec", "get", "auth"], "").await;
+    assert!(here.contains("  M-1  finding/test  (linked)  Tests are slow\n"), "{here}");
+    assert!(here.contains("Linked tasks:") && !here.contains("Open in other threads"), "{here}");
+    assert!(!ok(&host, &source, &env, &["memory", "search"], "").await.contains("thread:"));
+
+    // The Chief that read revision 1 before the other changed it reads the spec again.
+    let update = |revision| ["spec", "update", "auth", "--title", "Log in", "--revision", revision];
+    let (code, _, err) = cf4(&host, &source, &env, &update("1"), "").await;
+    assert!(code == 1 && err.contains("it is at revision 2 now. Read it again with cf4 spec get auth"), "{err}");
+    let updated = ok(&host, &source, &env, &update("2"), "").await;
+    assert!(updated.starts_with("auth [active · medium] — updated to revision 3\n"), "{updated}");
     host.stop().await;
 }
 
@@ -681,9 +760,10 @@ fn only_the_chief_writes_specs_via_member_tools() {
         ),
         (
             "spec_update",
-            json!({ "slug": "native-specs", "recheck_seqs": [2] }),
+            json!({ "slug": "native-specs", "revision": 1, "recheck_seqs": [2] }),
             BoardCall::NativeSpecUpdate {
                 slug: s(),
+                expected_revision: 1,
                 title: None,
                 priority: None,
                 objective: None,
@@ -762,7 +842,7 @@ async fn task_new_links_specs_and_all_memory_kinds_before_first_cli_and_mcp_deli
         ok(&host, &slug, &[], &["spec", "create", spec, "--title", "Release evidence"], "").await;
     }
     let body = "## Inputs\n~~~md\n## Fake\n~~~\n## Résumé ##\nRelease details";
-    ok(&host, &slug, &[], &["spec", "update", "evidence", "--body", "-"], body).await;
+    ok(&host, &slug, &[], &["spec", "update", "evidence", "--revision", "1", "--body", "-"], body).await;
     ok(&host, &slug, &chief_env, &["task", "new", "Earlier", "--brief", "Record results", "--spec", "evidence"], "")
         .await;
     for (kind, summary, flags) in [
@@ -952,6 +1032,8 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
         priority: NativeSpecPriority::High,
         objective: "Sign in safely".into(),
         body_md: "Private design notes".into(),
+        revision: 7,
+        tasks_elsewhere: 3,
         milestones: vec![SpecMilestoneView {
             id: "m1".into(),
             title: "Milestone".into(),
@@ -980,6 +1062,7 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
             verdict: Some(cf_proto::MemoryVerdict::Fail),
             attempt: None,
             explicit_link: true,
+            origin_thread: Some("Billing".into()),
             via_task_id: Some("T-4".into()),
         }],
         progress: SpecProgressView { criteria_total: 2, criteria_accepted: 2, tasks_total: 1, ..Default::default() },
@@ -1005,6 +1088,9 @@ fn a_blind_view_never_prints_status_priority_acceptors_tasks_or_memory() {
         "T-4",
         "rev-earlier",
         "M-9",
+        "revision",
+        "other threads",
+        "Billing",
         "verdict",
         "fail",
     ] {
@@ -1067,7 +1153,10 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     ok(&host, &proj_a, person, &["project", "remove"], "").await;
 
     let b_after_delete = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
-    assert!(b_after_delete.starts_with("payments — Payments Hardening [active · high]"), "{b_after_delete}");
+    assert!(
+        b_after_delete.starts_with("payments — Payments Hardening [active · high · revision 1]"),
+        "{b_after_delete}"
+    );
     assert!(b_after_delete.contains("  [ ] (1) Duplicate charge keys return original receipt\n"), "{b_after_delete}");
 
     // 2. Accept criterion 1, edit criterion 2 (sets recheck flag), link a memory entry, and create
@@ -1081,6 +1170,8 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
             "spec",
             "update",
             "payments",
+            "--revision",
+            "1",
             "--criterion",
             "1:Duplicate charge keys return original receipt",
             "--criterion",
@@ -1250,7 +1341,7 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     assert!(archived_get.starts_with("payments — Payments Hardening"), "{archived_get}");
     let archived_export = ok(&host, &proj_b, person, &["spec", "export", "payments"], "").await;
     assert!(archived_export.contains("Payments Hardening"), "{archived_export}");
-    let archived_write = ["spec", "update", "payments", "--title", "Renamed"];
+    let archived_write = ["spec", "update", "payments", "--revision", "2", "--title", "Renamed"];
     let (c_arch_write, _, err_arch_write) = cf4(&host, &proj_b, person, &archived_write, "").await;
     assert_ne!(c_arch_write, 0, "archived project must refuse spec writes");
     assert!(err_arch_write.contains("archived"), "{err_arch_write}");
@@ -1265,7 +1356,7 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     // Verify EVERY piece of Native Spec state survived intact across archive, restore, restart, and switch!
     let survived_payments = ok(&host, &proj_b, person, &["spec", "get", "payments"], "").await;
     for expected in [
-        "payments — Payments Hardening [active · high]",
+        "payments — Payments Hardening [active · high · revision 2]",
         "Objective: Idempotent charge retries.",
         "  [x] (1) Duplicate charge keys return original receipt  (accepted",
         "  [ ] (2) Expired idempotency keys fail closed with 409  [recheck]",
@@ -1279,7 +1370,7 @@ async fn ns06_lifecycle_restart_archive_restore_pause_resume_blind_and_shared_de
     }
     let survived_webhooks = ok(&host, &proj_b, person, &["spec", "get", "webhooks"], "").await;
     assert!(
-        survived_webhooks.starts_with("webhooks — Webhooks [paused · medium]"),
+        survived_webhooks.starts_with("webhooks — Webhooks [paused · medium · revision 1]"),
         "paused status lost across restart/archive/restore:\n{survived_webhooks}"
     );
     // And bundled Specmint still placed NOTHING in host.home/integrations!

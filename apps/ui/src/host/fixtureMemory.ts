@@ -44,29 +44,29 @@ export function fixtureMemorySearch(
   return { hits: hits.slice(0, limit), total_matched: hits.length, truncated: hits.length > limit };
 }
 
+/** A made-up entry as it is kept: with the thread it was saved in, which only the others are told. */
+type Kept = MemoryRecordView & { savedIn: ProjectView };
+
 export class FixtureMemory {
-  /** Each project's memory is its own. */
-  private memories = new Map([[FIXTURE_BOARD.project.slug, MEMORY.map((one) => ({ ...one }))]]);
+  /** By store: the threads that have the same one read and change the same entries. */
+  private memories = new Map([[FIXTURE_BOARD.project.storeId, MEMORY.map((one): Kept => ({ ...one, savedIn: FIXTURE_BOARD.project }))]]);
 
-  /** `project`: the one named by `slug`, where the made-up host has it. An archived project's memory is only read. */
-  answer(call: Extract<BoardCall, { call: "memorySearch" | "memorySave" | "memoryWithdraw" }>, slug: string | null, project: ProjectView | undefined): HostResponse {
-    const memory = this.memoryOf(slug ?? "");
+  /** `project`: the one asked of, where the made-up host has it. An archived project's memory is only read. */
+  answer(call: Extract<BoardCall, { call: "memorySearch" | "memorySave" | "memoryWithdraw" }>, project: ProjectView | undefined): HostResponse {
+    if (!project) return refused("no such project");
+    const memory = this.memories.get(project.storeId) ?? [];
+    this.memories.set(project.storeId, memory);
     if (call.call === "memorySearch") {
-      return { kind: "board", reply: { reply: "memorySearch", ...fixtureMemorySearch(memory, call) } };
+      const read = memory.map(({ savedIn, ...one }) => (savedIn.slug === project.slug ? one : { ...one, originThread: savedIn.name }));
+      return { kind: "board", reply: { reply: "memorySearch", ...fixtureMemorySearch(read, call) } };
     }
-    return project?.archived
+    return project.archived
       ? refused("this project is archived: memory cannot be changed while a project is archived")
-      : this.change(memory, call);
-  }
-
-  private memoryOf(slug: string): MemoryRecordView[] {
-    const memory = this.memories.get(slug) ?? [];
-    this.memories.set(slug, memory);
-    return memory;
+      : this.change(memory, call, project);
   }
 
   /** Saves or withdraws a made-up memory entry as the host does, the person's own each time. */
-  private change(memory: MemoryRecordView[], call: Extract<BoardCall, { call: "memorySave" | "memoryWithdraw" }>): HostResponse {
+  private change(memory: Kept[], call: Extract<BoardCall, { call: "memorySave" | "memoryWithdraw" }>, savedIn: ProjectView): HostResponse {
     const current = (handle: string | undefined) => memory.find((one) => one.handle === handle && !one.supersededBy && one.withdrawnAtMs === undefined);
     const you = { name: "you", role: "person" };
     const now = Date.now();
@@ -80,7 +80,7 @@ export class FixtureMemory {
     const { call: _, task_id: __, supersedes, ...fields } = call;
     const superseded = current(supersedes);
     if (supersedes && !superseded) return refused("cannot supersede the specified memory record");
-    const saved: MemoryRecordView = {
+    const saved: Kept = {
       ...REMEMBERED,
       basis: "reported",
       limitation: "unknown",
@@ -92,6 +92,7 @@ export class FixtureMemory {
       origin: "save",
       scope: "project",
       ...(supersedes ? { supersedes } : {}),
+      savedIn,
     };
     if (superseded) Object.assign(superseded, { supersededBy: saved.handle, supersededByAuthor: you.name, supersededByRole: you.role });
     memory.push(saved);

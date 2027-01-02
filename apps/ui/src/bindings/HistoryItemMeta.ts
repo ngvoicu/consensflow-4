@@ -3,4 +3,8 @@
 /**
  * Typed structured metadata for a history item (call-only tool blocks: never outputs/diffs, `#11`, `#37`).
  */
-export type HistoryItemMeta = { tool?: string, detail?: string, messageId?: string, taskId?: string, from?: string, to?: string, runsOn?: string, };
+export type HistoryItemMeta = { tool?: string, detail?: string, messageId?: string, taskId?: string, from?: string, to?: string, runsOn?: string, 
+/**
+ * On the heading of a conversation a fork keeps: the thread it was held in.
+ */
+originThread?: string, };

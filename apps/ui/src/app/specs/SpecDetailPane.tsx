@@ -5,8 +5,10 @@
 
 import { useId, type RefObject } from "react";
 import type { NativeSpecView } from "../../bindings/NativeSpecView";
+import type { ProjectView } from "../../bindings/ProjectView";
 import { SafeMarkdown } from "../markdown";
 import { Problem } from "../parts";
+import { originThreadLabel } from "../projectForms";
 import { MEMORY_BASIS_LABELS, MEMORY_LIMITATION_LABELS, MemoryChips } from "../projectMemory";
 import { SpecDiagram } from "../specDiagrams";
 import {
@@ -28,6 +30,8 @@ export interface ExportFeedback {
 
 export function SpecDetailPane({
   paneRef,
+  projectSlug,
+  projects,
   selectedSlug,
   spec: rawSpec,
   loading,
@@ -44,6 +48,8 @@ export function SpecDetailPane({
   onExportSpec,
 }: {
   paneRef: RefObject<HTMLElement | null>;
+  projectSlug: string;
+  projects: readonly ProjectView[];
   selectedSlug?: string | null | undefined;
   spec: NativeSpecView | null;
   loading: boolean;
@@ -131,7 +137,7 @@ export function SpecDetailPane({
                     ? "Restore this thread before changing spec status."
                     : isPaused
                       ? "Resume this spec so eligible linked tasks can start."
-                      : "Pause this spec to hold new and queued linked tasks."
+                      : "Pause this spec to hold new and queued linked tasks, in every thread that shares it."
                 }
                 onClick={() => onTogglePause(spec)}
               >
@@ -408,9 +414,14 @@ export function SpecDetailPane({
               Linked tasks
             </h4>
             <span className="ns-section-count">{spec.linkedTasks.length}</span>
+            {spec.tasksElsewhere ? (
+              <span className="ns-section-count" title="Unfinished linked tasks in the other threads that share this spec">
+                +{spec.tasksElsewhere} in other threads
+              </span>
+            ) : null}
           </div>
           {spec.linkedTasks.length === 0 ? (
-            <p className="ns-empty-line">No Board tasks linked to this spec yet.</p>
+            <p className="ns-empty-line">No Board tasks {spec.tasksElsewhere ? "of this thread " : ""}linked to this spec yet.</p>
           ) : (
             <ul className="ns-tasks-list" aria-label="Linked Board tasks">
               {spec.linkedTasks.map((task) => (
@@ -471,6 +482,17 @@ export function SpecDetailPane({
                         title={`Memory entry from linked task ${entry.viaTaskId}`}
                       >
                         via {entry.viaTaskId}
+                      </span>
+                    ) : null}
+                    {entry.originThread ? (
+                      // A thread's name can be long: unlike the other chips, this one wraps.
+                      <span
+                        className="memory-chip"
+                        data-provenance="thread"
+                        title="The thread it was saved in"
+                        style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}
+                      >
+                        from {originThreadLabel(projects, projectSlug, entry.originThread)}
                       </span>
                     ) : null}
                     <span className="memory-chip">{MEMORY_BASIS_LABELS[entry.basis]}</span>

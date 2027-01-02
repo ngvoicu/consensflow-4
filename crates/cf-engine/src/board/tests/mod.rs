@@ -23,6 +23,7 @@ mod messages;
 mod projects;
 mod routing;
 mod rule_sets;
+mod shared_store;
 mod tasks;
 mod threads;
 mod views;

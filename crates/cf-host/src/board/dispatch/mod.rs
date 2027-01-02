@@ -165,8 +165,12 @@ pub(super) struct Changes {
     /// The session the call named lets what waits for its terminal be told to it now.
     woke_proof: bool,
     /// The projects whose change is announced only once it is committed with its receipt: a
-    /// question dismissed, a Counsel's draft revised, the Default Team saved.
+    /// question dismissed, a Counsel's draft revised, the Default Team saved, or a spec changed in another
+    /// thread that shares it.
     pub(super) touched_after_commit: Vec<Project>,
+    /// The other threads that show what the call changed of the memory and specs they share
+    /// ([`BoardRuntime::others_shown`]). Their windows alone are told, once it is committed.
+    shown_elsewhere: Vec<Project>,
     /// Desktop revocations fenced under `self.turn` whose worker exit confirmation runs off-turn
     /// (`BCU-09`).
     desktop_revocations: Vec<crate::lease::DesktopRevocation>,
@@ -478,6 +482,8 @@ impl BoardRuntime {
             }
         }
         let on = OnProject { caller, pass: request.pass, project: &project, prepared };
+        // Read before the call is carried out: a thread removed shares nothing any more.
+        changes.shown_elsewhere = self.others_shown(&project, &call)?;
         let reply = self.in_project(&on, call, changes)?;
         if let Some(name) = &kind.standing_hire {
             changes.hired = Some((project.clone(), name.clone()));
@@ -489,6 +495,42 @@ impl BoardRuntime {
             Announces::Never => {}
         }
         Ok(reply)
+    }
+
+    /// The other threads that share the store of `project`, where `call` changes what they show of its memory and
+    /// specs. A change of a spec itself can hold or give their tasks too, and is announced in them in full
+    /// ([`Changes::touched_after_commit`]).
+    fn others_shown(&self, project: &Project, call: &BoardCall) -> Result<Vec<Project>, BoardError> {
+        let ledger = self.board.ledger();
+        let changes_the_store = match call {
+            BoardCall::MemorySave { .. }
+            | BoardCall::MemoryWithdraw { .. }
+            | BoardCall::ProjectRemove { .. }
+            | BoardCall::ProjectArchive
+            | BoardCall::ProjectRestore
+            | BoardCall::TasksDeleteFinished => true,
+            BoardCall::TaskNew { specs, .. } => specs.as_ref().is_some_and(|specs| !specs.is_empty()),
+            BoardCall::TaskFinish { memory, .. } => memory.is_some(),
+            BoardCall::TaskAccept { task_id, .. }
+            | BoardCall::TaskCancel { task_id, .. }
+            | BoardCall::TaskDelete { task_id } => {
+                let id = Self::task_id(task_id)?;
+                !ledger.task_spec_ids(project.id, id)?.is_empty()
+                    || !ledger.task_memory_seqs(project.id, id)?.is_empty()
+            }
+            _ => false,
+        };
+        if changes_the_store {
+            self.other_threads_of_store(project)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn other_threads_of_store(&self, project: &Project) -> Result<Vec<Project>, BoardError> {
+        let mut threads = self.board.ledger().threads_of_store(project.id)?;
+        threads.retain(|thread| thread.id != project.id);
+        Ok(threads)
     }
 
     /// Hands a call about one project to the handlers of its kind. Every call is named here: a new
@@ -520,7 +562,7 @@ impl BoardRuntime {
             | BoardCall::ProjectResume
             | BoardCall::ProjectArchive
             | BoardCall::ProjectRestore
-            | BoardCall::ProjectRemove
+            | BoardCall::ProjectRemove { .. }
             | BoardCall::ThreadRulesGet
             | BoardCall::ThreadRulesSet { .. } => self.project_call(on, call, changes),
             BoardCall::TeamApplyDefault { .. }
@@ -581,7 +623,15 @@ impl BoardRuntime {
             | BoardCall::NativeSpecLinkTask { .. }
             | BoardCall::NativeSpecUnlinkTask { .. }
             | BoardCall::NativeSpecLinkMemory { .. }
-            | BoardCall::NativeSpecUnlinkMemory { .. } => self.handle_native_spec(on.caller, on.project, call),
+            | BoardCall::NativeSpecUnlinkMemory { .. } => {
+                let writes = !call.is_read_only();
+                let reply = self.handle_native_spec(on.caller, on.project, call)?;
+                if writes {
+                    // The other threads that share the spec show it too, and may have had tasks held or given.
+                    changes.touched_after_commit.extend(self.other_threads_of_store(on.project)?);
+                }
+                Ok(reply)
+            }
             BoardCall::ConsensusAsk { .. }
             | BoardCall::ConsensusAmend { .. }
             | BoardCall::ConsensusNote { .. }

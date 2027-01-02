@@ -434,6 +434,7 @@ impl Board {
                 Caller::Person => project.forked_from.clone(),
                 Caller::Member(_) => None,
             },
+            store_id: matches!(caller, Caller::Person).then_some(project.store_id),
         }
     }
 

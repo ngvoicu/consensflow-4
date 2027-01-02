@@ -113,9 +113,10 @@ impl BoardRuntime {
         self.copy_said(&left);
     }
 
-    /// Before a fork, copies what was just said in its source's standing terminals, off the turn, so
-    /// that the hand-overs of the new thread hold it. Gives what its Chief is told of the source's
-    /// specs. Any other call copies nothing.
+    /// Before a fork, copies what was just said in its source's standing terminals, off the turn: the
+    /// Chief and the Consensus Coordinator of the new thread keep it in their history, and the hand-over
+    /// of each standing member quotes its own. Gives the active specs its Chief is told of. Any other
+    /// call copies nothing.
     pub(super) fn capture_for_fork(&self, caller: &Caller, project: Option<&str>, call: &BoardCall) -> Option<String> {
         if !matches!(call, BoardCall::ProjectThreadStart { fork: true, .. }) {
             return None;
@@ -123,10 +124,28 @@ impl BoardRuntime {
         let source = self.project_for(caller, project).ok().filter(|source| !source.archived)?;
         let mut standing = self.board.ledger().members(source.id).ok()?;
         standing.retain(Member::standing);
-        let said: Vec<_> = standing.iter().filter_map(|member| self.active_copy(PaneKey::own(member.id))).collect();
+        let said: Vec<_> = standing
+            .iter()
+            .map(|member| PaneKey::own(member.id))
+            .filter(|key| !self.holds_nothing_yet(*key))
+            .filter_map(|key| self.active_copy(key))
+            .collect();
         self.copy_said(&said);
         let chief = standing.iter().find(|member| member.role == MemberRole::Chief)?;
         self.active_specs_for_handover(chief.id)
+    }
+
+    /// Whether nothing was said yet in the conversation `key`'s terminal is in, by what [`left_unused`] goes by:
+    /// that its harness has no record of it is then no gap. Looks on disk, so never with the board's turn held.
+    fn holds_nothing_yet(&self, key: PaneKey) -> bool {
+        let used = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_none_or(|live| live.session_used);
+        if used {
+            return false;
+        }
+        let ledger = self.board.ledger();
+        let Ok(Some((on, name))) = ledger.conversation_of(key.member, key.task) else { return false };
+        let checked = self.check_conversation_off_turn(key).unwrap_or_default();
+        left_unused(ledger, key.member, (&on, &name), used, &checked).unwrap_or(false)
     }
 
     pub(super) fn copy_standing_soon(self: &Arc<Self>, member_id: i64) {

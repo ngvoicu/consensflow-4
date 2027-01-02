@@ -111,8 +111,8 @@ export function hiddenTabNeeds(member: MemberView, round: ConsensusRoundView | n
     : null;
 }
 
-/** One for each Counsel a project may have, apart from the colours of a state: amber, violet, `--ok` and the group's own. */
-const ACCENTS = ["#7dd3fc", "#f9a8d4", "#bef264", "#fb923c", "#60a5fa", "#2dd4bf", "#fda4af", "#818cf8", "#fed7aa", "#d8b4fe"] as const;
+/** One for each Counsel a project may have, apart from the colours of a state: amber, violet, `--ok`, `--danger` and the group's own. */
+const ACCENTS = ["#7dd3fc", "#f9a8d4", "#bef264", "#fb923c", "#60a5fa", "#2dd4bf", "#fda4af", "#818cf8", "#fed7aa", "#d8b4fe", "#06b6d4", "#f472b6"] as const;
 /** For one who wrote on an earlier round and has left the team. */
 const FORMER = "#d4d4d8";
 

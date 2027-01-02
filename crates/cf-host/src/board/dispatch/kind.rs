@@ -73,7 +73,7 @@ impl Announces {
             BoardCall::ProjectRename { .. }
             | BoardCall::ProjectDescribe { .. }
             | BoardCall::ProjectAutoQuotaRecovery { .. }
-            | BoardCall::ProjectRemove
+            | BoardCall::ProjectRemove { .. }
             | BoardCall::ProjectResume
             | BoardCall::ProjectClose
             | BoardCall::ProjectArchive

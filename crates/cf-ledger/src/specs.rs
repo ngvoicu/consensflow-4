@@ -1,7 +1,9 @@
-//! Project-scoped Native Specs storage operations (`[NS-01]`, layout 46).
+//! Native Specs storage operations (`[NS-01]`, layout 46).
 //!
-//! All reads, writes, criteria updates, and Board/Memory link mutations are strictly scoped by
-//! `project_id`, guaranteeing complete isolation between projects even when they share a folder.
+//! Specs, their criteria and their links to memory belong to a store, which the threads started beside one
+//! another share (layout 55). Each call is given a thread's `project_id` and reads and writes that thread's
+//! store alone: two projects stay apart even when they share a folder. A task is of one thread, and only a
+//! call for that thread links, unlinks or lists it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,7 +48,6 @@ pub struct NeutralCriterion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSpec {
     pub id: i64,
-    pub project_id: i64,
     pub slug: String,
     pub title: String,
     pub status: NativeSpecStatus,
@@ -54,6 +55,8 @@ pub struct ProjectSpec {
     pub objective: String,
     pub body_md: String,
     pub milestones_json: String,
+    /// Counts its updates from 1: an update says which one it was made from.
+    pub revision: u32,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -120,14 +123,14 @@ pub struct UpdateProjectSpec<'a> {
 }
 
 const SPEC_COLS: &str =
-    "id, project_id, slug, title, status, priority, objective, body_md, milestones_json, created_at_ms, updated_at_ms";
+    "id, revision, slug, title, status, priority, objective, body_md, milestones_json, created_at_ms, updated_at_ms";
 
 const CRITERION_COLS: &str =
     "c.id, c.spec_id, c.seq, c.text, c.accepted, c.accepted_by, c.accepted_at_ms, c.needs_recheck, c.updated_at_ms";
 
 fn spec_row(row: &Row<'_>) -> Raw<ProjectSpec> {
     let id: i64 = row.get(0)?;
-    let project_id: i64 = row.get(1)?;
+    let revision: u32 = row.get(1)?;
     let slug: String = row.get(2)?;
     let title: String = row.get(3)?;
     let status_raw: String = row.get(4)?;
@@ -144,7 +147,7 @@ fn spec_row(row: &Row<'_>) -> Raw<ProjectSpec> {
             .ok_or_else(|| LedgerError::Unknown(format!("spec priority {priority_raw:?}")))?;
         Ok(ProjectSpec {
             id,
-            project_id,
+            revision,
             slug,
             title,
             status,
@@ -193,15 +196,12 @@ impl Ledger {
     pub fn spec_create(&self, new: &NewProjectSpec<'_>) -> Result<ProjectSpec, LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
-            let project_exists: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)")?
-                .query_row([new.project_id], |row| row.get(0))?;
-            if !project_exists {
+            let Some(store) = self.store_of(new.project_id)? else {
                 return Err(LedgerError::SpecCrossProject("project"));
-            }
+            };
             let slug_exists: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE project_id = ?1 AND slug = ?2)")?
-                .query_row(params![new.project_id, new.slug], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE store_id = ?1 AND slug = ?2)")?
+                .query_row(params![store, new.slug], |row| row.get(0))?;
             if slug_exists {
                 return Err(LedgerError::SpecSlugExists);
             }
@@ -209,12 +209,12 @@ impl Ledger {
             let insert_res = conn
                 .prepare_cached(
                     "INSERT INTO project_specs (
-                         project_id, slug, title, status, priority, objective, body_md,
+                         store_id, slug, title, status, priority, objective, body_md,
                          milestones_json, created_at_ms, updated_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?
                 .execute(params![
-                    new.project_id,
+                    store,
                     new.slug,
                     new.title,
                     new.status.word(),
@@ -280,17 +280,18 @@ impl Ledger {
         Ok(())
     }
 
-    /// Reads one Native Spec strictly scoped to `(project_id, id)`.
+    /// Reads one Native Spec of the store of the thread `project_id` by its `id`.
     pub fn spec_get(&self, project_id: i64, id: i64) -> Result<Option<ProjectSpec>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.one(
-            &format!("SELECT {SPEC_COLS} FROM project_specs WHERE project_id = ?1 AND id = ?2"),
-            params![project_id, id],
+            &format!("SELECT {SPEC_COLS} FROM project_specs WHERE store_id = ?1 AND id = ?2"),
+            params![store, id],
             spec_row,
         )
     }
 
     /// Reads ONLY strictly allowlisted neutral columns (`id`, `slug`, `title`, `objective`) of a
-    /// Native Spec that is BOTH in `project_id` AND linked to same-project `task_id` via
+    /// Native Spec that is BOTH in the store of `project_id` AND linked to that thread's own `task_id` via
     /// `spec_task_links`. Unlinked specs and non-allowlisted columns (`body_md`, `milestones_json`,
     /// `status`, `priority`, timestamps) are never read or decoded.
     pub fn spec_get_linked_neutral(
@@ -299,49 +300,52 @@ impl Ledger {
         task_id: i64,
         slug: &str,
     ) -> Result<Option<NeutralSpec>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.one(
             "SELECT s.id, s.slug, s.title, s.objective
              FROM project_specs AS s
              JOIN spec_task_links AS l ON l.spec_id = s.id AND l.task_id = ?2
-             JOIN tasks AS t ON t.id = l.task_id AND t.project_id = s.project_id
-             WHERE s.project_id = ?1 AND s.slug = ?3",
-            params![project_id, task_id, slug],
+             JOIN tasks AS t ON t.id = l.task_id AND t.project_id = ?1
+             WHERE s.store_id = ?4 AND s.slug = ?3",
+            params![project_id, task_id, slug, store],
             |row| {
                 Ok(Ok(NeutralSpec { id: row.get(0)?, slug: row.get(1)?, title: row.get(2)?, objective: row.get(3)? }))
             },
         )
     }
 
-    /// Reads one Native Spec strictly scoped to `(project_id, slug)`.
+    /// Reads one Native Spec of the store of the thread `project_id` by its `slug`.
     pub fn spec_get_by_slug(&self, project_id: i64, slug: &str) -> Result<Option<ProjectSpec>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.one(
-            &format!("SELECT {SPEC_COLS} FROM project_specs WHERE project_id = ?1 AND slug = ?2"),
-            params![project_id, slug],
+            &format!("SELECT {SPEC_COLS} FROM project_specs WHERE store_id = ?1 AND slug = ?2"),
+            params![store, slug],
             spec_row,
         )
     }
 
-    /// Lists Native Specs belonging strictly to `project_id`, most recently updated first,
+    /// Lists the Native Specs of the store of the thread `project_id`, most recently updated first,
     /// optionally filtered by `status`.
     pub fn specs_list(
         &self,
         project_id: i64,
         status_filter: Option<NativeSpecStatus>,
     ) -> Result<Vec<ProjectSpec>, LedgerError> {
+        let store = self.store_of(project_id)?;
         match status_filter {
             Some(status) => self.many(
                 &format!(
-                    "SELECT {SPEC_COLS} FROM project_specs WHERE project_id = ?1 AND status = ?2 \
+                    "SELECT {SPEC_COLS} FROM project_specs WHERE store_id = ?1 AND status = ?2 \
                      ORDER BY updated_at_ms DESC, id DESC"
                 ),
-                params![project_id, status.word()],
+                params![store, status.word()],
                 spec_row,
             ),
             None => self.many(
                 &format!(
-                    "SELECT {SPEC_COLS} FROM project_specs WHERE project_id = ?1 ORDER BY updated_at_ms DESC, id DESC"
+                    "SELECT {SPEC_COLS} FROM project_specs WHERE store_id = ?1 ORDER BY updated_at_ms DESC, id DESC"
                 ),
-                [project_id],
+                [store],
                 spec_row,
             ),
         }
@@ -358,6 +362,7 @@ impl Ledger {
         update: &UpdateProjectSpec<'_>,
     ) -> Result<Option<ProjectSpec>, LedgerError> {
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let Some(existing) = self.spec_get(project_id, spec_id)? else {
                 return Ok(None);
             };
@@ -372,11 +377,11 @@ impl Ledger {
             conn.prepare_cached(
                 "UPDATE project_specs
                  SET title = ?3, priority = ?4, objective = ?5, body_md = ?6,
-                     milestones_json = ?7, updated_at_ms = ?8
-                 WHERE project_id = ?1 AND id = ?2",
+                     milestones_json = ?7, revision = revision + 1, updated_at_ms = ?8
+                 WHERE store_id = ?1 AND id = ?2",
             )?
             .execute(params![
-                project_id,
+                store,
                 spec_id,
                 title,
                 priority.word(),
@@ -492,12 +497,13 @@ impl Ledger {
         now_ms: u64,
     ) -> Result<Option<ProjectSpec>, LedgerError> {
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let updated = self
                 .conn()
                 .prepare_cached(
-                    "UPDATE project_specs SET status = ?3, updated_at_ms = ?4 WHERE project_id = ?1 AND id = ?2",
+                    "UPDATE project_specs SET status = ?3, updated_at_ms = ?4 WHERE store_id = ?1 AND id = ?2",
                 )?
-                .execute(params![project_id, spec_id, status.word(), ms(now_ms)])?;
+                .execute(params![store, spec_id, status.word(), ms(now_ms)])?;
             if updated == 0 {
                 return Ok(None);
             }
@@ -508,10 +514,11 @@ impl Ledger {
     /// Deletes one Native Spec belonging to `project_id` (cascading its criteria and link rows).
     #[cfg(test)]
     pub(crate) fn spec_delete(&self, project_id: i64, spec_id: i64) -> Result<bool, LedgerError> {
+        let store = self.store_of(project_id)?;
         let deleted = self
             .conn()
-            .prepare_cached("DELETE FROM project_specs WHERE project_id = ?1 AND id = ?2")?
-            .execute(params![project_id, spec_id])?;
+            .prepare_cached("DELETE FROM project_specs WHERE store_id = ?1 AND id = ?2")?
+            .execute(params![store, spec_id])?;
         Ok(deleted > 0)
     }
 
@@ -523,13 +530,14 @@ impl Ledger {
         project_id: i64,
         spec_id: i64,
     ) -> Result<Vec<NeutralCriterion>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT c.seq, c.text
              FROM spec_criteria AS c
              JOIN project_specs AS s ON s.id = c.spec_id
-             WHERE s.project_id = ?1 AND s.id = ?2
+             WHERE s.store_id = ?1 AND s.id = ?2
              ORDER BY c.seq ASC",
-            params![project_id, spec_id],
+            params![store, spec_id],
             |row| {
                 let raw_seq: i64 = row.get(0)?;
                 let seq = u32::try_from(raw_seq)
@@ -543,15 +551,16 @@ impl Ledger {
     /// Lists all acceptance criteria of `(project_id, spec_id)` in `seq ASC` order, enforced by a
     /// project-pinned JOIN.
     pub fn spec_criteria_list(&self, project_id: i64, spec_id: i64) -> Result<Vec<SpecCriterion>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             &format!(
                 "SELECT {CRITERION_COLS}
                  FROM spec_criteria AS c
                  JOIN project_specs AS s ON s.id = c.spec_id
-                 WHERE s.project_id = ?1 AND s.id = ?2
+                 WHERE s.store_id = ?1 AND s.id = ?2
                  ORDER BY c.seq ASC"
             ),
-            params![project_id, spec_id],
+            params![store, spec_id],
             criterion_row,
         )
     }
@@ -571,10 +580,11 @@ impl Ledger {
             return Ok(None);
         }
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let conn = self.conn();
             let spec_ok: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?2)")?
-                .query_row(params![spec_id, project_id], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?2)")?
+                .query_row(params![spec_id, store], |row| row.get(0))?;
             if !spec_ok {
                 return Ok(None);
             }
@@ -600,17 +610,17 @@ impl Ledger {
             if updated == 0 {
                 return Ok(None);
             }
-            conn.prepare_cached("UPDATE project_specs SET updated_at_ms = ?3 WHERE project_id = ?1 AND id = ?2")?
-                .execute(params![project_id, spec_id, now])?;
+            conn.prepare_cached("UPDATE project_specs SET updated_at_ms = ?3 WHERE store_id = ?1 AND id = ?2")?
+                .execute(params![store, spec_id, now])?;
             drop(conn);
             self.one(
                 &format!(
                     "SELECT {CRITERION_COLS}
                      FROM spec_criteria AS c
                      JOIN project_specs AS s ON s.id = c.spec_id
-                     WHERE s.project_id = ?1 AND s.id = ?2 AND c.seq = ?3"
+                     WHERE s.store_id = ?1 AND s.id = ?2 AND c.seq = ?3"
                 ),
-                params![project_id, spec_id, i64::from(seq)],
+                params![store, spec_id, i64::from(seq)],
                 criterion_row,
             )
         })
@@ -630,10 +640,11 @@ impl Ledger {
             return Ok(0);
         }
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let conn = self.conn();
             let spec_ok: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?2)")?
-                .query_row(params![spec_id, project_id], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?2)")?
+                .query_row(params![spec_id, store], |row| row.get(0))?;
             if !spec_ok {
                 return Ok(0);
             }
@@ -651,21 +662,22 @@ impl Ledger {
                 }
             }
             if count > 0 {
-                conn.prepare_cached("UPDATE project_specs SET updated_at_ms = ?3 WHERE project_id = ?1 AND id = ?2")?
-                    .execute(params![project_id, spec_id, now])?;
+                conn.prepare_cached("UPDATE project_specs SET updated_at_ms = ?3 WHERE store_id = ?1 AND id = ?2")?
+                    .execute(params![store, spec_id, now])?;
             }
             Ok(count)
         })
     }
 
-    /// Transactionally links `(spec_id, task_id)` strictly within `project_id`. Rejects missing or
-    /// cross-project endpoints with [`LedgerError::SpecCrossProject`].
+    /// Transactionally links a spec of the store of the thread `project_id` to a task of that thread's own.
+    /// Rejects any other endpoint with [`LedgerError::SpecCrossProject`].
     pub fn spec_link_task(&self, project_id: i64, spec_id: i64, task_id: i64) -> Result<bool, LedgerError> {
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let conn = self.conn();
             let spec_ok: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?2)")?
-                .query_row(params![spec_id, project_id], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?2)")?
+                .query_row(params![spec_id, store], |row| row.get(0))?;
             if !spec_ok {
                 return Err(LedgerError::SpecCrossProject("spec"));
             }
@@ -676,141 +688,154 @@ impl Ledger {
                 return Err(LedgerError::SpecCrossProject("task"));
             }
             let inserted = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO spec_task_links (spec_id, task_id)
-                     SELECT s.id, t.id
-                     FROM project_specs AS s
-                     JOIN tasks AS t ON t.project_id = s.project_id
-                     WHERE s.id = ?1 AND t.id = ?2 AND s.project_id = ?3",
-                )?
-                .execute(params![spec_id, task_id, project_id])?;
+                .prepare_cached("INSERT OR IGNORE INTO spec_task_links (spec_id, task_id) VALUES (?1, ?2)")?
+                .execute(params![spec_id, task_id])?;
             Ok(inserted > 0)
         })
     }
 
     /// Removes the link between `(spec_id, task_id)` scoped to `project_id`.
     pub fn spec_unlink_task(&self, project_id: i64, spec_id: i64, task_id: i64) -> Result<bool, LedgerError> {
+        let store = self.store_of(project_id)?;
         let deleted = self
             .conn()
             .prepare_cached(
                 "DELETE FROM spec_task_links
                  WHERE spec_id = ?1 AND task_id = ?2
-                   AND EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?3)
+                   AND EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?4)
                    AND EXISTS(SELECT 1 FROM tasks WHERE id = ?2 AND project_id = ?3)",
             )?
-            .execute(params![spec_id, task_id, project_id])?;
+            .execute(params![spec_id, task_id, project_id, store])?;
         Ok(deleted > 0)
     }
 
-    /// Returns task IDs linked to `spec_id` strictly within `project_id`, ascending.
+    /// Returns the tasks of the thread `project_id` linked to `spec_id`, ascending: not those of other threads.
     pub fn spec_task_ids(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT l.task_id
              FROM spec_task_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN tasks AS t ON t.id = l.task_id
-             WHERE s.id = ?1 AND s.project_id = ?2 AND t.project_id = ?2
+             WHERE s.id = ?1 AND s.store_id = ?3 AND t.project_id = ?2
              ORDER BY l.task_id ASC",
-            params![spec_id, project_id],
+            params![spec_id, project_id, store],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
 
-    /// Returns spec IDs linked to `task_id` strictly within `project_id`, ascending.
+    /// How many unfinished tasks of the other threads that share `spec_id`, archived ones left out, it links.
+    pub fn spec_open_tasks_elsewhere(&self, project_id: i64, spec_id: i64) -> Result<u32, LedgerError> {
+        let store = self.store_of(project_id)?;
+        let count = self.one(
+            "SELECT count(*) FROM spec_task_links AS l
+             JOIN project_specs AS s ON s.id = l.spec_id
+             JOIN tasks AS t ON t.id = l.task_id
+             JOIN projects AS thread ON thread.id = t.project_id
+             WHERE s.id = ?1 AND s.store_id = ?3 AND thread.id <> ?2 AND thread.archived_at_ms IS NULL
+               AND t.state NOT IN ('finished', 'cancelled')",
+            params![spec_id, project_id, store],
+            |row| Ok(Ok(row.get(0)?)),
+        )?;
+        Ok(count.unwrap_or_default())
+    }
+
+    /// Returns the specs linked to `task_id`, a task of the thread `project_id`, ascending.
     pub fn task_spec_ids(&self, project_id: i64, task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT l.spec_id
              FROM spec_task_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN tasks AS t ON t.id = l.task_id
-             WHERE t.id = ?1 AND t.project_id = ?2 AND s.project_id = ?2
+             WHERE t.id = ?1 AND t.project_id = ?2 AND s.store_id = ?3
              ORDER BY l.spec_id ASC",
-            params![task_id, project_id],
+            params![task_id, project_id, store],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
 
-    /// Transactionally links `(spec_id, memory_seq)` strictly within `project_id`. Rejects missing
-    /// or cross-project endpoints with [`LedgerError::SpecCrossProject`].
+    /// Transactionally links `(spec_id, memory_seq)`, both of the store of the thread `project_id`, whichever
+    /// thread wrote them. Rejects missing endpoints and those of another store with
+    /// [`LedgerError::SpecCrossProject`].
     pub fn spec_link_memory(&self, project_id: i64, spec_id: i64, memory_seq: i64) -> Result<bool, LedgerError> {
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let conn = self.conn();
             let spec_ok: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?2)")?
-                .query_row(params![spec_id, project_id], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?2)")?
+                .query_row(params![spec_id, store], |row| row.get(0))?;
             if !spec_ok {
                 return Err(LedgerError::SpecCrossProject("spec"));
             }
             let memory_id: Option<i64> = conn
-                .prepare_cached("SELECT id FROM project_memory WHERE project_id = ?1 AND seq = ?2")?
-                .query_row(params![project_id, memory_seq], |row| row.get(0))
+                .prepare_cached("SELECT id FROM project_memory WHERE store_id = ?1 AND seq = ?2")?
+                .query_row(params![store, memory_seq], |row| row.get(0))
                 .optional()?;
             let Some(memory_id) = memory_id else {
                 return Err(LedgerError::SpecCrossProject("memory"));
             };
             let inserted = conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO spec_memory_links (spec_id, memory_id)
-                     SELECT s.id, m.id
-                     FROM project_specs AS s
-                     JOIN project_memory AS m ON m.project_id = s.project_id
-                     WHERE s.id = ?1 AND m.id = ?2 AND s.project_id = ?3",
-                )?
-                .execute(params![spec_id, memory_id, project_id])?;
+                .prepare_cached("INSERT OR IGNORE INTO spec_memory_links (spec_id, memory_id) VALUES (?1, ?2)")?
+                .execute(params![spec_id, memory_id])?;
             Ok(inserted > 0)
         })
     }
 
     /// Removes the link between `(spec_id, memory_seq)` scoped to `project_id`.
     pub fn spec_unlink_memory(&self, project_id: i64, spec_id: i64, memory_seq: i64) -> Result<bool, LedgerError> {
+        let store = self.store_of(project_id)?;
         let deleted = self
             .conn()
             .prepare_cached(
                 "DELETE FROM spec_memory_links
                  WHERE spec_id = ?1
-                   AND EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND project_id = ?3)
-                   AND memory_id IN (SELECT id FROM project_memory WHERE project_id = ?3 AND seq = ?2)",
+                   AND EXISTS(SELECT 1 FROM project_specs WHERE id = ?1 AND store_id = ?3)
+                   AND memory_id IN (SELECT id FROM project_memory WHERE store_id = ?3 AND seq = ?2)",
             )?
-            .execute(params![spec_id, memory_seq, project_id])?;
+            .execute(params![spec_id, memory_seq, store])?;
         Ok(deleted > 0)
     }
 
-    /// Returns project-local memory `seq` handles linked to `spec_id` strictly within `project_id`,
+    /// Returns the `seq` handles of the memory linked to `spec_id` in the store of the thread `project_id`,
     /// ascending.
     #[cfg(test)]
     pub(crate) fn spec_memory_seqs(&self, project_id: i64, spec_id: i64) -> Result<Vec<i64>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT m.seq
              FROM spec_memory_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN project_memory AS m ON m.id = l.memory_id
-             WHERE s.id = ?1 AND s.project_id = ?2 AND m.project_id = ?2
+             WHERE s.id = ?1 AND s.store_id = ?2 AND m.store_id = ?2
              ORDER BY m.seq ASC",
-            params![spec_id, project_id],
+            params![spec_id, store],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
 
     /// Explicit links stay with the original memory row when it is superseded or withdrawn.
     pub fn memory_spec_slugs(&self, project_id: i64, memory_id: i64) -> Result<Vec<String>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT s.slug
              FROM spec_memory_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN project_memory AS m ON m.id = l.memory_id
-             WHERE m.id = ?1 AND m.project_id = ?2 AND s.project_id = ?2
+             WHERE m.id = ?1 AND m.store_id = ?2 AND s.store_id = ?2
              ORDER BY s.slug",
-            params![memory_id, project_id],
+            params![memory_id, store],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
 
-    /// The current CF4 Memory a spec shows, each record once, by `seq` ascending, strictly within
-    /// `project_id`: every record linked to it by hand, and every record whose
+    /// The current CF4 Memory a spec shows, each record once, by `seq` ascending, within the store of the
+    /// thread `project_id`, whichever thread wrote it: every record linked to it by hand, and every record whose
     /// source task is linked to it — derived as it is read, so linking or unlinking a task shows at
     /// once. Superseded and withdrawn records are left out, as are those of a cancelled task, deleted
     /// since or not (`[OE-10]`, `[OE-11]`).
     pub fn spec_current_memory(&self, project_id: i64, spec_id: i64) -> Result<Vec<SpecMemoryEntry>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             &format!(
                 "SELECT * FROM (
@@ -822,71 +847,22 @@ impl Ledger {
                              SELECT 1 FROM spec_task_links AS l WHERE l.spec_id = s.id AND l.task_id = src.id
                          ) THEN src.id END AS via_task_id
                      {MEMORY_FROM}
-                     JOIN project_specs AS s ON s.project_id = m.project_id
+                     JOIN project_specs AS s ON s.store_id = m.store_id
                      WHERE s.id = ?1
-                       AND s.project_id = ?2
+                       AND s.store_id = ?2
                        AND {MEMORY_EDGE_GUARDS}
                        AND {MEMORY_CURRENT_GUARDS}
                  )
                  WHERE explicit_link OR via_task_id IS NOT NULL
                  ORDER BY seq ASC"
             ),
-            params![spec_id, project_id],
+            params![spec_id, store],
             |row| {
                 let explicit_link: bool = row.get("explicit_link")?;
                 let via_task_id: Option<i64> = row.get("via_task_id")?;
                 Ok(memory_row(row)?.map(|record| SpecMemoryEntry { record, explicit_link, via_task_id }))
             },
         )
-    }
-
-    /// Copies the specs of one project, with their criteria, into another that has none and holds the copy
-    /// of its memory ([`Ledger::memory_clone_project`]). The tasks stay behind, and links to them with it:
-    /// what a spec shows of its tasks' memory is linked to its copy by hand.
-    pub fn specs_clone_project(&self, old_project_id: i64, new_project_id: i64) -> Result<(), LedgerError> {
-        self.atomic(|| {
-            self.exec(
-                "INSERT INTO project_specs (
-                     project_id, slug, title, status, priority, objective, body_md, milestones_json,
-                     created_at_ms, updated_at_ms
-                 )
-                 SELECT ?2, slug, title, status, priority, objective, body_md, milestones_json,
-                     created_at_ms, updated_at_ms
-                 FROM project_specs WHERE project_id = ?1 ORDER BY id",
-                [old_project_id, new_project_id],
-            )?;
-            self.exec(
-                "INSERT INTO spec_criteria (
-                     spec_id, seq, text, accepted, accepted_by, accepted_at_ms, needs_recheck, updated_at_ms
-                 )
-                 SELECT copy.id, c.seq, c.text, c.accepted, c.accepted_by, c.accepted_at_ms, c.needs_recheck,
-                     c.updated_at_ms
-                 FROM project_specs AS s
-                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
-                 JOIN spec_criteria AS c ON c.spec_id = s.id
-                 WHERE s.project_id = ?1 ORDER BY c.id",
-                [old_project_id, new_project_id],
-            )?;
-            self.exec(
-                "INSERT INTO spec_memory_links (spec_id, memory_id)
-                 SELECT copy.id, copy_m.id
-                 FROM project_specs AS s
-                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
-                 JOIN spec_memory_links AS l ON l.spec_id = s.id
-                 JOIN project_memory AS m ON m.id = l.memory_id
-                 JOIN project_memory AS copy_m ON copy_m.project_id = ?2 AND copy_m.seq = m.seq
-                 WHERE s.project_id = ?1
-                 UNION
-                 SELECT copy.id, copy_m.id
-                 FROM project_specs AS s
-                 JOIN project_specs AS copy ON copy.project_id = ?2 AND copy.slug = s.slug
-                 JOIN spec_task_links AS l ON l.spec_id = s.id
-                 JOIN project_memory AS m ON m.source_task_id = l.task_id AND m.project_id = ?1
-                 JOIN project_memory AS copy_m ON copy_m.project_id = ?2 AND copy_m.seq = m.seq
-                 WHERE s.project_id = ?1 AND copy_m.source_cancelled = 0",
-                [old_project_id, new_project_id],
-            )
-        })
     }
 
     /// Returns the sorted slugs of any `paused` specs linked to `task_id` within `project_id`.
@@ -896,14 +872,15 @@ impl Ledger {
         project_id: i64,
         task_id: i64,
     ) -> Result<Vec<String>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             "SELECT s.slug
              FROM spec_task_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN tasks AS t ON t.id = l.task_id
-             WHERE t.id = ?1 AND t.project_id = ?2 AND s.project_id = ?2 AND s.status = 'paused'
+             WHERE t.id = ?1 AND t.project_id = ?2 AND s.store_id = ?3 AND s.status = 'paused'
              ORDER BY s.slug ASC",
-            params![task_id, project_id],
+            params![task_id, project_id, store],
             |row| Ok(Ok(row.get(0)?)),
         )
     }
@@ -911,14 +888,15 @@ impl Ledger {
     /// Batch query returning every task ID in `project_id` linked to one or more `paused` specs,
     /// mapped to its sorted list of paused spec slugs (for routing and board views).
     pub fn project_paused_spec_tasks(&self, project_id: i64) -> Result<HashMap<i64, Vec<String>>, LedgerError> {
+        let store = self.store_of(project_id)?;
         let rows: Vec<(i64, String)> = self.many(
             "SELECT l.task_id, s.slug
              FROM spec_task_links AS l
              JOIN project_specs AS s ON s.id = l.spec_id
              JOIN tasks AS t ON t.id = l.task_id
-             WHERE s.project_id = ?1 AND t.project_id = ?1 AND s.status = 'paused'
+             WHERE s.store_id = ?2 AND t.project_id = ?1 AND s.status = 'paused'
              ORDER BY l.task_id ASC, s.slug ASC",
-            [project_id],
+            params![project_id, store],
             |row| Ok(Ok((row.get(0)?, row.get(1)?))),
         )?;
         let mut map: HashMap<i64, Vec<String>> = HashMap::new();

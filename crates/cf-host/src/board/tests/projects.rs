@@ -109,7 +109,7 @@ async fn project_remove_clears_all_rows_and_launches_without_touching_project_di
     assert!(denied.is_err(), "members must not be allowed to remove projects");
 
     // Person removes `alpha`: succeeds, removes launch dir & all ledger rows, leaves its folder and `beta` intact.
-    let reply = rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRemove).unwrap();
+    let reply = rt.handle(None, Some("alpha"), None, None, removal(None, None)).unwrap();
     let BoardReply::ProjectRemoved { project, all_ended, .. } = reply else {
         panic!("expected ProjectRemoved, got {reply:?}");
     };
@@ -688,7 +688,7 @@ async fn a_change_of_what_waits_for_the_person_is_one_the_list_of_projects_shows
     note_for_person(&rt, &q, "For q.");
     rt.touched(&q);
     assert_eq!(rt.last_inbox_for_you.lock().unwrap().get(&q.id), Some(&1));
-    rt.handle(None, Some("q"), None, None, BoardCall::ProjectRemove).unwrap();
+    rt.handle(None, Some("q"), None, None, removal(None, None)).unwrap();
     assert!(!rt.last_inbox_for_you.lock().unwrap().contains_key(&q.id));
     assert_eq!(rt.last_inbox_for_you.lock().unwrap().get(&p.id), Some(&2));
 }
@@ -1241,7 +1241,7 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     // and beta's launch folders stay, and beta runs on, the one board left in the folder.
     assert!(launches.join("alpha").is_dir() && launches.join("beta").is_dir());
     let alpha_members: Vec<i64> = members_of(&rt, &alpha).collect();
-    let reply = rt.handle(None, Some("alpha"), None, None, BoardCall::ProjectRemove).unwrap();
+    let reply = rt.handle(None, Some("alpha"), None, None, removal(None, None)).unwrap();
     assert!(matches!(&reply, BoardReply::ProjectRemoved { project, .. } if project.slug == "alpha"), "{reply:?}");
     assert!(ledger.project_by_slug("alpha").unwrap().is_none());
     assert!(alpha_members.iter().all(|id| ledger.member(*id).unwrap().is_none()));
@@ -1254,6 +1254,319 @@ async fn a_board_closed_resumed_reopened_and_removed_leaves_the_other_in_its_fol
     assert!(!rt.is_paused(beta.id));
     rt.handle(None, Some(&dir.to_string_lossy()), None, None, project_task("Beta after alpha", Some("w1"))).unwrap();
     assert_eq!(titles(&beta), ["Beta goes on", "Beta after alpha"]);
+}
+
+/// A spec made or changed in one thread is announced in each that shares it, read or refused in none. What
+/// it holds and frees there is brought by the delivery pass the change wakes, and to a closed thread not
+/// before it is resumed.
+#[tokio::test]
+async fn a_spec_changed_in_one_thread_is_announced_in_the_others_and_starts_nothing_in_a_closed_one() {
+    use cf_proto::{NativeSpecPriority, NativeSpecStatus, TaskState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let source = project_with_chief(&rt, tmp.path(), "site");
+    member_on(&rt, &source, "w1", MemberRole::Worker, "mock", None);
+    let [open, closed] = ["Open", "Closed"].map(|name| super::threads::forked(&rt, &source, name));
+    project_with_chief(&rt, tmp.path(), "apart");
+    rt.handle(None, Some(&closed.slug), None, None, BoardCall::ProjectClose).unwrap();
+
+    let mut changes = rt.subscribe();
+    let mut told_by = |call: BoardCall| -> Vec<String> {
+        let done = rt.handle(None, Some("site"), None, None, call);
+        let told: Vec<String> = std::iter::from_fn(|| changes.try_recv().ok()).map(|(slug, _, _)| slug).collect();
+        assert!(done.is_ok() || told.is_empty(), "{done:?}: {told:?}");
+        told
+    };
+    let everywhere = ["site", "site-open", "site-closed"];
+    let slug = || "auth".to_owned();
+    let create = BoardCall::NativeSpecCreate {
+        slug: slug(),
+        title: "Auth".into(),
+        priority: NativeSpecPriority::High,
+        objective: String::new(),
+        body_md: String::new(),
+        milestones: Vec::new(),
+        criteria: Vec::new(),
+    };
+    assert_eq!(told_by(create), everywhere);
+    let retitle = |expected_revision| BoardCall::NativeSpecUpdate {
+        slug: slug(),
+        expected_revision,
+        title: Some("Sign in".into()),
+        priority: None,
+        objective: None,
+        body_md: None,
+        milestones: None,
+        criteria: None,
+        recheck_seqs: Vec::new(),
+    };
+    assert_eq!(told_by(retitle(1)), everywhere);
+    for silent in [retitle(1), BoardCall::NativeSpecGet { slug: slug() }, BoardCall::NativeSpecList { status: None }] {
+        assert_eq!(told_by(silent), [""; 0]);
+    }
+
+    let given = [&open, &closed].map(|thread| {
+        let task = rt.board.task_new_given(&Caller::Person, thread, "Build", "Build it.", "w1").unwrap();
+        rt.board.native_spec_link_task(&Caller::Person, thread, "auth", task.id).unwrap();
+        (PaneKey { member: task.assignee.unwrap(), task: Some(task.id) }, task.id)
+    });
+    let states = || given.map(|(_, task)| rt.board.ledger().task(task).unwrap().unwrap().state);
+    let run = || given.map(|(key, _)| rt.slots().get(&key).is_some_and(|slot| slot.live.is_some()));
+    let status = |status| BoardCall::NativeSpecSetStatus { slug: slug(), status };
+    assert_eq!(told_by(status(NativeSpecStatus::Paused)), everywhere);
+    assert_eq!(states(), [TaskState::Lined; 2]);
+    rt.deliver();
+    assert_eq!(run(), [false, false]);
+    assert_eq!(told_by(status(NativeSpecStatus::Active)), everywhere);
+    assert_eq!(states(), [TaskState::Queued, TaskState::Lined]);
+    rt.deliver();
+    assert_eq!(run(), [true, false]);
+    // What was freed in the closed one is given as it is resumed.
+    rt.handle(None, Some(&closed.slug), None, None, BoardCall::ProjectResume).unwrap();
+    rt.deliver();
+    assert_eq!((states()[1], run()), (TaskState::Queued, [true, true]));
+}
+
+/// Removed through the host, a thread leaves its memory and its specs to the one that shares them, and the
+/// last one takes them with it.
+#[tokio::test]
+async fn a_thread_removed_leaves_its_memory_and_specs_until_the_last_that_shares_them_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let source = project_with_chief(&rt, tmp.path(), "site");
+    let thread = super::threads::forked(&rt, &source, "Billing");
+    let call = |slug: &str, call: BoardCall| rt.handle(None, Some(slug), None, None, call).unwrap();
+    call("site", spec_made("auth"));
+    call("site", memory_saved());
+    call("site", BoardCall::NativeSpecLinkMemory { slug: "auth".into(), handle: "M-1".into() });
+
+    call("site", removal(None, None));
+    let BoardReply::NativeSpec { spec } = call(&thread.slug, BoardCall::NativeSpecGet { slug: "auth".into() }) else {
+        panic!("expected the spec");
+    };
+    let [entry] = &spec.linked_memory[..] else { panic!("{spec:?}") };
+    assert_eq!(entry.summary.as_deref(), Some("The tests are slow."));
+    assert_eq!(entry.origin_thread.as_deref(), Some("site"));
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let kept = || {
+        ["project_stores", "project_specs", "project_memory", "spec_memory_links"].map(|table| {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap()
+        })
+    };
+    assert_eq!(kept(), [1; 4]);
+    call(&thread.slug, removal(None, None));
+    assert_eq!(kept(), [0; 4]);
+}
+
+/// A removal sent with what the person was shown of the store.
+fn removal(expected_store_id: Option<i64>, allow_delete_store: Option<bool>) -> BoardCall {
+    BoardCall::ProjectRemove { expected_store_id, allow_delete_store }
+}
+
+/// `thread`'s Chief at work in a terminal, and whether all a removal ends of it is still as it was.
+fn chief_at_work(rt: &Arc<BoardRuntime>, thread: &cf_ledger::Project) -> impl Fn() -> bool {
+    let chief = rt.board.ledger().member_by_name(thread.id, "chief").unwrap().unwrap();
+    let (key, grant) = (PaneKey::own(chief.id), format!("rg-{}", thread.slug));
+    rt.board.ledger().run_grant_issue(&grant, chief.id, None, 2, NOW).unwrap();
+    calls_from(rt, key, &grant);
+    let (rt, thread) = (Arc::clone(rt), thread.id);
+    move || {
+        rt.slots().get(&key).is_some_and(|slot| slot.live.as_ref().is_some_and(|live| live.grant == grant))
+            && rt.handle(Some(&grant), None, None, None, BoardCall::ProjectList).is_ok()
+            && !rt.is_paused(thread)
+    }
+}
+
+/// How many stores, specs and memories there are.
+fn stored(db: &Path) -> [i64; 3] {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    ["project_stores", "project_specs", "project_memory"]
+        .map(|table| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap())
+}
+
+fn spec_made(slug: &str) -> BoardCall {
+    BoardCall::NativeSpecCreate {
+        slug: slug.into(),
+        title: "Auth".into(),
+        priority: cf_proto::NativeSpecPriority::High,
+        objective: String::new(),
+        body_md: String::new(),
+        milestones: Vec::new(),
+        criteria: Vec::new(),
+    }
+}
+
+fn memory_saved() -> BoardCall {
+    BoardCall::MemorySave {
+        kind: cf_proto::MemoryKind::Finding,
+        topic: cf_proto::MemoryTopic::Test,
+        summary: Some("The tests are slow.".into()),
+        basis: None,
+        limitation: None,
+        attempt: None,
+        verdict: None,
+        task_id: None,
+        supersedes: None,
+    }
+}
+
+const WOULD_GO_TOO: &str = "The memory and specs would now be removed too. Close this dialog and review the project \
+                            before removing it.";
+
+/// The last two threads of a store, each removed by a person told that the other keeps what they share: only
+/// the first goes, and nothing of the second is ended.
+#[tokio::test]
+async fn of_the_last_two_threads_removed_at_once_the_second_is_refused_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let source = project_with_chief(&rt, tmp.path(), "site");
+    let thread = super::threads::forked(&rt, &source, "Billing");
+    for made in [spec_made("auth"), memory_saved()] {
+        rt.handle(None, Some("site"), None, None, made).unwrap();
+    }
+    let as_it_was = chief_at_work(&rt, &thread);
+    assert!(as_it_was());
+
+    let confirmed = || removal(Some(source.store_id), Some(false));
+    rt.handle(None, Some("site"), None, None, confirmed()).unwrap();
+    let second = rt.handle(None, Some(&thread.slug), None, None, confirmed());
+    assert!(matches!(&second, Err(BoardError::Refused(why)) if why == WOULD_GO_TOO), "{second:?}");
+    assert!(as_it_was());
+    assert_eq!(stored(&db), [1; 3]);
+
+    // Told that they go too, the person removes it.
+    rt.handle(None, Some(&thread.slug), None, None, removal(Some(source.store_id), Some(true))).unwrap();
+    assert_eq!(stored(&db), [0; 3]);
+}
+
+/// An archived thread keeps the memory and the specs it shares, until it is the last.
+#[tokio::test]
+async fn an_archived_thread_keeps_what_it_shares_with_one_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rt, db) = file_runtime(tmp.path());
+    let source = project_with_chief(&rt, tmp.path(), "site");
+    let thread = super::threads::forked(&rt, &source, "Billing");
+    for made in [spec_made("auth"), memory_saved(), BoardCall::ProjectClose, BoardCall::ProjectArchive] {
+        rt.handle(None, Some("site"), None, None, made).unwrap();
+    }
+    rt.handle(None, Some(&thread.slug), None, None, removal(None, Some(false))).unwrap();
+    assert_eq!(stored(&db), [1; 3]);
+
+    let last = rt.handle(None, Some("site"), None, None, removal(None, Some(false)));
+    assert!(matches!(&last, Err(BoardError::Refused(why)) if why == WOULD_GO_TOO), "{last:?}");
+    assert!(rt.board.ledger().project_by_slug("site").unwrap().is_some());
+    assert_eq!(stored(&db), [1; 3]);
+}
+
+/// Another project that took the short name of the one the person was shown is not removed for it.
+#[tokio::test]
+async fn a_project_that_took_the_name_of_the_one_shown_is_not_removed_in_its_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let shown = project_with_chief(&rt, tmp.path(), "site");
+    rt.handle(None, Some("site"), None, None, removal(Some(shown.store_id), None)).unwrap();
+    let other = project_with_chief(&rt, tmp.path(), "site");
+    let as_it_was = chief_at_work(&rt, &other);
+    for allow_delete_store in [None, Some(true)] {
+        let refused =
+            rt.handle(None, Some("site"), None, None, removal(Some(shown.store_id), allow_delete_store)).unwrap_err();
+        assert!(
+            matches!(&refused, BoardError::Refused(why) if why == "This thread changed since you opened the dialog. \
+                Close this dialog and review the project before removing it."),
+            "{refused:?}"
+        );
+        assert!(as_it_was());
+    }
+    assert!(rt.board.ledger().project_by_slug("site").unwrap().is_some_and(|kept| kept.id == other.id));
+}
+
+/// What one thread changes of the memory and specs it shares is said to the windows of the others, which show
+/// it. Nothing is brought or started there for it, and what the others do not show is not said to them.
+#[tokio::test]
+async fn what_changes_what_threads_share_is_told_to_the_windows_of_the_others_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
+    let source = project_with_chief(&rt, tmp.path(), "site");
+    let w1 = member_on(&rt, &source, "w1", MemberRole::Worker, "mock", None);
+    let open = super::threads::forked(&rt, &source, "Open");
+    project_with_chief(&rt, tmp.path(), "apart");
+    // The start of the other thread's Chief was given up: nothing said there may have it tried again.
+    let chief = rt.board.ledger().member_by_name(open.id, "chief").unwrap().unwrap();
+    rt.slots().entry(PaneKey::own(chief.id)).or_default().failed_starts = START_TRIES;
+    let given_up = || rt.slots()[&PaneKey::own(chief.id)].failed_starts == START_TRIES;
+
+    let mut changes = rt.subscribe();
+    let mut told_by = |grant: Option<&str>, call: BoardCall| -> Vec<String> {
+        let what = format!("{call:?}");
+        let to = grant.is_none().then_some("site");
+        rt.handle(grant, to, None, None, call).unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert!(given_up(), "{what}");
+        std::iter::from_fn(|| changes.try_recv().ok()).map(|(slug, _, _)| slug).collect()
+    };
+    let both = ["site", "site-open"];
+    // Whether delivery was woken since last asked: takes the one permit `Notify` keeps.
+    let woken = || std::pin::pin!(rt.wake.notified()).as_mut().enable();
+    told_by(None, spec_made("auth"));
+    woken();
+    // The thread it is saved in is not told either, as before: its agents have its memory as they ask.
+    for call in [memory_saved(), BoardCall::MemoryWithdraw { handle: "M-1".into() }] {
+        assert_eq!(told_by(None, call), ["site-open"]);
+        assert!(!woken());
+    }
+
+    let linked = |title| {
+        let BoardCall::TaskNew { brief, assignee, tier, role, needs, after, checks, blind, .. } =
+            project_task(title, Some("w1"))
+        else {
+            unreachable!()
+        };
+        let specs = Some(vec!["auth".to_owned()]);
+        BoardCall::TaskNew { title: title.into(), brief, assignee, tier, role, needs, after, checks, specs, blind }
+    };
+    let latest = || rt.board.ledger().tasks(source.id).unwrap().into_iter().map(|task| task.id).max().unwrap();
+    let cancel = |id| BoardCall::TaskCancel { task_id: cf_proto::board::task_label(id), reason: None };
+    assert_eq!(told_by(None, linked("Dropped")), both);
+    assert_eq!(told_by(None, cancel(latest())), both);
+    assert_eq!(told_by(None, BoardCall::TaskDelete { task_id: cf_proto::board::task_label(latest()) }), both);
+    assert_eq!(told_by(None, project_task("Apart", Some("w1"))), ["site"]);
+    assert_eq!(told_by(None, cancel(latest())), ["site"]);
+
+    // Linked to no spec, a task is told of for the memory saved with it alone.
+    assert_eq!(told_by(None, project_task("Build", Some("w1"))), ["site"]);
+    let build = latest();
+    rt.board.ledger().run_grant_issue("rg-w1", w1.id, Some(build), 2, NOW).unwrap();
+    calls_from(&rt, PaneKey { member: w1.id, task: Some(build) }, "rg-w1");
+    told_by(Some("rg-w1"), BoardCall::Inbox);
+    let finish = BoardCall::TaskFinish {
+        task_id: None,
+        result: "Built.".into(),
+        outcome: None,
+        memory: Some(cf_proto::MemoryContribution {
+            kind: cf_proto::MemoryKind::Finding,
+            topic: cf_proto::MemoryTopic::Test,
+            summary: Some("It builds.".into()),
+            basis: None,
+            limitation: None,
+            attempt: None,
+            verdict: None,
+            supersedes: None,
+        }),
+    };
+    assert_eq!(told_by(Some("rg-w1"), finish), both);
+    let accept = BoardCall::TaskAccept { task_id: cf_proto::board::task_label(build), outcome: None };
+    assert_eq!(told_by(None, accept), both);
+    assert_eq!(told_by(None, BoardCall::TasksDeleteFinished), both);
+
+    told_by(None, BoardCall::ProjectClose);
+    for call in [BoardCall::ProjectArchive, BoardCall::ProjectRestore, removal(None, Some(false))] {
+        let told = told_by(None, call);
+        assert!(both.iter().all(|slug| told.iter().any(|one| one == slug)), "{told:?}");
+        assert!(!told.iter().any(|slug| slug == "apart"), "{told:?}");
+    }
+    rt.deliver();
+    assert!(rt.slots().values().all(|slot| slot.live.is_none()));
 }
 
 /// `m-3505`: the person is shown every board on the host; a team member its own alone, not

@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NativeSpecSummary } from "../../bindings/NativeSpecSummary";
 import type { NativeSpecView } from "../../bindings/NativeSpecView";
+import type { ProjectView } from "../../bindings/ProjectView";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
 import "../../styles/specs.css";
@@ -17,11 +18,13 @@ import { SpecListPane } from "./SpecListPane";
 export function NativeSpecsView({
   bridge,
   projectSlug,
+  projects,
   archived,
   specs,
   loading,
   problem,
   refreshNonce,
+  changeNonce,
   hasLegacySpecs,
   exportFeedback,
   exportingAll,
@@ -33,11 +36,14 @@ export function NativeSpecsView({
 }: {
   bridge: Bridge;
   projectSlug: string;
+  projects: readonly ProjectView[];
   archived: boolean;
   specs: readonly NativeSpecSummary[];
   loading: boolean;
   problem: string | null;
   refreshNonce: number;
+  /** Moved as the specs are read again on their own: the one shown is too, in place. */
+  changeNonce: number;
   hasLegacySpecs: boolean;
   exportFeedback: ExportFeedback | null;
   exportingAll: boolean;
@@ -116,7 +122,6 @@ export function NativeSpecsView({
       const seq = ++detailSeq.current;
       setDetailLoading(true);
       setDetailProblem(null);
-      setActionProblem(null);
       const answer = await ask(bridge, projectSlug, { call: "nativeSpecGet", slug });
       if (!mountedRef.current || seq !== detailSeq.current || selectedSlugRef.current !== slug) {
         return;
@@ -153,12 +158,19 @@ export function NativeSpecsView({
       // Clear stale spec detail immediately so controls for the previous spec cannot be clicked.
       setDetail(null);
       setDetailProblem(null);
-      setActionProblem(null);
     }
+    setActionProblem(null);
     void loadDetail(selectedSlug, isSlugChange);
     // Re-fetch when selection changes or caller bumps refreshNonce.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSlug, refreshNonce, loadDetail]);
+
+  // Not by the effect above: it drops the outcome of an action under way, and clears a refusal.
+  useEffect(() => {
+    if (changeNonce > 0 && selectedSlugRef.current !== null) {
+      void loadDetail(selectedSlugRef.current, false);
+    }
+  }, [changeNonce, loadDetail]);
 
   const syncListAfterMutation = useCallback(
     async (updated: NativeSpecView) => {
@@ -376,6 +388,8 @@ export function NativeSpecsView({
       />
       <SpecDetailPane
         paneRef={detailPaneRef}
+        projectSlug={projectSlug}
+        projects={projects}
         selectedSlug={selectedSlug}
         spec={activeDetail}
         loading={activeLoading}

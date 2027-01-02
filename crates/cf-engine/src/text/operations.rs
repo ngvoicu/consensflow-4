@@ -384,7 +384,7 @@ pub const OPERATIONS: &[Operation] = &[
         cli_verb: &["spec", "update"],
         forms: &[form(
             ChiefOnly,
-            "cf4 spec update <slug> [--title...] [--priority...] [--objective...] [--body...|--file <p>] [--criterion \"[<n>:]<t>\"...] [--milestone...] [--recheck <n,n>]",
+            "cf4 spec update <slug> --revision <n> [--title...] [--priority...] [--objective...] [--body...|--file <p>] [--criterion \"[<n>:]<t>\"...] [--milestone...] [--recheck <n,n>]",
             "Update a spec (criteria/milestones replace whole; changed criteria need recheck).",
         )],
     },
@@ -394,7 +394,7 @@ pub const OPERATIONS: &[Operation] = &[
         forms: &[form(
             ChiefOnly,
             "cf4 spec status <slug> <active|paused|completed|archived>",
-            "Paused holds unstarted linked tasks.",
+            "Paused holds unstarted linked tasks in every thread that shares it.",
         )],
     },
     Operation {

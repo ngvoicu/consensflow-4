@@ -1249,7 +1249,7 @@ fn the_advisor_role_is_refused_everywhere_with_where_its_work_went_and_stays_a_n
     let roles_said = USAGE.lines().filter(|line| line.contains("architect")).collect::<Vec<_>>().join("\n");
     assert!(roles_said.contains("Architect / Advisor"), "{roles_said}");
     assert!(!roles_said.contains("architect, advisor"), "{roles_said}");
-    assert!(USAGE.contains("counsel (your read-only advisor; up to 10)"));
+    assert!(USAGE.contains("counsel (your read-only advisor; up to 12)"));
 }
 
 /// `[OE-09]`: `cf4 rules resolve` is removed; rules commands stay person-only (never exposed as
@@ -1726,9 +1726,20 @@ fn spec_commands_read_as_their_native_spec_calls() {
         }
     );
     assert_eq!(
-        call(&["spec", "update", "native-specs", "--criterion", "3:Changed", "--criterion", "Added: new"]),
+        call(&[
+            "spec",
+            "update",
+            "native-specs",
+            "--revision",
+            "1",
+            "--criterion",
+            "3:Changed",
+            "--criterion",
+            "Added: new"
+        ]),
         BoardCall::NativeSpecUpdate {
             slug: slug(),
+            expected_revision: 1,
             title: None,
             priority: None,
             objective: None,
@@ -1742,9 +1753,10 @@ fn spec_commands_read_as_their_native_spec_calls() {
         }
     );
     assert_eq!(
-        call(&["spec", "update", "native-specs", "--recheck", "1,4", "--objective", "Sharper"]),
+        call(&["spec", "update", "native-specs", "--revision", "1", "--recheck", "1,4", "--objective", "Sharper"]),
         BoardCall::NativeSpecUpdate {
             slug: slug(),
+            expected_revision: 1,
             title: None,
             priority: None,
             objective: Some("Sharper".into()),
@@ -1796,10 +1808,10 @@ fn spec_commands_read_as_their_native_spec_calls() {
     // A body from stdin or a file is read before the call is sent; never both, never with one inline.
     let piped = parsed(&["spec", "create", "native-specs", "--title", "T", "--body", "-"]).unwrap();
     assert_eq!(piped.text_source, Some(TextSource::Stdin));
-    let filed = parsed(&["spec", "update", "native-specs", "--file", "body.md"]).unwrap();
+    let filed = parsed(&["spec", "update", "native-specs", "--revision", "1", "--file", "body.md"]).unwrap();
     assert_eq!(filed.text_source, Some(TextSource::File(PathBuf::from("body.md"))));
     assert!(matches!(filed.command, Command::Call(BoardCall::NativeSpecUpdate { body_md: Some(_), .. })));
-    assert!(parsed(&["spec", "update", "native-specs", "--body", "x", "--file", "body.md"])
+    assert!(parsed(&["spec", "update", "native-specs", "--revision", "1", "--body", "x", "--file", "body.md"])
         .unwrap_err()
         .contains("pass --body or --file, not both"));
 
@@ -1816,6 +1828,8 @@ fn spec_commands_read_as_their_native_spec_calls() {
         (&["spec", "create", "native-specs", "--title", "T", "--title", "U"], "--title is given twice"),
         (&["spec", "create", "native-specs", "--title", "T", "--recheck", "1"], "has no option by that name"),
         (&["spec", "update", "native-specs"], "say what to update"),
+        (&["spec", "update", "native-specs", "--title", "T"], "Read it with cf4 spec get <slug>"),
+        (&["spec", "update", "native-specs", "--revision", "0", "--title", "T"], "a positive integer like 3"),
         (&["spec", "update", "native-specs", "--criterion", "2: "], "text is empty"),
         (&["spec", "update", "native-specs", "--criterion", "1:a", "--criterion", "1:b"], "same number"),
         (&["spec", "update", "native-specs", "--recheck", "1,x"], "positive integer"),
@@ -1846,6 +1860,7 @@ fn spec_commands_read_as_their_native_spec_calls() {
         (&["spec", "link", "x", "M-1", CANARY], "takes nothing more"),
         (&["spec", "status", "x", "PRIVATE_CANARY"], "active, paused, completed, or archived"),
         (&["spec", "list", "--status", CANARY], "active, paused, completed, or archived"),
+        (&["spec", "update", "x", "--revision", CANARY], "positive integer"),
         (&["spec", "update", "x", "--recheck", CANARY], "positive integer"),
         (&["spec", "update", "x", "--priority", CANARY], "high, medium, or low"),
         (&["spec", "update", "x", "--milestone", CANARY], "<id>:<title>"),

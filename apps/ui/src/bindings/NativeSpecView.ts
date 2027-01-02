@@ -10,6 +10,20 @@ import type { SpecProgressView } from "./SpecProgressView";
 /**
  * Complete Native Spec detail view returned by `BoardCall::NativeSpecGet` and Native Spec write
  * operations. For `--blind` task callers, the host returns a neutral projection with
- * `blind_projected == true` and zero linked tasks, linked memory, acceptors, or verdicts.
+ * `blind_projected == true` and zero linked tasks, linked memory, acceptors, or verdicts, and no
+ * revision or count of other threads' tasks.
  */
-export type NativeSpecView = { slug: string, title: string, status: NativeSpecStatus, priority: NativeSpecPriority, objective: string, bodyMd: string, milestones: Array<SpecMilestoneView>, criteria: Array<SpecCriterionView>, linkedTasks: Array<SpecLinkedTaskView>, linkedMemory: Array<SpecLinkedMemoryView>, progress: SpecProgressView, createdAtMs: number, updatedAtMs: number, blindProjected?: boolean, };
+export type NativeSpecView = { slug: string, title: string, status: NativeSpecStatus, priority: NativeSpecPriority, objective: string, bodyMd: string, 
+/**
+ * Counted up by each update, and by nothing else: what an update gives back as its
+ * `expected_revision`. 0 in a blind view.
+ */
+revision: number, milestones: Array<SpecMilestoneView>, criteria: Array<SpecCriterionView>, 
+/**
+ * The linked tasks of the thread it is read in.
+ */
+linkedTasks: Array<SpecLinkedTaskView>, 
+/**
+ * How many unfinished linked tasks the other threads that share the spec have.
+ */
+tasksElsewhere?: number, linkedMemory: Array<SpecLinkedMemoryView>, progress: SpecProgressView, createdAtMs: number, updatedAtMs: number, blindProjected?: boolean, };

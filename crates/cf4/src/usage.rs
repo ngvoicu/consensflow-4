@@ -124,7 +124,7 @@ For Counsel
                   --members <c1[,c2...]>
                   [--days <mon,thu...> --times <HH:MM[,...]> --timezone <IANA>]
                   [--coordinated] [--timeout <minutes>]
-                                      propose a routine that asks one to ten Counsels. It is
+                                      propose a routine that asks one to twelve Counsels. It is
                                       always saved off and comes to the person's Inbox: only the
                                       person turns it on. Without --days, --times and --timezone,
                                       all three, it is on demand and runs only when the person
@@ -193,15 +193,19 @@ For the Chief and for you
                                       a spec, when one adds value (simple tasks need none);
                                       several may be active at once. Criteria are numbered
                                       1, 2, … in order; --criterion and --milestone repeat
-  cf4 spec update <slug> [--title ...] [--priority ...] [--objective ...] [--body ...|- | --file <path>]
+  cf4 spec update <slug> --revision <n> [--title ...] [--priority ...] [--objective ...]
+                  [--body ...|- | --file <path>]
                   [--criterion \"[<n>:]<text>\" ...] [--milestone ...] [--recheck <n,n>]
-                                      change a spec. Criteria or milestones given replace the
-                                      whole list: keep criterion n with \"<n>:<text>\" (one left
-                                      out is removed); a changed text is flagged for recheck,
-                                      others keep their acceptance; --recheck flags unchanged
+                                      change a spec from revision n, the one you read with
+                                      cf4 spec get: refused if it was updated since. Criteria
+                                      or milestones given replace the whole list: keep
+                                      criterion n with \"<n>:<text>\" (one left out is
+                                      removed); a changed text is flagged for recheck, others
+                                      keep their acceptance; --recheck flags unchanged
                                       criteria the change affects
   cf4 spec status <slug> <active|paused|completed|archived>
-                                      paused holds unstarted linked tasks, active resumes them
+                                      paused holds unstarted linked tasks, in every thread that
+                                      shares the spec; active resumes them
   cf4 spec accept <slug> <n[,n...]> [--undo|--unaccept]
                                       accept criteria explicitly (--undo withdraws them);
                                       finishing a task never accepts one
@@ -259,10 +263,11 @@ You only, from a terminal of your own
   cf4 project thread \"<name>\" [--fork] [--description \"<text>\"] [--rules <set>|none]
                                       another thread of the project: a board, team and
                                       conversations of its own in the same folder, on the same
-                                      settings, with a copy of this one's rules, or of those of
-                                      the rule set --rules names. With --fork, it always has this
-                                      one's rules, and begins with its memory, specs and routines,
-                                      and each Chief and Counsel is told what was said here
+                                      settings. It shares memory and specs with this one, and has
+                                      a copy of its rules, or of those of the rule set --rules
+                                      names. With --fork, it always has this one's rules, and its
+                                      routines too, and its Chief and Consensus Coordinator keep
+                                      what was said here
   cf4 project rename \"<name>\"         rename this thread; its short name and the parent
                                       project's name stay (rename the project in the app)
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
@@ -319,7 +324,7 @@ You only, from a terminal of your own
                                       --full walks every page back to the start)
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
-                                      role: chief, counsel (your read-only advisor; up to 10), worker (the default),
+                                      role: chief, counsel (your read-only advisor; up to 12), worker (the default),
                                       frontend, architect (Architect / Advisor), reviewer,
                                       tester, designer (image designer), video (video designer).
                                       Worker does the work: code with its tests, writing, analysis.
@@ -371,6 +376,8 @@ You only, from a terminal of your own
                                       --dialogue keeps only human/agent dialogue (not with --tools),
                                       --tools tells its tool calls too; a member reads its own
                                       (Counsel names any but another Counsel's), you name whose
+                                      In a fork, the Chief's and the Consensus Coordinator's also
+                                      hold what was said in the thread it came from, until the fork
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now] [--fresh]
   cf4 team switch <name> --now        the Chief or Counsel, to another harness or model,
                                       on a new conversation handed what is open (cf4 history reads

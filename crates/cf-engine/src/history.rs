@@ -4,6 +4,10 @@
 //! command's output whole (Codex keeps about 10 KiB and 256 lines): the newest page first, each
 //! page oldest first, an entry too long for one page cut into parts said to go on.
 
+use std::borrow::Borrow;
+
+use cf_ledger::SaidLine;
+
 /// The most a page holds, its frame of words around it included.
 pub(crate) const PAGE_BYTES: usize = 8_000;
 pub(crate) const PAGE_LINES: usize = 200;
@@ -62,6 +66,63 @@ pub(crate) fn utc_iso(ms: u64) -> String {
 pub struct Told {
     pub heading: String,
     pub entries: Vec<String>,
+}
+
+/// What a harness's record (`terminal`) and the board (`board`) hold of one conversation, as one, by time. An entry
+/// of the record without a time goes with the one before it (Grok times what it was asked, not its replies); a
+/// record without any comes first, and the board's words after it.
+pub fn merged<T>(terminal: Vec<(Option<u64>, T)>, mut board: Vec<(u64, T)>) -> Vec<T> {
+    board.sort_by_key(|(at, _)| *at);
+    let mut board = board.into_iter().peekable();
+    let mut merged = Vec::new();
+    let mut said_at = None;
+    for (at, entry) in terminal {
+        said_at = at.or(said_at);
+        while let Some((_, earlier)) = board.next_if(|(written, _)| said_at.is_some_and(|said| *written < said)) {
+            merged.push(earlier);
+        }
+        merged.push(entry);
+    }
+    merged.extend(board.map(|(_, entry)| entry));
+    merged
+}
+
+/// One time a member was in a conversation, which it may leave and take up again.
+#[derive(Debug, Clone, Copy)]
+pub struct Stay {
+    /// None where it was not written down.
+    pub began_at_ms: Option<u64>,
+    /// None while it goes on.
+    pub ended_at_ms: Option<u64>,
+}
+
+/// The `lines` copied of one conversation, each with the one of `stays` in it, oldest first, that it was said
+/// in. A line without a time goes with the one before it.
+pub fn by_stay<L: Borrow<SaidLine>>(lines: impl IntoIterator<Item = L>, stays: &[Stay]) -> Vec<Vec<L>> {
+    let ends: Vec<(u64, u64)> = stays
+        .windows(2)
+        .map(|pair| {
+            let ended = pair[0].ended_at_ms.unwrap_or(u64::MAX);
+            let split = pair[1].began_at_ms.filter(|began| *began > ended).unwrap_or(ended.saturating_add(1));
+            // Some harnesses (Devin) give times in whole seconds. Where the second `split` is in began after
+            // the stay ended, a line of that second is the next one's.
+            let second = split - split % 1000;
+            (split, if second > ended { second } else { split })
+        })
+        .collect();
+    let mut by_stay: Vec<Vec<L>> = stays.iter().map(|_| Vec::new()).collect();
+    let mut stay = 0;
+    for line in lines {
+        if let Some(at) = line.borrow().at_ms {
+            let in_seconds = at > 0 && at % 1000 == 0;
+            stay = ends
+                .iter()
+                .position(|&(split, second)| at < if in_seconds { second } else { split })
+                .unwrap_or(ends.len());
+        }
+        by_stay[stay].push(line);
+    }
+    by_stay
 }
 
 /// The parts of a history as pages hold them, oldest first: a heading, or an entry, or a part of
@@ -195,6 +256,8 @@ pub fn found(who: &str, conversations: &[Told], words: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use cf_ledger::Sayer;
+
     use super::*;
 
     fn told(heading: &str, entries: &[&str]) -> Told {
@@ -221,6 +284,38 @@ mod tests {
         assert_eq!(utc_iso(1_764_672_069_000), "2025-12-02T10:41:09Z");
         assert_eq!(utc_iso(1_764_672_069_007), "2025-12-02T10:41:09.007Z");
         assert_eq!(utc_iso(1_764_672_069_250), "2025-12-02T10:41:09.250Z");
+    }
+
+    #[test]
+    fn the_boards_words_go_in_by_time_or_after_a_record_without_any() {
+        let board = || vec![(30, "b30"), (10, "b10"), (20, "b20")];
+        let timed = vec![(Some(5), "t5"), (Some(20), "t20"), (Some(25), "t25")];
+        assert_eq!(merged(timed, board()), ["t5", "b10", "t20", "b20", "t25", "b30"]);
+        // An entry without a time goes with the one before it, and the first with none before the board's.
+        let some = vec![(None, "t"), (Some(15), "t15"), (None, "after t15"), (Some(25), "t25"), (None, "after t25")];
+        let by_time = ["t", "b10", "t15", "after t15", "b20", "t25", "after t25", "b30"];
+        assert_eq!(merged(some, board()), by_time);
+        assert_eq!(merged(vec![(None, "t"), (None, "u")], board()), ["t", "u", "b10", "b20", "b30"]);
+        assert_eq!(merged(Vec::new(), board()), ["b10", "b20", "b30"]);
+    }
+
+    #[test]
+    fn a_line_goes_with_the_stay_it_was_said_in() {
+        let stay = |began_at_ms, ended_at_ms| Stay { began_at_ms, ended_at_ms };
+        let split = |stays: &[Stay], times: &[Option<u64>]| -> Vec<Vec<Option<u64>>> {
+            let lines = times.iter().map(|&at_ms| SaidLine { id: 0, who: Sayer::Person, text: String::new(), at_ms });
+            by_stay(lines, stays).iter().map(|lines| lines.iter().map(|line| line.at_ms).collect()).collect()
+        };
+        let times = [Some(900), Some(2_001), None, Some(2_500), Some(4_200), None];
+        let left_twice = [stay(Some(1_000), Some(2_001)), stay(Some(2_500), Some(4_000)), stay(None, None)];
+        let [first, second, third] = [vec![Some(900), Some(2_001), None], vec![Some(2_500)], vec![Some(4_200), None]];
+        assert_eq!(split(&left_twice, &times), [first, second, third]);
+        // In whole seconds: the second the next one began in is that one's, where the one before had ended by then.
+        let times = [Some(2_999), Some(3_000), Some(3_400)];
+        let began_in = |ended| [stay(None, Some(ended)), stay(Some(3_300), None)];
+        assert_eq!(split(&began_in(2_500), &times), [vec![Some(2_999)], vec![Some(3_000), Some(3_400)]]);
+        assert_eq!(split(&began_in(3_200), &times), [vec![Some(2_999), Some(3_000)], vec![Some(3_400)]]);
+        assert_eq!(split(&left_twice[..1], &times), [times.to_vec()]);
     }
 
     #[test]

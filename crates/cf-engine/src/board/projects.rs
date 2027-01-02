@@ -3,7 +3,7 @@ use std::path::Path;
 
 use cf_ledger::{GlobalRulesState, LedgerError, Member, NewMember, Project};
 use cf_proto::board::MemberSpec;
-use cf_proto::{GlobalRules, MemberRole, RoleRules};
+use cf_proto::{GlobalRules, MemberRole, NativeSpecStatus, RoleRules};
 
 use super::{
     refused, require_selectable_role, slug_of, Board, BoardError, Caller, ThreadStart, DESCRIPTION_MOST, NAME_MOST,
@@ -263,11 +263,11 @@ impl Board {
 
     /// Starts another thread beside `source`: a board of its own in the same workspace and folder, with
     /// `source`'s settings, a copy of each member on its team and of `source`'s rules as they are now,
-    /// unless it is given others, all of it or nothing. `source` stays as it is, whether it is active,
-    /// paused or closed; an archived one is restored first.
+    /// unless it is given others, all of it or nothing. It shares `source`'s memory and specs. `source`
+    /// stays as it is, whether it is active, paused or closed; an archived one is restored first.
     ///
-    /// A fork is given `source`'s memory, specs and routines too, as they are now, and its Chief and
-    /// Counsels are told where they are ([`Self::send_fork_handovers`]). What `source`'s members are in
+    /// A fork is given `source`'s routines too, as they are now, and its Chief and Counsels are told
+    /// where they are ([`Self::send_fork_handovers`]). What `source`'s members are in
     /// the middle of stays theirs: their conversations, tasks, messages, stops and limits.
     ///
     /// The team is written down as it is, not hired: one above what a role may hold today is copied
@@ -303,15 +303,7 @@ impl Board {
             } else {
                 self.free_slug(&format!("{} {name}", source.workspace_name))?
             };
-            let forked_from = asked.fork.then_some(source.id);
-            let thread = self.ledger.project_add_in_workspace(
-                source.workspace_id,
-                forked_from,
-                &slug,
-                name,
-                &source.dir,
-                now,
-            )?;
+            let thread = self.ledger.project_thread_add(source.id, asked.fork, &slug, name, now)?;
             self.ledger.project_describe(thread.id, description)?;
             self.ledger.project_auto_quota_recovery(thread.id, source.auto_quota_recovery)?;
             self.ledger.project_specs_set(thread.id, source.specs_on, source.specs_folder.as_deref())?;
@@ -329,8 +321,6 @@ impl Board {
                 .collect::<Result<Vec<_>, BoardError>>()?;
             if asked.fork {
                 let copy_of: HashMap<i64, i64> = copied.iter().map(|(member, copy)| (member.id, copy.id)).collect();
-                self.ledger.memory_clone_project(source.id, thread.id)?;
-                self.ledger.specs_clone_project(source.id, thread.id)?;
                 self.ledger.routines_clone_project(source.id, thread.id, &copy_of, now)?;
                 self.send_fork_handovers(&source, &copied, asked.active_specs, now)?;
             }
@@ -477,6 +467,10 @@ impl Board {
         }
         self.ledger.atomic(|| {
             self.ledger.project_set_archived(project.id, None)?;
+            // Another thread may have paused a spec they share while this one was left out.
+            for spec in self.ledger.specs_list(project.id, Some(NativeSpecStatus::Paused))? {
+                self.hold_queued_tasks_for_paused_spec(project.id, spec.id)?;
+            }
             self.project_again(project)
         })
     }

@@ -157,7 +157,7 @@ describe("the New project form and hiring from a slot", () => {
     );
   });
 
-  it("supports up to 10 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
+  it("supports up to 12 Counsels with model-wait gating and multi-instance tiered Image designers", async () => {
     const page = document.createElement("div");
     document.body.append(page);
     root = createRoot(page);
@@ -165,31 +165,31 @@ describe("the New project form and hiring from a slot", () => {
     set(field(page, "directory"), "/work/p");
     set(field(page, "Harness for the Chief"), "pi");
 
-    // None to start with; each Hire adds one under the next name, and the empty well goes at the cap (10/10).
+    // None to start with; each Hire adds one under the next name, and the empty well goes at the cap (12/12).
     const well = () => page.querySelector(".leader-empty .leader-empty-label")?.textContent ?? null;
     const counselNames = () => [...page.querySelectorAll<HTMLInputElement>('.leader-card[data-role="counsel"] input[aria-label^="Name of"]')].map((one) => one.value);
-    const ten = ["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel8", "counsel9", "counsel10"];
-    for (const at of ten.keys()) {
-      expect(well()).toBe(`Counsel (${at}/10)`);
-      expect(counselNames()).toEqual(ten.slice(0, at));
+    const twelve = ["counsel", "counsel2", "counsel3", "counsel4", "counsel5", "counsel6", "counsel7", "counsel8", "counsel9", "counsel10", "counsel11", "counsel12"];
+    for (const at of twelve.keys()) {
+      expect(well()).toBe(`Counsel (${at}/12)`);
+      expect(counselNames()).toEqual(twelve.slice(0, at));
       press(page, "Hire Counsel");
     }
-    expect(counselNames()).toEqual(ten);
+    expect(counselNames()).toEqual(twelve);
     expect([...page.querySelectorAll(".leader-empty button")].map((one) => one.textContent)).toEqual(["Add Consensus Coordinator"]);
     // Each says what stays read-only: the project, not all the Counsel may keep.
     const counselCards = [...page.querySelectorAll('.leader-card[data-role="counsel"]')];
-    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(10).fill("project read-only"));
+    expect(counselCards.map((one) => one.querySelector(".leader-badge")?.textContent)).toEqual(Array(12).fill("project read-only"));
     expect(counselCards.map((one) => one.querySelector(":scope > .leader-fields > .dialog-help")?.textContent)).toEqual(
-      Array(10).fill("Private advisor; project stays read-only. Drafts to Chief wait for your approval."),
+      Array(12).fill("Private advisor; project stays read-only. Drafts to Chief wait for your approval."),
     );
     expect([...page.querySelectorAll(".dialog-help")].map((one) => one.textContent)).toContain(
-      "Every project has one Chief of Staff and up to 10 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
+      "Every project has one Chief of Staff and up to 12 optional Counsels (private advisors; project stays read-only; drafts to Chief wait for your approval).",
     );
     expect(page.textContent).not.toMatch(/read-only (advisor|counsel)/i);
     // Counsel on agy (stale/unusable models) must block submission until fixed.
     set(field(page, "Harness for Counsel 1"), "agy");
-    for (const at of [2, 3, 4, 5, 6, 7, 8, 9, 10]) set(field(page, `Harness for Counsel ${at}`), "pi");
-    // The Coordinator is beside the ten, not one of them.
+    for (const at of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) set(field(page, `Harness for Counsel ${at}`), "pi");
+    // The Coordinator is beside the twelve, not one of them.
     press(page, "Add Consensus Coordinator");
     expect(page.querySelector(".leader-empty")).toBeNull();
     set(field(page, "Harness for the Consensus Coordinator"), "pi");
@@ -211,7 +211,7 @@ describe("the New project form and hiring from a slot", () => {
     expect(started?.members.filter((m) => m.role === "designer").map((m) => m.harness)).toEqual(["muse", "muse"]);
     expect(started && started.call === "projectStart" ? started.members.map((m) => [m.name, m.role, m.tier]) : null).toEqual([
       ["chief", "chief", null],
-      ...ten.map((name) => [name, "counsel", null]),
+      ...twelve.map((name) => [name, "counsel", null]),
       ["coordinator", "counsel", null],
       ["d1", "designer", "complex"],
       ["d2", "designer", "complex"],

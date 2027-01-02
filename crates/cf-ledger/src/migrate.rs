@@ -60,7 +60,7 @@ fn open_readonly(path: &Path) -> Result<Connection, LedgerError> {
 const OLDEST_UPGRADED_LAYOUT: i64 = 46;
 
 /// What brings a store up to each layout from the one before it, the oldest first.
-const UPGRADES: [(i64, &str); 8] = [
+const UPGRADES: [(i64, &str); 9] = [
     // Retires backup seats and converts unresolved quota refusals to `member_blocks`.
     (47, include_str!("../upgrades/47.sql")),
     // Deletes every Lead with its messages and drops the feature-check columns.
@@ -77,6 +77,8 @@ const UPGRADES: [(i64, &str); 8] = [
     (53, include_str!("../upgrades/53.sql")),
     // Gives every thread rules of its own, a copy of the host's, and a conversation what it was last given.
     (54, include_str!("../upgrades/54.sql")),
+    // Puts the memory and specs of every thread in a store of its own, which a thread begun from it shares.
+    (55, include_str!("../upgrades/55.sql")),
 ];
 
 /// Structural schema fingerprint (order-independent per-table column sets plus triggers and
@@ -111,6 +113,32 @@ fn expected_shape(layout: i64) -> Result<SchemaShape, LedgerError> {
     mem.execute_batch(SCHEMA)?;
     let mut shape = schema_shape(&mem)?;
     if layout == SCHEMA_VERSION {
+        return Ok(shape);
+    }
+    // Layout 54: layout 55 before the stores that threads share, when memory and specs were a thread's own.
+    shape.tables.remove("project_stores");
+    for index in ["projects_by_store", "memory_by_store", "memory_by_thread", "project_specs_by_store"] {
+        shape.indexes.remove(index);
+    }
+    for index in ["memory_by_project", "project_specs_by_project"] {
+        shape.indexes.insert(index.to_owned());
+    }
+    for (table, columns) in [
+        ("projects", &["store_id"][..]),
+        ("earlier_conversations", &["frozen", "origin_thread"][..]),
+        ("project_memory", &["store_id", "origin_thread"][..]),
+        ("project_specs", &["store_id", "revision"][..]),
+    ] {
+        if let Some(held) = shape.tables.get_mut(table) {
+            columns.iter().for_each(|column| {
+                held.remove(*column);
+            });
+        }
+    }
+    if let Some(specs) = shape.tables.get_mut("project_specs") {
+        specs.insert("project_id".to_owned());
+    }
+    if layout == 54 {
         return Ok(shape);
     }
     // Layout 53: layout 54 before a thread's own rules and what a conversation was given.
@@ -555,7 +583,7 @@ fn breaks_a_foreign_key(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare("PRAGMA foreign_key_check")?.exists([])
 }
 
-/// Brings a layout 46–53 store up to [`SCHEMA_VERSION`] in one transaction, after
+/// Brings a layout 46–54 store up to [`SCHEMA_VERSION`] in one transaction, after
 /// validating pre-existing integrity and copying the store whole beside itself
 /// (`<file>.pre-{SCHEMA_VERSION}-<ms>`) when it lives in a file; once upgraded, only the newest
 /// such copies are kept ([`prune_pre_upgrade_backups`]). Caller holds `NO_CKPT_ON_CLOSE = true`

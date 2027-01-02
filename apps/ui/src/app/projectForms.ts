@@ -205,6 +205,17 @@ export function threadLabel(projects: readonly ProjectView[], one: ProjectView):
   return duplicate ? `${name} (${one.slug})` : name;
 }
 
+/**
+ * What the sidebar calls the thread that something in the thread `slug` came from. The host gives the
+ * name it is kept under, which for Main is the project's. That name stays where no one other thread
+ * has it, as for one removed or renamed since.
+ */
+export function originThreadLabel(projects: readonly ProjectView[], slug: string, originThread: string): string {
+  const current = projects.find((one) => one.slug === slug);
+  const [found, another] = current ? projects.filter((one) => one !== current && sameParent(one, current) && one.name === originThread) : [];
+  return found && !another ? threadLabel(projects, found) : originThread;
+}
+
 /** The projects whose folder is `dir`, but for the one named `except`. */
 export function projectsInFolder(projects: readonly ProjectView[], dir: string, except?: string): ProjectView[] {
   return projects.filter((one) => one.slug !== except && sameProjectDir(one.dir, dir));
@@ -227,6 +238,25 @@ export function parentLabel(projects: readonly ProjectView[], parent: ParentProj
 /** Whether `one`'s parent project has multiple threads in `projects`. */
 export function hasSiblingThreads(projects: readonly ProjectView[], one: ProjectView): boolean {
   return one.workspace !== undefined && projects.some((other) => other.slug !== one.slug && other.workspace?.id === one.workspace!.id);
+}
+
+/** What keeps a thread's memory and specs. A thread the host names no store of has its own. */
+export function storeOf(one: ProjectView): number | string {
+  return one.storeId ?? one.slug;
+}
+
+/**
+ * Of the threads being removed, one for each store that goes with them: no thread left outside shares
+ * it. `projects` is every thread, archived ones too, since they keep a store as well.
+ */
+export function storesLeaving(projects: readonly ProjectView[], targets: readonly ProjectView[]): ProjectView[] {
+  const going = new Set(targets.map((one) => one.slug));
+  const seen = new Set(projects.filter((one) => !going.has(one.slug)).map(storeOf));
+  return targets.filter((one) => {
+    const first = !seen.has(storeOf(one));
+    seen.add(storeOf(one));
+    return first;
+  });
 }
 
 /** The project and thread shown together, including Main. */

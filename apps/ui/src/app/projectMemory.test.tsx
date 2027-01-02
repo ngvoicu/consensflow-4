@@ -204,9 +204,14 @@ async function mount(element: React.ReactElement): Promise<HTMLElement> {
   return page;
 }
 
+/** A project's Main, a thread named apart, and the one being looked at. */
+const THREADS: ProjectView[] = [["pantry", "Pantry"], ["pantry-billing", "Billing"], ["p", "reminders"]].map(([slug, name]) => ({
+  slug: slug!, name: name!, dir: "/work/pantry", description: null, paused: false, workspace: { id: 1, name: "Pantry" }, storeId: 1,
+}));
+
 /** The dialog alone, over a host's one project. */
-const open = (host: ReturnType<typeof makeHost>, props: { archived?: boolean; change?: number } = {}) =>
-  mount(<ProjectMemoryDialog bridge={host.bridge} projectSlug="p" projectName="Proj" change={props.change ?? 1} archived={props.archived} onClose={() => undefined} />);
+const open = (host: ReturnType<typeof makeHost>, props: { archived?: boolean; change?: number; projects?: ProjectView[] } = {}) =>
+  mount(<ProjectMemoryDialog bridge={host.bridge} projectSlug="p" projectName="Proj" projects={props.projects} change={props.change ?? 1} archived={props.archived} onClose={() => undefined} />);
 
 const handles = (scope: ParentNode) => [...scope.querySelectorAll(".memory-entry")].map((one) => one.getAttribute("data-handle"));
 const entry = (scope: ParentNode, handle: string) => scope.querySelector<HTMLElement>(`.memory-entry[data-handle='${handle}']`);
@@ -385,6 +390,22 @@ describe("the Memory dialog, read", () => {
     expect(page.querySelectorAll(".memory-entry[data-status='current']")).toHaveLength(4);
     expect(page.querySelector(".memory-entry-retired")).toBeNull();
     expect(page.textContent).not.toMatch(/host verified|verified/i);
+  });
+
+  it("says which thread an entry came from where it is another's, as the memory is the project's", async () => {
+    const memory = [
+      rec(1, { originThread: "Billing", sourceTaskId: "T-3" }),
+      rec(2, { sourceTaskId: "T-3" }),
+      rec(3, { originThread: "Pantry" }),
+      rec(4, { originThread: "Removed since" }),
+    ];
+    const page = await open(makeHost({ memory }), { projects: THREADS });
+    const meta = (handle: string) => [...entry(page, handle)!.querySelectorAll(".memory-entry-meta > *")].map((one) => one.textContent);
+    expect(meta("M-1")).toEqual(["@w1 (worker)", "author observed", "from Billing", "T-3", "2026-12-18 09:01"]);
+    expect(meta("M-2")).toEqual(["@w1 (worker)", "author observed", "T-3", "2026-12-18 09:02"]);
+    expect(meta("M-3")).toEqual(["@w1 (worker)", "author observed", "from Main", "2026-12-18 09:03"]);
+    expect(meta("M-4")).toContain("from Removed since");
+    expect(page.querySelector(".dialog-help")?.textContent).toContain("for this project in their own words");
   });
 
   it("shows an entry's words as plain text, whatever they hold", async () => {
@@ -852,6 +873,18 @@ describe("the standalone preview's made-up host", () => {
     expect(await found(link, { limit: 2 })).toEqual({ handles: ["M-8", "M-7"], total: 5, truncated: true });
     // Another project's memory is its own.
     expect((await found(link, { history: true }, "ledger")).handles).toEqual([]);
+  });
+
+  it("is one memory for the threads that share it, each told which entries are another's", async () => {
+    const link = fixtureLink();
+    await ask(link, { call: "memorySave", kind: "finding", topic: "gap", summary: "Nudges repeat" }, "pantry-reminders");
+    const origins = async (of: string) => {
+      const answer = await ask(link, { call: "memorySearch", limit: 2 }, of);
+      if (answer.kind !== "board" || answer.reply.reply !== "memorySearch") throw new Error("no memory");
+      return answer.reply.hits.map(({ record }) => [record.handle, record.originThread]);
+    };
+    expect(await origins("pantry")).toEqual([["M-9", "reminders"], ["M-8", undefined]]);
+    expect(await origins("pantry-reminders")).toEqual([["M-9", undefined], ["M-8", "pantry"]]);
   });
 
   it("saves and withdraws as the person, and leaves an archived project's memory as it is", async () => {

@@ -1,9 +1,9 @@
-//! Project-scoped CF4 Memory (`[OE-05]`, `[OE-06]`, `B1`, `m-4627`) and blind-review isolation
-//! helpers (`B2`).
+//! CF4 Memory, shared by the threads of a store (`[OE-05]`, `[OE-06]`, `B1`, `m-4627`), and
+//! blind-review isolation helpers (`B2`).
 //!
 //! Strictly model-free Variant A: pure-Rust diacritic/case normalization (zero external crates),
-//! locked `B1` summary hygiene, pre-authorized project-local search with zero cross-project
-//! corpus/BM25 leakage, immutable historical author snapshots, and atomic task finish contributions.
+//! locked `B1` summary hygiene, pre-authorized search within the thread's store with zero leakage
+//! of another store's corpus/BM25, immutable historical author snapshots, and atomic task finish contributions.
 
 use std::collections::HashSet;
 
@@ -788,8 +788,13 @@ fn validate_kind_fields(
     Ok(())
 }
 
-/// Maps a persisted [`MemoryRecord`] to its wire [`MemoryRecordView`].
-pub(crate) fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
+/// The thread `rec` was saved in, where that is not `project_id`'s: another one, or one removed since.
+pub(super) fn origin_thread(rec: &MemoryRecord, project_id: i64) -> Option<String> {
+    (rec.project_id != Some(project_id)).then(|| rec.thread.clone())
+}
+
+/// Maps a persisted [`MemoryRecord`] to its wire [`MemoryRecordView`], as the thread `project_id` reads it.
+pub(crate) fn memory_record_view(rec: &MemoryRecord, project_id: i64) -> MemoryRecordView {
     MemoryRecordView {
         handle: memory_label(rec.seq),
         author: rec.author_name.clone(),
@@ -815,6 +820,7 @@ pub(crate) fn memory_record_view(rec: &MemoryRecord) -> MemoryRecordView {
         withdrawn_at_ms: rec.withdrawn_at_ms,
         withdrawn_by_name: rec.withdrawn_by_name.clone(),
         withdrawn_by_role: rec.withdrawn_by_role.clone(),
+        origin_thread: origin_thread(rec, project_id),
     }
 }
 
@@ -1009,13 +1015,32 @@ impl Board {
         Ok(live)
     }
 
-    /// Recheck the seat and both round origins inside the same transaction as the write.
+    /// Recheck the seat and both round origins, in every thread that shares the memory, inside the same
+    /// transaction as the write.
     fn memory_writer(&self, caller: &Caller, project: &Project) -> Result<Caller, BoardError> {
         let Caller::Member(member) = caller else { return Ok(Caller::Person) };
         let live = self.revalidate_active_member(member, project)?;
         // The Consensus Coordinator and participants are Counsel seats too.
-        if live.role.is_counsel() && !self.ledger.consensus_rounds_active(project.id)?.is_empty() {
-            return refused("Counsel memory writes are paused while a Consensus or Routine round is active");
+        if live.role.is_counsel() {
+            const PAUSED: &str = "Counsel memory writes are paused while a Consensus or Routine round is active";
+            for thread in self.ledger.threads_of_store(project.id)? {
+                if self.ledger.consensus_rounds_active(thread.id)?.is_empty() {
+                    continue;
+                }
+                let name = &thread.name;
+                return refused(if thread.id == project.id {
+                    PAUSED.to_owned()
+                } else if thread.closed_at_ms.is_some() {
+                    format!(
+                        "{PAUSED} in closed thread \"{name}\" (resume it to close that round, or archive that thread)"
+                    )
+                } else {
+                    format!(
+                        "{PAUSED} in \"{name}\" (close that round there, resuming the thread first if it is paused, or \
+                         archive it)"
+                    )
+                });
+            }
         }
         Ok(Caller::Member(live))
     }
@@ -1429,13 +1454,14 @@ impl Board {
             .map_err(|err| map_memory_ledger_err(err, "cannot save memory referencing another project"))
     }
 
-    /// Pre-authorized project-local search over CF4 Memory (`m-4627`).
+    /// Pre-authorized search over the CF4 Memory `project` shares with the other threads of its store
+    /// (`m-4627`).
     ///
     /// Executes inside ONE consistent read-only SQLite snapshot (`Ledger::read_snapshot`) so
     /// project resolution, archive gate, active member revalidation, blind/unclassified check,
     /// task context, and `memory_list_project` observe an atomic point-in-time view without
-    /// acquiring a write lock. Only rows belonging strictly to `project.id` are ever loaded or
-    /// ranked (zero cross-project vocabulary or corpus statistics).
+    /// acquiring a write lock. Only rows of that store are ever loaded or ranked (no vocabulary or
+    /// corpus statistics of another). A task it is searched by is one of `project`'s own.
     pub fn memory_search(
         &self,
         caller: &Caller,
@@ -1533,7 +1559,7 @@ impl Board {
             _ => HashSet::new(),
         };
 
-        // 5. Load strictly project-local candidates (fast-path direct lookup for exact handle) and
+        // 5. Load the candidates of the store the thread shares (fast-path direct lookup for exact handle) and
         //    apply strict pre-filters.
         let candidates = match query.handle_seq {
             Some(seq) => self.ledger.memory_get_by_seq(live_project.id, seq)?.into_iter().collect(),
@@ -1558,7 +1584,7 @@ impl Board {
         let mut seen_ids: HashSet<i64> = HashSet::new();
 
         for rec in candidates {
-            if rec.project_id != live_project.id || !seen_ids.insert(rec.id) {
+            if !seen_ids.insert(rec.id) {
                 continue;
             }
             if !query.history
@@ -1732,7 +1758,10 @@ impl Board {
         let hits = scored
             .into_iter()
             .take(limit)
-            .map(|item| MemorySearchHit { record: memory_record_view(&item.record), matched_terms: item.matched_terms })
+            .map(|item| MemorySearchHit {
+                record: memory_record_view(&item.record, live_project.id),
+                matched_terms: item.matched_terms,
+            })
             .collect();
 
         Ok(MemorySearchResult { hits, total_matched, truncated })

@@ -156,8 +156,15 @@ use crate::quota::QuotaStatusView;
 // `BrowserLoginDone` takes the place of `BrowserAuthResume`, `BrowserAuthState` has seven
 // states, `BrowserAuthSessionView::browser_running` takes the place of `active_login_origin`, and
 // `PersistentBrowserKind::CftTrustedOnly` is gone.
-pub const PROTOCOL_VERSION: u32 = 34;
-pub const MIN_PROTOCOL_VERSION: u32 = 34;
+// 35: the threads of a project made from one another share their memory and specs:
+// `ProjectView::store_id` says which do, `origin_thread` of `MemoryRecordView`, `SpecLinkedMemoryView`
+// and `HistoryItemMeta` which other thread something came from, and `NativeSpecView::tasks_elsewhere`
+// how many open tasks of other threads a spec has. `BoardCall::NativeSpecUpdate` requires
+// `expected_revision`, the `NativeSpecView::revision` the change was made from. `BoardCall::ProjectRemove`
+// takes what the person was shown of the store as they confirmed: `expected_store_id` and
+// `allow_delete_store`.
+pub const PROTOCOL_VERSION: u32 = 35;
+pub const MIN_PROTOCOL_VERSION: u32 = 35;
 /// Only send `MemberMcpBind` and `MemberMcpReady` to a host advertising this capability.
 pub const MEMBER_MCP_CAPABILITY: &str = "member-mcp";
 /// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
@@ -177,7 +184,7 @@ fn default_max_frame_bytes() -> u64 {
     MAX_FRAME_BYTES as u64
 }
 
-fn is_zero(count: &u32) -> bool {
+pub(crate) fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
@@ -818,13 +825,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_34_refuses_a_33_peer_either_way() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
-        assert_eq!(negotiate_protocol(33, 33, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "33 client, 34 host");
-        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 33, 33), None, "34 client, 33 host");
+    fn protocol_35_refuses_a_34_peer_either_way() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (35, 35));
+        assert_eq!(negotiate_protocol(34, 34, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), None, "34 client, 35 host");
+        assert_eq!(negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 34, 34), None, "35 client, 34 host");
         assert_eq!(
             negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
-            Some(34)
+            Some(35)
         );
         assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
         assert_eq!(serde_json::to_value(HostErrorCode::ProtocolMismatch).unwrap(), "protocol-mismatch");
@@ -926,15 +933,15 @@ mod tests {
     fn member_mcp_wire_round_trips() {
         use serde_json::{from_value, json, to_value};
 
-        // A v34 Hello that names no capabilities negotiates, but grants no member MCP capability.
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
+        // A v35 Hello that names no capabilities negotiates, but grants no member MCP capability.
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (35, 35));
         assert_eq!(MEMBER_MCP_CAPABILITY, "member-mcp");
-        let hello = json!({"kind":"hello", "protocol_version":34, "host_version":"4", "host_pid":1});
+        let hello = json!({"kind":"hello", "protocol_version":35, "host_version":"4", "host_pid":1});
         assert!(matches!(
             from_value::<HostResponse>(hello).unwrap(),
             HostResponse::Hello { min_protocol, max_protocol, capabilities, .. }
                 if capabilities.is_empty()
-                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(34)
+                    && negotiate_protocol(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, min_protocol, max_protocol) == Some(35)
         ));
 
         let empty = HostRequest::MemberMcpBind { member: None, role: None, prior: None };
@@ -1053,7 +1060,7 @@ mod tests {
         use crate::desktop::DesktopReadinessView;
         use crate::lease::{DesktopLeaseSnapshot, DesktopLeaseState};
 
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (34, 34));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (35, 35));
 
         // Legacy unauthenticated DesktopLeaseAcquire / Renew / Release and DesktopLeaseGranted are retired.
         for retired in [

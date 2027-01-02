@@ -14,12 +14,12 @@ const OPEN_WORK_MAX: usize = 12;
 /// Maximum characters for a question or task title in a hand-over's summary lines.
 const HANDOVER_ITEM_MAX: usize = 200;
 /// Maximum characters for a quoted principal message or terminal excerpt in a hand-over.
-const HANDOVER_EXCERPT_MAX: usize = 300;
+pub(super) const HANDOVER_EXCERPT_MAX: usize = 300;
 /// Maximum characters for a quoted follow-up acknowledgment.
-const HANDOVER_ACK_MAX: usize = 80;
+pub(super) const HANDOVER_ACK_MAX: usize = 80;
 
 /// Single-line normalized excerpt bounded to `max_chars` characters.
-fn compact_excerpt(raw: &str, max_chars: usize) -> String {
+pub(super) fn compact_excerpt(raw: &str, max_chars: usize) -> String {
     let cleaned = text::said_clean(raw).unwrap_or_default();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
@@ -188,10 +188,11 @@ impl OwnedRecentTerminal {
 }
 
 /// Extracts a bounded recent-conversation snippet from `said_of` (only `Person` and `Agent` turns,
-/// never raw `Tool` or `Reasoning` dumps, and never letting a short ack hide the prior request).
+/// never raw `Tool` or `Reasoning` dumps, and never letting a short ack hide the prior request). What a
+/// fork keeps of its source's was said in another thread: it is none of this.
 fn recent_terminal_from(said: &[SaidConversation]) -> Option<OwnedRecentTerminal> {
     let mut dialogue: Vec<(Sayer, &str)> = Vec::new();
-    for conv in said {
+    for conv in said.iter().filter(|conv| !conv.frozen) {
         for line in &conv.lines {
             if !matches!(line.who, Sayer::Person | Sayer::Agent) {
                 continue;
@@ -252,12 +253,12 @@ fn has_recorded_history(member: &Member, messages: &[Message], said: &[SaidConve
         })
 }
 
-/// The first [`OPEN_WORK_MAX`] of `items`, with how many more there are `elsewhere`.
-fn open_work_listed(mut items: Vec<String>, elsewhere: &str) -> Vec<String> {
+/// The first [`OPEN_WORK_MAX`] of `items`, with how many more there are on the board.
+fn open_work_listed(mut items: Vec<String>) -> Vec<String> {
     if items.len() > OPEN_WORK_MAX {
         let more = items.len() - OPEN_WORK_MAX;
         items.truncate(OPEN_WORK_MAX);
-        items.push(format!("... and {more} more open item{} {elsewhere}", if more == 1 { "" } else { "s" }));
+        items.push(text::more_open(more, "on the board (check the board to see all)"));
     }
     items
 }
@@ -338,6 +339,7 @@ impl Board {
                     ended_at_ms: now,
                     cut: switching.cut,
                     task_id: None,
+                    origin_thread: None,
                 },
             )?;
             let to = switching.to;
@@ -454,7 +456,7 @@ impl Board {
         let outgoing_transcript_missing = outgoing_existed && !outgoing_has_said;
         let last_words = self.last_words_to(member, &messages)?;
         let recent_terminal = recent_terminal_from(&said_all);
-        let mut open = open_work_listed(self.open_work_of(member)?, "on the board (check the board to see all)");
+        let mut open = open_work_listed(self.open_work_of(member)?);
         open.extend(self.waiting_in_inbox(member)?);
         let body = text::handover_body(&text::Handover {
             role: member.role,
@@ -487,57 +489,6 @@ impl Board {
             },
             now,
         )?;
-        Ok(())
-    }
-
-    /// Tells the standing members of a thread just forked from `source` where they are, and what the
-    /// member each was copied from last said there with the user: its Chief always, a Counsel and the
-    /// Consensus Coordinator where anything of that member is recorded. None is told what another
-    /// said. `copied`: each member of `source`'s team, and its copy.
-    ///
-    /// Each names no member, unlike a Switch's: no Switch replaces it.
-    pub(super) fn send_fork_handovers(
-        &self,
-        source: &Project,
-        copied: &[(Member, Member)],
-        active_specs: Option<&str>,
-        now: u64,
-    ) -> Result<(), BoardError> {
-        let messages = self.ledger.messages_of(source.id)?;
-        for (member, copy) in copied.iter().filter(|(_, copy)| copy.standing()) {
-            let is_chief = copy.role == MemberRole::Chief;
-            let said = self.ledger.said_of(member.id)?;
-            if !is_chief && !has_recorded_history(member, &messages, &said) {
-                continue;
-            }
-            let last_words = self.last_words_to(member, &messages)?;
-            let recent_terminal = recent_terminal_from(&said);
-            let open = if is_chief { open_work_listed(self.open_work_of(member)?, "there") } else { Vec::new() };
-            let body = text::fork_handover_body(&text::ForkHandover {
-                role: copy.role,
-                name: &copy.name,
-                is_consensus_coordinator: copy.is_consensus_coordinator,
-                source: &source.said(),
-                at: &crate::history::utc(now),
-                last_words: last_words.as_ref().map(OwnedBoardWords::as_ref),
-                recent_terminal: recent_terminal.as_ref().map(OwnedRecentTerminal::as_ref),
-                active_specs: active_specs.filter(|_| is_chief),
-                open: &open,
-            });
-            self.send(
-                &NewMessage {
-                    project_id: copy.project_id,
-                    to: Party::Member(copy.id),
-                    from: Party::Board,
-                    task_id: None,
-                    kind: MessageKind::Handover,
-                    body: &body,
-                    reply_to: None,
-                    subject_member_id: None,
-                },
-                now,
-            )?;
-        }
         Ok(())
     }
 
@@ -602,32 +553,38 @@ impl Board {
                 items
                     .push(format!("@{who} asks{on}: \"{first}\" (question {}, to answer)", message_label(question.id)));
             }
-            let tasks = self.ledger.tasks(member.project_id)?;
-            // (2) `Done` tasks waiting on `member`'s decision.
-            for task in tasks.iter().filter(|task| task.state == TaskState::Done) {
-                let label = task_label(task.id);
-                let with = match task.assignee {
-                    Some(id) => format!("@{}'s", self.party_name(Party::Member(id))?),
-                    None => "nobody yet's".to_owned(),
-                };
-                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
-                items.push(format!("{label} \"{title}\": {with} result waits for your decision"));
-            }
-            // Other open tasks on this project.
-            for task in tasks.iter().filter(|task| {
-                matches!(
-                    task.state,
-                    TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog
-                )
-            }) {
-                let with = match task.assignee {
-                    Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
-                    None => "nobody yet".to_owned(),
-                };
-                let label = task_label(task.id);
-                let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
-                items.push(format!("{label} \"{title}\" is with {with}, {}", state_word(task.state)));
-            }
+            // (2) and (3).
+            items.extend(self.open_tasks_of(member.project_id)?);
+        }
+        Ok(items)
+    }
+
+    /// The open tasks of a thread, as its Chief is told of them: first those whose result waits for its decision.
+    pub(super) fn open_tasks_of(&self, project_id: i64) -> Result<Vec<String>, BoardError> {
+        let mut items = Vec::new();
+        let tasks = self.ledger.tasks(project_id)?;
+        for task in tasks.iter().filter(|task| task.state == TaskState::Done) {
+            let label = task_label(task.id);
+            let with = match task.assignee {
+                Some(id) => format!("@{}'s", self.party_name(Party::Member(id))?),
+                None => "nobody yet's".to_owned(),
+            };
+            let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
+            items.push(format!("{label} \"{title}\": {with} result waits for your decision"));
+        }
+        for task in tasks.iter().filter(|task| {
+            matches!(
+                task.state,
+                TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog
+            )
+        }) {
+            let with = match task.assignee {
+                Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
+                None => "nobody yet".to_owned(),
+            };
+            let label = task_label(task.id);
+            let title = compact_excerpt(&task.title, HANDOVER_ITEM_MAX);
+            items.push(format!("{label} \"{title}\" is with {with}, {}", state_word(task.state)));
         }
         Ok(items)
     }

@@ -568,14 +568,14 @@ fn at_rest(rt: &BoardRuntime, member: &cf_ledger::Member, grant: &str) {
     slot.failed_starts = START_TRIES - 1;
 }
 
-/// `T-1479`: a project starts with none to ten Counsel and is hired up to ten; an eleventh, at
-/// the start or by a hire, is refused with nothing made, and a place freed is taken again.
+/// `T-1479`: a project starts with none to twelve Counsel and is hired up to twelve; a thirteenth,
+/// at the start or by a hire, is refused with nothing made, and a place freed is taken again.
 #[tokio::test]
-async fn ten_counsels_at_most_start_or_are_hired_and_an_eleventh_is_refused() {
+async fn twelve_counsels_at_most_start_or_are_hired_and_a_thirteenth_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = make_runtime(tmp.path(), Arc::new(ManualClock::at(NOW)));
     let ledger = rt.board.ledger();
-    for counsels in 0..=11 {
+    for counsels in 0..=13 {
         let slug = format!("c{counsels}");
         let dir = tmp.path().join(&slug);
         std::fs::create_dir_all(&dir).unwrap();
@@ -590,34 +590,34 @@ async fn ten_counsels_at_most_start_or_are_hired_and_an_eleventh_is_refused() {
         };
         let started = rt.handle(None, None, None, Some(&format!("op-start-{counsels}")), call);
         let project = ledger.project_by_slug(&slug).unwrap();
-        if counsels <= 10 {
+        if counsels <= 12 {
             assert!(matches!(started, Ok(BoardReply::ProjectStarted { .. })), "{counsels}: {started:?}");
             assert_eq!(ledger.members(project.unwrap().id).unwrap().len(), 1 + counsels, "{counsels}");
         } else {
             let refused = started.unwrap_err();
             assert_eq!(refused.code(), "slot-taken", "{refused}");
-            assert!(refused.to_string().starts_with("a project has at most 10 Counsel"), "{refused}");
+            assert!(refused.to_string().starts_with("a project has at most 12 Counsel"), "{refused}");
             assert!(project.is_none(), "a refused start makes no project");
         }
     }
 
     let p = project_with_chief(&rt, tmp.path(), "p");
-    for n in 1..=10 {
+    for n in 1..=12 {
         rt.handle(None, Some("p"), None, Some(&format!("op-hire-{n}")), hire_counsel(&format!("counsel{n}"))).unwrap();
     }
     let team = || ledger.members(p.id).unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
     let full = team();
-    let eleventh = rt.handle(None, Some("p"), None, Some("op-hire-11"), hire_counsel("counsel11")).unwrap_err();
+    let thirteenth = rt.handle(None, Some("p"), None, Some("op-hire-13"), hire_counsel("counsel13")).unwrap_err();
     assert_eq!(
-        eleventh.to_string(),
-        "a project has at most 10 Counsel: @counsel1, @counsel2, @counsel3, @counsel4, @counsel5, @counsel6, \
-         @counsel7, @counsel8, @counsel9, @counsel10"
+        thirteenth.to_string(),
+        "a project has at most 12 Counsel: @counsel1, @counsel2, @counsel3, @counsel4, @counsel5, @counsel6, \
+         @counsel7, @counsel8, @counsel9, @counsel10, @counsel11, @counsel12"
     );
     assert_eq!(team(), full);
     let counsel2 = ledger.member_by_name(p.id, "counsel2").unwrap().unwrap();
     ledger.member_leave(counsel2.id, NOW).unwrap();
-    rt.handle(None, Some("p"), None, Some("op-hire-again"), hire_counsel("counsel11")).unwrap();
-    assert_eq!(ledger.members(p.id).unwrap().iter().filter(|m| m.role == MemberRole::Counsel).count(), 10);
+    rt.handle(None, Some("p"), None, Some("op-hire-again"), hire_counsel("counsel13")).unwrap();
+    assert_eq!(ledger.members(p.id).unwrap().iter().filter(|m| m.role == MemberRole::Counsel).count(), 12);
 }
 
 /// `T-1479`: three Counsel, each of the six ordered pairs held apart on every surface a Counsel

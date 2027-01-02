@@ -180,7 +180,9 @@ export function ProjectDialog({
           bridge={bridge}
           projectSlug={project.slug}
           projectName={projectSaid(projects, project)}
+          projects={projects}
           archived={Boolean(project.archived)}
+          change={board.change}
           onChanged={onChanged}
           onClose={onClose}
         />
@@ -192,6 +194,7 @@ export function ProjectDialog({
           bridge={bridge}
           projectSlug={project.slug}
           projectName={projectSaid(projects, project)}
+          projects={projects}
           archived={Boolean(project.archived)}
           change={board.change}
           onClose={onClose}

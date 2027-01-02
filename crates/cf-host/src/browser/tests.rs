@@ -44,6 +44,7 @@ fn test_project(id: i64, slug: &str) -> Project {
         id,
         workspace_id: id,
         workspace_name: slug.to_owned(),
+        store_id: id,
         forked_from: None,
         slug: slug.to_owned(),
         name: slug.to_owned(),
@@ -3737,7 +3738,10 @@ export default {{ chromium }};
         std::fs::write(&saved, b"HOST_SHARED_COOKIE").unwrap();
 
         // 1. Removing a project closes its tabs and its isolated browser, never the CF4 browser.
-        assert!(matches!(on_board("demo", BoardCall::ProjectRemove).await, BoardReply::ProjectRemoved { .. }));
+        assert!(matches!(
+            on_board("demo", BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None }).await,
+            BoardReply::ProjectRemoved { .. }
+        ));
         assert_eq!(*state.closed_tabs.lock().unwrap(), ["tab-1"]);
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
         assert_eq!(shared_browser.current_auth_status().state, BrowserAuthState::Ready);
@@ -3755,7 +3759,10 @@ export default {{ chromium }};
         ledger.project_add("keep", "Keep", &work_keep.to_string_lossy(), 2000).unwrap();
         ledger.project_add("drop-me", "Drop Me", &work_drop.to_string_lossy(), 2001).unwrap();
         assert_eq!(act("keep", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-3"));
-        assert!(matches!(on_board("drop-me", BoardCall::ProjectRemove).await, BoardReply::ProjectRemoved { .. }));
+        assert!(matches!(
+            on_board("drop-me", BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None }).await,
+            BoardReply::ProjectRemoved { .. }
+        ));
         assert_eq!(act("keep", signed_in, BrowserAction::Inspect).await.tab_ref.as_deref(), Some("tab-3"));
         assert_eq!((state.browser_starts(), state.closes.load(Ordering::SeqCst)), (1, 1));
 
@@ -9373,7 +9380,10 @@ mod login_handover_tests {
             assert!(fx.notes_of(&fx.w4_iso, &fx.t4_iso).is_empty());
             board(proj_a, BoardCall::ProjectArchive);
             assert_eq!(fx.browser.current_auth_status().pending_login_requests.len(), 1);
-            board(Some(&fx.proj_b.slug), BoardCall::ProjectRemove);
+            board(
+                Some(&fx.proj_b.slug),
+                BoardCall::ProjectRemove { expected_store_id: None, allow_delete_store: None },
+            );
             published(&mut auth_rx, |view| view.pending_login_requests.is_empty()).await;
 
             assert_eq!(fx.browser.current_auth_status().state, BrowserAuthState::Ready);

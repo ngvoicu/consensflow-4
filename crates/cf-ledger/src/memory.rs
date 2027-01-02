@@ -1,7 +1,9 @@
-//! Project-scoped CF4 Memory storage operations (`[OE-05]`, layout 45).
+//! CF4 Memory storage operations (`[OE-05]`, layout 45).
 //!
-//! All reads and writes are strictly scoped by `project_id`. Project-local monotonic handles
-//! (`seq` starting at 1 per project -> `M-<seq>`) never expose global counts or cross-project IDs.
+//! Memory belongs to a store, which the threads started beside one another share (layout 55). Each call is
+//! given a thread's `project_id` and reads and writes that thread's store alone. Handles (`seq` starting
+//! at 1 per store -> `M-<seq>`) never expose global counts or another store's IDs. An entry's author and
+//! source task are of the one thread it was written in.
 
 use cf_proto::{
     MemoryAttempt, MemoryBasis, MemoryKind, MemoryLimitation, MemoryOrigin, MemoryScope, MemoryTopic, MemoryVerdict,
@@ -31,16 +33,19 @@ pub struct NewMemoryRecord<'a> {
     pub task_outcome: Option<TaskOutcome>,
     pub attempt: Option<MemoryAttempt>,
     pub verdict: Option<MemoryVerdict>,
-    /// Internal `project_memory.id` of the same-project row this entry supersedes, if any.
+    /// Internal `project_memory.id` of the row of the same store this entry supersedes, if any.
     pub supersedes_id: Option<i64>,
 }
 
-/// One persisted row from `project_memory`, together with its same-project supersession handles
+/// One persisted row from `project_memory`, together with its supersession handles in the same store
 /// and current source-task cancellation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryRecord {
     pub id: i64,
-    pub project_id: i64,
+    /// The thread it was written in; none once that one is removed.
+    pub project_id: Option<i64>,
+    /// What that thread is called, or was when it was removed.
+    pub thread: String,
     pub seq: i64,
     pub author_id: Option<i64>,
     pub author_name: String,
@@ -58,9 +63,9 @@ pub struct MemoryRecord {
     pub attempt: Option<MemoryAttempt>,
     pub verdict: Option<MemoryVerdict>,
     pub supersedes_id: Option<i64>,
-    /// Project-local `seq` of the record this one supersedes (strictly same-project).
+    /// `seq` of the record this one supersedes, in the same store.
     pub supersedes_seq: Option<i64>,
-    /// Project-local `seq` of the newer record that superseded this one (strictly same-project).
+    /// `seq` of the newer record that superseded this one, in the same store.
     pub superseded_by_seq: Option<i64>,
     /// Author name of the newer record that superseded this one, if superseded.
     pub superseded_by_author: Option<String>,
@@ -105,21 +110,24 @@ pub(crate) const MEMORY_COLUMNS: &str = "
     CASE WHEN m.source_cancelled != 0 OR src.state = 'cancelled' THEN 1 ELSE 0 END AS source_task_cancelled,
     m.withdrawn_at_ms,
     m.withdrawn_by_name,
-    m.withdrawn_by_role
+    m.withdrawn_by_role,
+    coalesce(thread.name, m.origin_thread) AS thread
 ";
 
-/// `project_memory AS m` with its same-project author, predecessor (`prev`), successor (`next`)
-/// and source task (`src`).
+/// `project_memory AS m` with its author and source task (`src`), each of the thread it was written in, and
+/// its predecessor (`prev`) and successor (`next`), each of the same store.
 pub(crate) const MEMORY_FROM: &str = "
 FROM project_memory AS m
 LEFT JOIN members AS auth
     ON auth.id = m.author_id AND auth.project_id = m.project_id
 LEFT JOIN project_memory AS prev
-    ON prev.id = m.supersedes_id AND prev.project_id = m.project_id
+    ON prev.id = m.supersedes_id AND prev.store_id = m.store_id
 LEFT JOIN project_memory AS next
-    ON next.supersedes_id = m.id AND next.project_id = m.project_id
+    ON next.supersedes_id = m.id AND next.store_id = m.store_id
 LEFT JOIN tasks AS src
     ON src.id = m.source_task_id AND src.project_id = m.project_id
+LEFT JOIN projects AS thread
+    ON thread.id = m.project_id
 ";
 
 pub(crate) const MEMORY_EDGE_GUARDS: &str = "
@@ -136,12 +144,12 @@ pub(crate) const MEMORY_CURRENT_GUARDS: &str = "
 ";
 
 // Both Counsel and the Consensus Coordinator publish as 'counsel'. Use the immutable
-// snapshot even after a role change or a project fork that detached the author ID.
+// snapshot, as the role may change, and the author's thread be removed.
 const AUTOMATIC_CONTEXT_AUTHOR: &str = "m.author_role != 'counsel'";
 
 pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let id: i64 = row.get(0)?;
-    let project_id: i64 = row.get(1)?;
+    let project_id: Option<i64> = row.get(1)?;
     let seq: i64 = row.get(2)?;
     let author_id: Option<i64> = row.get(3)?;
     let author_name: String = row.get(4)?;
@@ -167,6 +175,7 @@ pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
     let withdrawn_at_ms: Option<i64> = row.get(24)?;
     let withdrawn_by_name: Option<String> = row.get(25)?;
     let withdrawn_by_role: Option<String> = row.get(26)?;
+    let thread: String = row.get(27)?;
 
     Ok((|| {
         let origin = MemoryOrigin::from_word(&origin_raw)
@@ -192,6 +201,7 @@ pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
         Ok(MemoryRecord {
             id,
             project_id,
+            thread,
             seq,
             author_id,
             author_name,
@@ -222,18 +232,15 @@ pub(crate) fn memory_row(row: &Row<'_>) -> Raw<MemoryRecord> {
 }
 
 impl Ledger {
-    /// Atomically inserts one project-scoped memory record, strictly enforcing same-project FK
-    /// integrity for `author_id`, `source_task_id`, and `supersedes_id`, rejecting concurrent
-    /// double-supersession, and allocating project-local monotonic `seq` starting at 1.
+    /// Atomically inserts one memory record of a thread into its store. `author_id` and `source_task_id` must
+    /// be of that thread, `supersedes_id` of that store. Rejects concurrent double-supersession, and allocates
+    /// the store's next `seq`, starting at 1.
     pub fn memory_add(&self, new: &NewMemoryRecord<'_>) -> Result<MemoryRecord, LedgerError> {
         self.atomic(|| {
             let conn = self.conn();
-            let project_exists: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)")?
-                .query_row([new.project_id], |row| row.get(0))?;
-            if !project_exists {
+            let Some(store) = self.store_of(new.project_id)? else {
                 return Err(LedgerError::MemoryCrossProject("project"));
-            }
+            };
             if let Some(author_id) = new.author_id {
                 let same_project: bool = conn
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM members WHERE id = ?1 AND project_id = ?2)")?
@@ -258,9 +265,9 @@ impl Ledger {
             if let Some(supersedes_id) = new.supersedes_id {
                 let target_withdrawn: Option<bool> = conn
                     .prepare_cached(
-                        "SELECT withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND project_id = ?2",
+                        "SELECT withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND store_id = ?2",
                     )?
-                    .query_row(params![supersedes_id, new.project_id], |row| row.get(0))
+                    .query_row(params![supersedes_id, store], |row| row.get(0))
                     .optional()?;
                 let Some(is_withdrawn) = target_withdrawn else {
                     return Err(LedgerError::MemoryCrossProject("supersedes target"));
@@ -276,21 +283,22 @@ impl Ledger {
                 }
             }
             let seq: i64 = conn
-                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM project_memory WHERE project_id = ?1")?
-                .query_row([new.project_id], |row| row.get(0))?;
+                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM project_memory WHERE store_id = ?1")?
+                .query_row([store], |row| row.get(0))?;
             let insert_res = conn
                 .prepare_cached(
                     "INSERT INTO project_memory (
-                         project_id, seq, author_id, author_name, author_role, created_at_ms,
+                         store_id, project_id, seq, author_id, author_name, author_role, created_at_ms,
                          origin, scope, source_task_id, kind, topic, summary, limitation, basis,
                          task_outcome, attempt, verdict, supersedes_id, source_cancelled
                      ) VALUES (
                          ?1, ?2, ?3, ?4, ?5, ?6,
                          ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17, ?18, ?19
+                         ?15, ?16, ?17, ?18, ?19, ?20
                      )",
                 )?
                 .execute(params![
+                    store,
                     new.project_id,
                     seq,
                     new.author_id,
@@ -327,39 +335,9 @@ impl Ledger {
         })
     }
 
-    /// Copies the whole memory of one project into another that has none, replaced and withdrawn entries
-    /// too, each under its own `M-<seq>`. The copy names no member or task of the source: authors stay as
-    /// text, and an entry of a cancelled task stays marked so.
-    pub fn memory_clone_project(&self, old_project_id: i64, new_project_id: i64) -> Result<(), LedgerError> {
-        self.atomic(|| {
-            self.exec(
-                "INSERT INTO project_memory (
-                     project_id, seq, author_name, author_role, created_at_ms, origin, scope, kind, topic,
-                     summary, limitation, basis, task_outcome, attempt, verdict, source_cancelled,
-                     withdrawn_at_ms, withdrawn_by_name, withdrawn_by_role
-                 )
-                 SELECT ?2, m.seq, m.author_name, m.author_role, m.created_at_ms, m.origin, m.scope, m.kind, m.topic,
-                     m.summary, m.limitation, m.basis, m.task_outcome, m.attempt, m.verdict,
-                     m.source_cancelled OR ifnull(src.state = 'cancelled', 0),
-                     m.withdrawn_at_ms, m.withdrawn_by_name, m.withdrawn_by_role
-                 FROM project_memory AS m LEFT JOIN tasks AS src ON src.id = m.source_task_id
-                 WHERE m.project_id = ?1 ORDER BY m.id",
-                [old_project_id, new_project_id],
-            )?;
-            self.exec(
-                "UPDATE project_memory AS copy SET supersedes_id = copy_prev.id
-                 FROM project_memory AS m
-                 JOIN project_memory AS prev ON prev.id = m.supersedes_id
-                 JOIN project_memory AS copy_prev ON copy_prev.project_id = ?2 AND copy_prev.seq = prev.seq
-                 WHERE m.project_id = ?1 AND copy.project_id = ?2 AND copy.seq = m.seq",
-                [old_project_id, new_project_id],
-            )
-        })
-    }
-
-    /// Atomically withdraws one same-project memory record (`[OE-11]`), stamping
+    /// Atomically withdraws one memory record of the thread's store (`[OE-11]`), stamping
     /// `(withdrawn_at_ms, withdrawn_by_name, withdrawn_by_role)` while preserving the immutable
-    /// original author and summary. Rejects cross-project targets, already-superseded targets, and
+    /// original author and summary. Rejects targets of another store, already-superseded targets, and
     /// already-withdrawn targets cleanly.
     pub fn memory_withdraw(
         &self,
@@ -370,12 +348,13 @@ impl Ledger {
         withdrawn_by_role: &str,
     ) -> Result<MemoryRecord, LedgerError> {
         self.atomic(|| {
+            let store = self.store_of(project_id)?;
             let conn = self.conn();
             let row: Option<(i64, bool)> = conn
                 .prepare_cached(
-                    "SELECT seq, withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND project_id = ?2",
+                    "SELECT seq, withdrawn_at_ms IS NOT NULL FROM project_memory WHERE id = ?1 AND store_id = ?2",
                 )?
-                .query_row(params![memory_id, project_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row(params![memory_id, store], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
             let Some((seq, already_withdrawn)) = row else {
                 return Err(LedgerError::MemoryCrossProject("withdraw target"));
@@ -393,10 +372,10 @@ impl Ledger {
                 .prepare_cached(
                     "UPDATE project_memory
                      SET withdrawn_at_ms = ?3, withdrawn_by_name = ?4, withdrawn_by_role = ?5
-                     WHERE id = ?1 AND project_id = ?2 AND withdrawn_at_ms IS NULL
+                     WHERE id = ?1 AND store_id = ?2 AND withdrawn_at_ms IS NULL
                        AND NOT EXISTS (SELECT 1 FROM project_memory WHERE supersedes_id = ?1)",
                 )?
-                .execute(params![memory_id, project_id, ms(withdrawn_at_ms), withdrawn_by_name, withdrawn_by_role])?;
+                .execute(params![memory_id, store, ms(withdrawn_at_ms), withdrawn_by_name, withdrawn_by_role])?;
             if updated == 0 {
                 let superseded_now: bool = conn
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM project_memory WHERE supersedes_id = ?1)")?
@@ -421,15 +400,16 @@ impl Ledger {
         self.exec("UPDATE project_memory SET source_cancelled = 1 WHERE source_task_id = ?1", [task_id])
     }
 
-    /// Resolves one memory record strictly by `(project_id, seq)`, suppressing any row with
-    /// cross-project `author_id`, `source_task_id`, or `supersedes_id` edges while preserving
-    /// genuinely detached `NULL` edges.
+    /// Resolves one memory record by its `seq` in the store of the thread `project_id`, suppressing any row
+    /// whose `author_id` or `source_task_id` is of another thread than its own, or whose `supersedes_id` is of
+    /// another store, while preserving genuinely detached `NULL` edges.
     pub fn memory_get_by_seq(&self, project_id: i64, seq: i64) -> Result<Option<MemoryRecord>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.one(
             &format!(
-                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.project_id = ?1 AND m.seq = ?2 AND {MEMORY_EDGE_GUARDS}"
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.store_id = ?1 AND m.seq = ?2 AND {MEMORY_EDGE_GUARDS}"
             ),
-            params![project_id, seq],
+            params![store, seq],
             memory_row,
         )
     }
@@ -448,16 +428,18 @@ impl Ledger {
         )
     }
 
-    /// Automatic fallback for tasks without specs, project scope first and newest first in each group.
+    /// Automatic fallback for tasks without specs: the thread's own entries before those of the others of its
+    /// store, project scope first in each, then newest first.
     pub fn memory_current_for_project(&self, project_id: i64, limit: usize) -> Result<Vec<MemoryRecord>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             &format!(
                 "SELECT {MEMORY_COLUMNS} {MEMORY_FROM}
-                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                 WHERE m.store_id = ?3 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
                    AND {AUTOMATIC_CONTEXT_AUTHOR}
-                 ORDER BY CASE WHEN m.scope = 'project' THEN 0 ELSE 1 END, m.seq DESC LIMIT ?2"
+                 ORDER BY m.project_id IS ?1 DESC, CASE WHEN m.scope = 'project' THEN 0 ELSE 1 END, m.seq DESC LIMIT ?2"
             ),
-            params![project_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![project_id, i64::try_from(limit).unwrap_or(i64::MAX), store],
             memory_row,
         )
     }
@@ -470,44 +452,46 @@ impl Ledger {
         task_id: i64,
         include_conventions: bool,
     ) -> Result<Vec<MemoryRecord>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             &format!(
                 "SELECT {MEMORY_COLUMNS} {MEMORY_FROM}
-                 JOIN tasks AS t ON t.id = ?2 AND t.project_id = m.project_id
+                 JOIN tasks AS t ON t.id = ?2 AND t.project_id = ?1
                  LEFT JOIN task_dependencies AS d ON d.task_id = t.id AND d.needs_task_id = m.source_task_id
-                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                 WHERE m.store_id = ?4 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
                    AND (d.needs_task_id IS NOT NULL OR (?3 AND m.scope = 'project' AND {AUTOMATIC_CONTEXT_AUTHOR} AND NOT EXISTS (
                        SELECT 1 FROM spec_memory_links AS l WHERE l.memory_id = m.id
                    )))
-                 ORDER BY d.needs_task_id IS NOT NULL DESC, m.seq DESC"
+                 ORDER BY d.needs_task_id IS NOT NULL DESC, m.project_id IS ?1 DESC, m.seq DESC"
             ),
-            params![project_id, task_id, include_conventions],
+            params![project_id, task_id, include_conventions, store],
             memory_row,
         )
     }
 
     /// Total for the omission notice when the task delivery limit is exceeded.
     pub fn memory_current_count(&self, project_id: i64) -> Result<usize, LedgerError> {
+        let store = self.store_of(project_id)?;
         let count: i64 = self
             .conn()
             .prepare_cached(&format!(
                 "SELECT COUNT(*) {MEMORY_FROM}
-                 WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
+                 WHERE m.store_id = ?1 AND {MEMORY_EDGE_GUARDS} AND {MEMORY_CURRENT_GUARDS}
                    AND {AUTOMATIC_CONTEXT_AUTHOR}"
             ))?
-            .query_row([project_id], |row| row.get(0))?;
+            .query_row([store], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Lists all memory records belonging strictly to `project_id`, newest first
-    /// (`created_at_ms DESC, id DESC`), suppressing any row with cross-project `author_id`,
-    /// `source_task_id`, or `supersedes_id` edges while preserving genuinely detached `NULL` edges.
+    /// Lists all memory records of the store of the thread `project_id`, whichever thread wrote them, newest
+    /// first (`created_at_ms DESC, id DESC`), suppressing the rows [`Self::memory_get_by_seq`] does.
     pub fn memory_list_project(&self, project_id: i64) -> Result<Vec<MemoryRecord>, LedgerError> {
+        let store = self.store_of(project_id)?;
         self.many(
             &format!(
-                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.project_id = ?1 AND {MEMORY_EDGE_GUARDS} ORDER BY m.created_at_ms DESC, m.id DESC"
+                "SELECT {MEMORY_COLUMNS} {MEMORY_FROM} WHERE m.store_id = ?1 AND {MEMORY_EDGE_GUARDS} ORDER BY m.created_at_ms DESC, m.id DESC"
             ),
-            [project_id],
+            [store],
             memory_row,
         )
     }
